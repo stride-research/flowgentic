@@ -57,7 +57,9 @@ class FakeRadex:
 		if self.timeouts_left:
 			self.timeouts_left -= 1
 			self.on_timeout()
-			raise FakeRadex.TimeoutError("Dragon could not get the value: DRAGON_TIMEOUT")
+			raise FakeRadex.TimeoutError(
+				"Dragon could not get the value: DRAGON_TIMEOUT"
+			)
 
 	@contextlib.contextmanager
 	def call(self, key):
@@ -268,7 +270,9 @@ async def test_radex_async_calls_do_what_its_calls_do(monkeypatch):
 	assert list(await s.aget_tensor("t-3")) == [1.0, 2.0]
 	with pytest.raises(KeyError):
 		await s.aget_tensor("u-3")
-	assert fake.threads and all(t.startswith("radex-store") for t in fake.threads - {"MainThread"})
+	assert fake.threads and all(
+		t.startswith("radex-store") for t in fake.threads - {"MainThread"}
+	)
 
 
 async def test_a_silent_manager_holds_only_the_async_calls_for_its_keys(monkeypatch):
@@ -305,7 +309,7 @@ async def test_a_tensor_call_takes_the_lanes_of_its_key_and_its_metadata(monkeyp
 	fake.silent.add(2)  # the metadata's manager
 	held = asyncio.ensure_future(s.aget_tensor("t"))
 	await asyncio.sleep(0.05)
-	# The value's manager is held too, by the call that waits for the other.
+	# The value's manager is held too, by the call in flight on both.
 	blocked = asyncio.ensure_future(s.aget("x-1", None))
 	free = await asyncio.wait_for(s.aget("x-3", None), 1)
 	assert free is None and not held.done() and not blocked.done()
@@ -314,6 +318,27 @@ async def test_a_tensor_call_takes_the_lanes_of_its_key_and_its_metadata(monkeyp
 		fake.lock.notify_all()
 	assert list(await held) == [1.0]
 	assert await blocked is None
+
+
+async def test_a_call_that_waits_for_a_lane_holds_no_other_lane(monkeypatch):
+	fake = FakeRadex(managers=4)
+	fake.install(monkeypatch)
+	fake.placed = {"t": 1, "metadata::t": 3}
+	s = RadexStore("d", timeout=1, clients=4)
+	await s.aput_tensor("t", [1.0])
+	fake.silent.add(3)
+	held = asyncio.ensure_future(s.aget("k-3", None))  # in manager 3's lane
+	await asyncio.sleep(0.05)
+	waiting = asyncio.ensure_future(s.aget_tensor("t"))  # waits for that lane
+	await asyncio.sleep(0.05)
+	# Manager 1's lane is free while the tensor call waits: it takes both at once.
+	assert await asyncio.wait_for(s.aget("x-1", None), 1) is None
+	assert not held.done() and not waiting.done()
+	fake.silent.discard(3)
+	with fake.lock:
+		fake.lock.notify_all()
+	assert await held is None and list(await waiting) == [1.0]
+	assert max(fake.most_in_flight.values()) == 1
 
 
 async def test_without_manager_of_the_async_calls_have_no_lanes(monkeypatch):

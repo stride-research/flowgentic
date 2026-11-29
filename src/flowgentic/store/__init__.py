@@ -24,7 +24,6 @@ which holds for a store inside one job's allocation.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 
@@ -155,9 +154,12 @@ class RadexStore:
 	loop. With a RaDEX that tells which manager holds a key
 	(``DragonClient.manager_of``), each manager has a lane: one async call at a
 	time per manager and event loop, which waits for its lane on the event
-	loop. A manager that does not answer then holds one thread, and only the
-	calls for its own keys; the others go on. Between attempts, a call holds
-	its lane and no thread. ``lanes``: whether the async calls have them.
+	loop. A call on two managers (a tensor's value and its metadata) takes both
+	lanes at once, and waits for a busy one holding neither. A manager that
+	does not answer then holds one thread, the calls for its own keys and at
+	most one other lane, that of the call in flight; the others go on. Between
+	attempts, a call holds its lanes and no thread. ``lanes``: whether the
+	async calls have them.
 	"""
 
 	_clients: dict[str, RadexStore] = {}
@@ -207,9 +209,9 @@ class RadexStore:
 		# Hashing a key sends nothing, but it takes its client's mutex: a
 		# client of its own answers while the others wait for managers.
 		self._hasher = DragonClient(descriptor, timeout) if self.lanes else None
-		self._lanes: weakref.WeakKeyDictionary[
-			asyncio.AbstractEventLoop, dict[int, asyncio.Lock]
-		] = weakref.WeakKeyDictionary()
+		self._lanes: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Lanes] = (
+			weakref.WeakKeyDictionary()
+		)
 
 	@classmethod
 	def attach(
@@ -310,9 +312,10 @@ class RadexStore:
 		keeps a typed value's (a tensor's) shape, under a key of its own. A call
 		cancelled while on its thread goes on there, out of its lanes."""
 		loop = asyncio.get_running_loop()
-		async with contextlib.AsyncExitStack() as lanes:
-			for lane in self._lanes_of(loop, key, typed):
-				await lanes.enter_async_context(lane)
+		lanes = self._lanes_of(loop)
+		managers = self._managers_of(key, typed)
+		await lanes.take(managers)
+		try:
 			start = time.monotonic()
 			pause = 0.25
 			while True:
@@ -325,20 +328,21 @@ class RadexStore:
 						raise
 					await asyncio.sleep(_spread(pause))
 					pause = min(2 * pause, 5.0)
+		finally:
+			lanes.give(managers)
 
-	def _lanes_of(
-		self, loop: asyncio.AbstractEventLoop, key: str, typed: bool
-	) -> list[asyncio.Lock]:
-		"""The lanes of the managers a call on ``key`` waits for, in the order
-		every call takes them."""
-		if self._hasher is None:
-			return []
-		keys = (key, _METADATA + key) if typed else (key,)
-		managers = sorted({self._hasher.manager_of(k) for k in keys})
+	def _lanes_of(self, loop: asyncio.AbstractEventLoop) -> _Lanes:
 		lanes = self._lanes.get(loop)
 		if lanes is None:
-			lanes = self._lanes[loop] = {}
-		return [lanes.setdefault(m, asyncio.Lock()) for m in managers]
+			lanes = self._lanes[loop] = _Lanes()
+		return lanes
+
+	def _managers_of(self, key: str, typed: bool) -> frozenset[int]:
+		"""The managers a call on ``key`` waits for; none without lanes."""
+		if self._hasher is None:
+			return frozenset()
+		keys = (key, _METADATA + key) if typed else (key,)
+		return frozenset(self._hasher.manager_of(k) for k in keys)
 
 	def _threads(self) -> ThreadPoolExecutor:
 		if self._executor is None:
@@ -401,6 +405,36 @@ class RadexStore:
 
 # RaDEX keeps a typed value's metadata under this prefix and the value's key.
 _METADATA = "metadata::"
+
+
+class _Lanes:
+	"""The managers the async calls of one event loop are using: one call at a
+	time per manager. A call takes the lanes of all its managers at once, and
+	waits for a busy one holding none: a call that waits for a manager that
+	does not answer holds no other manager's lane."""
+
+	def __init__(self) -> None:
+		self._busy: set[int] = set()
+		self._waiting: dict[int, list[asyncio.Future[None]]] = {}
+
+	async def take(self, managers: frozenset[int]) -> None:
+		while True:
+			busy = next((m for m in managers if m in self._busy), None)
+			if busy is None:
+				self._busy.update(managers)
+				return
+			freed = asyncio.get_running_loop().create_future()
+			self._waiting.setdefault(busy, []).append(freed)
+			await freed
+
+	def give(self, managers: frozenset[int]) -> None:
+		# Every call that waits for a freed lane looks again: the first to run
+		# takes it, if its other lanes are free; the others wait again.
+		for m in managers:
+			self._busy.discard(m)
+			for freed in self._waiting.pop(m, ()):
+				if not freed.done():
+					freed.set_result(None)
 
 
 def _spread(pause: float) -> float:

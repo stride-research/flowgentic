@@ -20,9 +20,11 @@ of their key.
   client of its own (`RadexStore(..., clients=8)`, and `attach(..., clients=)`).
   With a RaDEX that tells a key's manager (`DragonClient.manager_of`), each of
   the dictionary's managers has a lane: one async call at a time per manager
-  and event loop. A manager that does not answer holds the calls for its own
-  keys, and one thread; the others go on (`RadexStore.lanes` says whether the
-  store has lanes). `flowgentic.store.AsyncKeyValueStore` is the protocol of
+  and event loop. A call on two managers (a tensor's value and its metadata)
+  takes both lanes at once, and waits for a busy one holding neither. A
+  manager that does not answer holds the calls for its own keys, one thread,
+  and at most one other lane, that of the call in flight; the others go on
+  (`RadexStore.lanes` says whether the store has lanes). `flowgentic.store.AsyncKeyValueStore` is the protocol of
   a store with async calls.
 - **`RadexStore` makes a call that timed out again.** After RaDEX's
   `TimeoutError`, after a pause of 0.25 s that doubles up to 5 s, until
