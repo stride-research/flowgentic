@@ -8,6 +8,12 @@ one, and tools can share tensors through the same client.
   ``RadexStore.attach(descriptor)`` returns this process's one client for that
   dictionary: every attach costs Dragon channels, so a process attaches once.
   RaDEX is built from source; it is imported only when a store is attached.
+  A call that times out, as on a node that is slow for a while, is made again,
+  after a pause that grows, until ``deadline`` seconds have passed: a slow
+  manager delays its callers, and only one that stays silent fails them. Its
+  async calls (``aget``, ``aput``, ...) go to Dragon from a pool of clients,
+  one call at a time for each of the dictionary's managers: a manager that does
+  not answer holds the calls for its own keys, and the others go on.
 - ``MemoryStore``: a dictionary in this process, for tests and local runs. It
   pickles values as RaDEX does, so callers share no objects.
 
@@ -17,14 +23,30 @@ which holds for a store inside one job's allocation.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import os
 
 # Values come from processes of the same job.
 import pickle  # nosec B403
+import random
 import threading
+import time
+import weakref
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol, runtime_checkable
 
-__all__ = ["MISSING", "KeyValueStore", "MemoryStore", "RadexStore"]
+__all__ = [
+	"MISSING",
+	"AsyncKeyValueStore",
+	"KeyValueStore",
+	"MemoryStore",
+	"RadexStore",
+]
+
+log = logging.getLogger(__name__)
 
 
 class _Missing:
@@ -55,6 +77,20 @@ class KeyValueStore(Protocol):
 	def contains(self, key: str) -> bool:
 		"""Whether ``key`` holds a value."""
 		...
+
+
+@runtime_checkable
+class AsyncKeyValueStore(Protocol):
+	"""A store whose calls an event loop can await: each waits only for itself.
+	``LoopRunner`` uses them when the store has them."""
+
+	async def aget(self, key: str, default: Any = MISSING) -> Any: ...
+
+	async def aput(self, key: str, value: Any) -> None: ...
+
+	async def adelete(self, key: str) -> None: ...
+
+	async def acontains(self, key: str) -> bool: ...
 
 
 class MemoryStore:
@@ -102,13 +138,42 @@ class MemoryStore:
 
 
 class RadexStore:
-	"""RaDEX's Dragon client, as a ``KeyValueStore``. Use ``attach``."""
+	"""RaDEX's Dragon client, as a ``KeyValueStore``. Use ``attach``.
+
+	``timeout``: seconds each of Dragon's operations in a call may take, RaDEX's
+	attach timeout. A call whose operation times out is made again, after 0.25 s,
+	then twice as long each time up to 5 s, until ``deadline`` seconds have
+	passed since the call began; then the last timeout is raised. Every call is
+	safe to make again: a put replaces, and a delete checks first.
+	``timeouts``: the calls' operations that timed out.
+
+	Its calls (``get``, ``put``, ...) share one client, which makes one call at
+	a time: a call that waits for a manager that does not answer holds every
+	other call of the process. Its async calls (``aget``, ``aput``, ``adelete``,
+	``acontains``, ``aput_tensor``, ``aget_tensor``) do not. Each runs on one of
+	``clients`` threads, each with a client of its own, and waits off the event
+	loop. With a RaDEX that tells which manager holds a key
+	(``DragonClient.manager_of``), each manager has a lane: one async call at a
+	time per manager and event loop, which waits for its lane on the event
+	loop. A manager that does not answer then holds one thread, and only the
+	calls for its own keys; the others go on. Between attempts, a call holds
+	its lane and no thread. ``lanes``: whether the async calls have them.
+	"""
 
 	_clients: dict[str, RadexStore] = {}
 	_clients_lock = threading.Lock()
 
-	def __init__(self, descriptor: str, timeout: int = 30) -> None:
+	def __init__(
+		self,
+		descriptor: str,
+		timeout: int = 30,
+		deadline: float = 600.0,
+		clients: int = 8,
+	) -> None:
+		if clients < 1:
+			raise ValueError("clients must be at least 1")
 		try:
+			from radex import exceptions as radex_exceptions
 			from radex.clients.core import DragonClient
 			from radex.exceptions import KeyNotFoundError
 			from radex.handles.handles import IncomingHandle, OutgoingHandle
@@ -123,50 +188,225 @@ class RadexStore:
 			) from exc
 		self._client = DragonClient(descriptor, timeout)
 		self._missing = KeyNotFoundError
+		# A RaDEX without its own TimeoutError has nothing to make again.
+		self._slow = getattr(radex_exceptions, "TimeoutError", None) or ()
 		self._in = IncomingHandle
 		self._out = OutgoingHandle
+		self.timeout = timeout
+		self.deadline = deadline
+		self.timeouts = 0
+		self._count = threading.Lock()
+		self._descriptor = descriptor
+		self._new_client = DragonClient
+		# The async calls: their threads, each with its client, and the lanes.
+		self._clients_n = clients
+		self._executor: ThreadPoolExecutor | None = None
+		self._executor_lock = threading.Lock()
+		self._own = threading.local()
+		self.lanes = hasattr(DragonClient, "manager_of")
+		# Hashing a key sends nothing, but it takes its client's mutex: a
+		# client of its own answers while the others wait for managers.
+		self._hasher = DragonClient(descriptor, timeout) if self.lanes else None
+		self._lanes: weakref.WeakKeyDictionary[
+			asyncio.AbstractEventLoop, dict[int, asyncio.Lock]
+		] = weakref.WeakKeyDictionary()
 
 	@classmethod
-	def attach(cls, descriptor: str, timeout: int = 30) -> RadexStore:
-		"""This process's client for the dictionary ``descriptor`` names."""
+	def attach(
+		cls,
+		descriptor: str,
+		timeout: int = 30,
+		deadline: float = 600.0,
+		clients: int = 8,
+	) -> RadexStore:
+		"""This process's store for the dictionary ``descriptor`` names; the
+		first attach's ``timeout``, ``deadline`` and ``clients`` hold for the
+		process."""
 		with cls._clients_lock:
 			store = cls._clients.get(descriptor)
 			if store is None:
-				store = cls._clients[descriptor] = cls(descriptor, timeout)
+				store = cls._clients[descriptor] = cls(
+					descriptor, timeout, deadline, clients
+				)
 			return store
+
+	def _again(self, what: str, key: str, call: Callable[[], Any]) -> Any:
+		"""``call()``, made again after a timeout until ``deadline`` (see the class)."""
+		start = time.monotonic()
+		pause = 0.25
+		while True:
+			try:
+				return call()
+			except self._slow:
+				if not self._timed_out(what, key, start, pause):
+					raise
+				time.sleep(_spread(pause))
+				pause = min(2 * pause, 5.0)
+
+	def _timed_out(self, what: str, key: str, start: float, pause: float) -> bool:
+		"""Count a timeout; whether the call has time to be made again."""
+		with self._count:
+			self.timeouts += 1
+			first = self.timeouts == 1
+		waited = time.monotonic() - start
+		if waited + pause > self.deadline:
+			return False
+		log.log(
+			logging.WARNING if first else logging.DEBUG,
+			"the store's %s of %r timed out after %.0f s; again in %.2f s",
+			what,
+			key,
+			waited,
+			pause,
+		)
+		return True
+
+	# --- async calls ---------------------------------------------------------------
+
+	async def aget(self, key: str, default: Any = MISSING) -> Any:
+		try:
+			return await self._acall("get", key, False, lambda c: c.get_picklable(key))
+		except self._missing as exc:
+			if default is MISSING:
+				raise KeyError(key) from exc
+			return default
+
+	async def aput(self, key: str, value: Any) -> None:
+		await self._acall("put", key, False, lambda c: c.put_picklable(key, value))
+
+	async def adelete(self, key: str) -> None:
+		def delete(client: Any) -> None:
+			if client.contains(key):
+				client.delete_item(self._out(key))
+
+		await self._acall("delete", key, True, delete)
+
+	async def acontains(self, key: str) -> bool:
+		return await self._acall("contains", key, False, lambda c: c.contains(key))
+
+	async def aput_tensor(self, key: str, array: Any) -> None:
+		"""Store an array as a float64 tensor."""
+		import numpy as np
+
+		value = np.ascontiguousarray(array, dtype=np.float64)
+		await self._acall(
+			"put", key, True, lambda c: c.put_tensor(self._out(key), value)
+		)
+
+	async def aget_tensor(self, key: str) -> Any:
+		try:
+			return await self._acall(
+				"get", key, True, lambda c: c.get_tensor(self._in(key))
+			)
+		except self._missing as exc:
+			raise KeyError(key) from exc
+
+	async def _acall(
+		self, what: str, key: str, typed: bool, call: Callable[[Any], Any]
+	) -> Any:
+		"""``call(client)`` on a thread with a client of its own, in the lanes of
+		the managers it waits for, made again after a timeout as ``_again`` does.
+		``typed``: whether the call is also on the key's metadata, where RaDEX
+		keeps a typed value's (a tensor's) shape, under a key of its own. A call
+		cancelled while on its thread goes on there, out of its lanes."""
+		loop = asyncio.get_running_loop()
+		async with contextlib.AsyncExitStack() as lanes:
+			for lane in self._lanes_of(loop, key, typed):
+				await lanes.enter_async_context(lane)
+			start = time.monotonic()
+			pause = 0.25
+			while True:
+				try:
+					return await loop.run_in_executor(
+						self._threads(), self._on_own_client, call
+					)
+				except self._slow:
+					if not self._timed_out(what, key, start, pause):
+						raise
+					await asyncio.sleep(_spread(pause))
+					pause = min(2 * pause, 5.0)
+
+	def _lanes_of(
+		self, loop: asyncio.AbstractEventLoop, key: str, typed: bool
+	) -> list[asyncio.Lock]:
+		"""The lanes of the managers a call on ``key`` waits for, in the order
+		every call takes them."""
+		if self._hasher is None:
+			return []
+		keys = (key, _METADATA + key) if typed else (key,)
+		managers = sorted({self._hasher.manager_of(k) for k in keys})
+		lanes = self._lanes.get(loop)
+		if lanes is None:
+			lanes = self._lanes[loop] = {}
+		return [lanes.setdefault(m, asyncio.Lock()) for m in managers]
+
+	def _threads(self) -> ThreadPoolExecutor:
+		if self._executor is None:
+			with self._executor_lock:
+				if self._executor is None:
+					executor = ThreadPoolExecutor(
+						max_workers=self._clients_n, thread_name_prefix="radex-store"
+					)
+					weakref.finalize(self, executor.shutdown, wait=False)
+					self._executor = executor
+		return self._executor
+
+	def _on_own_client(self, call: Callable[[Any], Any]) -> Any:
+		"""``call`` with this thread's client, attached on the thread's first call."""
+		client = getattr(self._own, "client", None)
+		if client is None:
+			client = self._own.client = self._new_client(self._descriptor, self.timeout)
+		return call(client)
+
+	# --- calls ---------------------------------------------------------------------
 
 	def get(self, key: str, default: Any = MISSING) -> Any:
 		try:
-			return self._client.get_picklable(key)
+			return self._again("get", key, lambda: self._client.get_picklable(key))
 		except self._missing as exc:
 			if default is MISSING:
 				raise KeyError(key) from exc
 			return default
 
 	def put(self, key: str, value: Any) -> None:
-		self._client.put_picklable(key, value)
+		self._again("put", key, lambda: self._client.put_picklable(key, value))
 
 	def delete(self, key: str) -> None:
-		# Deleting a missing key blocks for the attach timeout: check first.
-		if self._client.contains(key):
-			self._client.delete_item(self._out(key))
+		# Deleting a missing key blocks for the attach timeout: check first, in
+		# every attempt, as an earlier one may have deleted it.
+		def delete() -> None:
+			if self._client.contains(key):
+				self._client.delete_item(self._out(key))
+
+		self._again("delete", key, delete)
 
 	def contains(self, key: str) -> bool:
-		return self._client.contains(key)
+		return self._again("contains", key, lambda: self._client.contains(key))
 
 	def put_tensor(self, key: str, array: Any) -> None:
 		"""Store an array as a float64 tensor."""
 		import numpy as np
 
-		self._client.put_tensor(
-			self._out(key), np.ascontiguousarray(array, dtype=np.float64)
-		)
+		value = np.ascontiguousarray(array, dtype=np.float64)
+		self._again("put", key, lambda: self._client.put_tensor(self._out(key), value))
 
 	def get_tensor(self, key: str) -> Any:
 		try:
-			return self._client.get_tensor(self._in(key))
+			return self._again(
+				"get", key, lambda: self._client.get_tensor(self._in(key))
+			)
 		except self._missing as exc:
 			raise KeyError(key) from exc
+
+
+# RaDEX keeps a typed value's metadata under this prefix and the value's key.
+_METADATA = "metadata::"
+
+
+def _spread(pause: float) -> float:
+	"""A pause, spread out: the callers of a manager that answers again should
+	not all come back at once."""
+	return pause * random.uniform(0.75, 1.25)  # noqa: S311  # nosec B311
 
 
 def _reset_radex_clients_after_fork() -> None:

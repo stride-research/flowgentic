@@ -41,7 +41,7 @@ from flowgentic.loop import (
     LoopRunner,
     ModelCallLimitExceeded,
 )
-from flowgentic.store import MemoryStore
+from flowgentic.store import MISSING, AsyncKeyValueStore, MemoryStore
 from flowgentic import _agents
 from flowgentic.tools import ToolRuntime, ToolSetupError, mcp_tool, task_tool
 
@@ -191,6 +191,147 @@ async def test_an_agent_that_never_suspends_never_touches_the_store():
     ).run(inputs(5))
     assert report.finished == 5
     assert store.calls == {}
+
+
+class SlowStore(CountingStore):
+    """A store whose calls for one key wait in the caller's thread, as a store's
+    calls wait for a manager on a slow node; it notes the threads that call it."""
+
+    def __init__(self, slow_key: str = "", seconds: float = 1.0) -> None:
+        super().__init__()
+        self.slow_key, self.seconds = slow_key, seconds
+        self.threads: set[str] = set()
+        self.started: Counter[str] = Counter()
+
+    def _wait(self, what, key):
+        self.threads.add(threading.current_thread().name)
+        self.started[what] += 1
+        if key == self.slow_key:
+            time.sleep(self.seconds)
+
+    def get(self, key, *default):
+        self._wait("get", key)
+        return super().get(key, *default)
+
+    def put(self, key, value):
+        self._wait("put", key)
+        super().put(key, value)
+
+    def delete(self, key):
+        self._wait("delete", key)
+        super().delete(key)
+
+
+async def test_a_slow_store_holds_only_the_agents_that_wait_for_it():
+    session = await thread_session()
+    store = SlowStore("loop/agent-0", seconds=1.0)
+    t0 = time.monotonic()
+    ends = {}
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+    )
+    host = AgentHost(runner, stagger=FAST, on_done=lambda result, out: ends.__setitem__(result.id, time.monotonic() - t0))
+    report = await host.run(inputs(10))
+    await session.close()
+    assert report.finished == 10
+    # agent-0's state takes 1 s to go in, 1 s to come back and 1 s to go; the
+    # others go on meanwhile, on the same event loop
+    assert ends["agent-0"] >= 3.0
+    assert max(t for agent, t in ends.items() if agent != "agent-0") < 1.0
+    assert store.threads and all(name.startswith("flowgentic-store") for name in store.threads)
+    assert store.keys() == []
+
+
+async def test_with_no_store_threads_the_loop_calls_the_store_itself():
+    session = await thread_session()
+    store = SlowStore()
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})),
+        [task_tool(simulate, suspend=True)],
+        runtime=ToolRuntime(session),
+        store=store,
+        store_threads=0,
+    )
+    report = await AgentHost(runner, stagger=FAST).run(inputs(3))
+    await session.close()
+    assert report.finished == 3
+    assert store.calls == {"put": 3, "get": 3, "delete": 3}
+    assert store.threads == {threading.current_thread().name}  # the event loop's
+    with pytest.raises(ValueError, match="store_threads"):
+        LoopRunner(transport(), store_threads=-1)
+
+
+class AsyncSlowStore(SlowStore):
+    """A ``SlowStore`` with async calls, as ``RadexStore`` has: the slow key's
+    calls wait on the event loop, without a thread."""
+
+    def __init__(self, slow_key: str = "", seconds: float = 1.0) -> None:
+        super().__init__(slow_key, seconds)
+        self.awaited: Counter[str] = Counter()
+
+    async def _await(self, what, key):
+        self.awaited[what] += 1
+        if key == self.slow_key:
+            await asyncio.sleep(self.seconds)
+
+    async def aget(self, key, default=MISSING):
+        await self._await("get", key)
+        return MemoryStore.get(self, key, default)
+
+    async def aput(self, key, value):
+        await self._await("put", key)
+        CountingStore.put(self, key, value)
+
+    async def adelete(self, key):
+        await self._await("delete", key)
+        CountingStore.delete(self, key)
+
+    async def acontains(self, key):
+        return MemoryStore.contains(self, key)
+
+
+async def test_the_loop_awaits_a_store_s_own_async_calls():
+    session = await thread_session()
+    store = AsyncSlowStore("loop/agent-0", seconds=1.0)
+    assert isinstance(store, AsyncKeyValueStore)
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})),
+        [task_tool(simulate, suspend=True)],
+        runtime=ToolRuntime(session),
+        store=store,
+    )
+    ends = {}
+    t0 = time.monotonic()
+    host = AgentHost(runner, stagger=FAST, on_done=lambda result, out: ends.__setitem__(result.id, time.monotonic() - t0))
+    report = await host.run(inputs(4))
+    await session.close()
+    assert report.finished == 4
+    assert store.awaited == {"put": 4, "get": 4, "delete": 4}
+    assert store.started == {}  # no call of the store's own: no thread for them
+    # agent-0's state takes 1 s to go in, 1 s to come back and 1 s to go
+    assert ends["agent-0"] >= 3.0
+    assert max(t for agent, t in ends.items() if agent != "agent-0") < 1.0
+    assert store.keys() == []
+
+
+async def test_an_agent_cancelled_while_its_state_goes_in_leaves_no_state():
+    session = await thread_session()
+    store = SlowStore("loop/agent-0", seconds=0.5)
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+    )
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
+    while not store.started["put"]:
+        await asyncio.sleep(0.01)
+    run.cancel()  # while its put waits
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    end = time.monotonic() + 5
+    while store.calls["delete"] < 1 and time.monotonic() < end:
+        await asyncio.sleep(0.05)  # the put lands, then its state goes
+    await session.close()
+    assert store.calls["put"] == 1 and store.calls["delete"] == 1
+    assert store.keys() == []
 
 
 async def test_a_call_id_reused_in_a_later_turn_is_a_new_task():

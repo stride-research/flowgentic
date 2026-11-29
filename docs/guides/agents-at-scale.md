@@ -270,6 +270,9 @@ on Dragon's resources:
   distributed dictionary; its endpoint's `serialize()` gives the descriptor.
   Each agent process attaches once, with `RadexStore.attach(descriptor)`, and
   passes the store to its `LoopRunner`, or to LangGraph's `KeyValueSaver`.
+  The loop awaits the store's async calls, so a manager on a slow node holds
+  only the agents whose keys it holds; tools that call the store from the
+  event loop should await them too (`await store.aget_tensor(key)`).
 - **The tasks.** Each agent process creates a RHAPSODY `Session` on a Dragon
   execution backend, and passes it to its `ToolRuntime`.
 - **The tool service.** One Dragon process runs `serve(requests, replies,

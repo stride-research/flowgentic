@@ -7,6 +7,40 @@ All notable changes to Flowgentic are recorded here. The format follows
 Tags `v0.1.0` (`3e43c13c`, 23 Sep 2025) and `0.2.0` (`72e972d4`, 2 Oct 2025)
 predate this changelog, so their changes are not listed here.
 
+## [Unreleased]
+
+One slow node no longer stalls every agent of a process: the store's calls wait
+off the event loop, and `RadexStore`'s async calls wait only for the manager
+of their key.
+
+### Added
+
+- **`RadexStore`'s async calls.** `aget`, `aput`, `adelete`, `acontains`,
+  `aput_tensor` and `aget_tensor` run on a pool of threads, each with a RaDEX
+  client of its own (`RadexStore(..., clients=8)`, and `attach(..., clients=)`).
+  With a RaDEX that tells a key's manager (`DragonClient.manager_of`), each of
+  the dictionary's managers has a lane: one async call at a time per manager
+  and event loop. A manager that does not answer holds the calls for its own
+  keys, and one thread; the others go on (`RadexStore.lanes` says whether the
+  store has lanes). `flowgentic.store.AsyncKeyValueStore` is the protocol of
+  a store with async calls.
+- **`RadexStore` makes a call that timed out again.** After RaDEX's
+  `TimeoutError`, after a pause of 0.25 s that doubles up to 5 s, until
+  `deadline` seconds have passed (`RadexStore(..., deadline=600.0)`); then the
+  last timeout is raised. A delete checks for its key in each attempt.
+  `RadexStore.timeouts` counts the operations that timed out; the first is
+  logged as a warning, the others at debug.
+- **`LoopRunner(store_threads=8)`:** the threads that call a store without
+  async calls; 0 calls it on the event loop.
+
+### Changed
+
+- **`LoopRunner` calls the store off the event loop.** It awaits a store's
+  async calls when it has them (`RadexStore`'s), and runs the others on its
+  store threads: a call that waits holds its agent, not the process's other
+  agents. A cancelled or abandoned agent's state is still deleted on the event
+  loop, before its host returns.
+
 ## [0.7.0] - 2026-11-29
 
 Agents at scale can serve: a host takes agents one at a time, as a server's
