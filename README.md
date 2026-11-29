@@ -22,6 +22,77 @@ Flowgentic's own agent loop and OpenAI-compatible model servers; LangGraph is
 optional.
 Documentation: [stride-research.github.io/flowgentic](https://stride-research.github.io/flowgentic/).
 
+## Where Flowgentic sits
+
+![Where Flowgentic sits: what uses it, what it uses, and the seams where another tool fits](docs/assets/diagrams/stack.svg)
+
+<!-- --8<-- [start:stack] -->
+The stack answers where Flowgentic sits: what uses it, what it uses, and which
+of those another tool can replace.
+
+Above Flowgentic are the systems whose agents it runs: agentic middleware such
+as AUTONMI, agents written as LangGraph graphs, and AsyncFlow workflows that
+call agents as tasks, such as the agentic ones built with Workflow Mini-Apps.
+Around it, the boxes in blue are seams, each named by its interface. The tool
+in each seam is an example of the layer: another tool that implements the
+interface can take its place, today or after the work below. The application
+starts the services among them and passes them in; Flowgentic starts none of
+them.
+
+| Seam | Interface | What Flowgentic ships | Another tool |
+| --- | --- | --- | --- |
+| Agent framework | The host's `Runner`: `start` and `resume` | `LoopRunner`, Flowgentic's own loop; `GraphRunner`, for LangGraph | After some work: another framework needs a runner, and an adapter for its tools |
+| Model servers | OpenAI-compatible HTTP, through a `Transport` | `HTTPTransport`, for vLLM, SGLang or a hosted API; `OpenAITransport`; LangChain chat models | Fits today: any server that speaks the API, or the application's own `Transport`, such as a stub for tests |
+| Store | `KeyValueStore`: `get`, `put`, `delete`, `contains` | `RadexStore`, on RaDEX under Dragon; `MemoryStore`, a dictionary in the process | Fits today: any object with these four methods |
+| MCP servers | MCP, by URL or a connect function | The tool service's MCP clients | Fits today: any MCP server |
+| Telemetry | The OpenTelemetry API | Spans and metrics from every part; `flowgentic.otlp`, to stream them to a collector | Fits today: any SDK and exporters the application sets up |
+| Task runtime | A RHAPSODY `Session`, or an AsyncFlow engine | `ToolRuntime` takes either; RHAPSODY runs on its own backends, such as Dragon or a local pool | After some work: another runtime needs a module like `flowgentic._rhapsody` |
+| Runtime | Processes, queues and memory, passed in | Dragon on an allocation; threads, `multiprocessing` queues and a dictionary locally | Fits today: Flowgentic imports nothing from Dragon |
+<!-- --8<-- [end:stack] -->
+
+## Architecture
+
+![Flowgentic's architecture: its components by module, and the interfaces at its edge](docs/assets/diagrams/architecture.svg)
+
+<!-- --8<-- [start:architecture] -->
+The architecture answers what Flowgentic's own components are, what each does,
+and which interfaces connect them to each other and to the systems around
+Flowgentic. Each runtime is reached through one private module, so the rest of
+Flowgentic does not depend on it. `LangGraphIntegration` is frozen: it gets
+fixes, not features.
+<!-- --8<-- [end:architecture] -->
+
+## How agents run
+
+![How agents run: N agent processes on an allocation, and one agent's calls to the model servers, the store, the task workers and the tool service](docs/assets/diagrams/execution.svg)
+
+<!-- --8<-- [start:execution] -->
+The execution model answers what happens, in order, when agents run, and in
+which process.
+
+1. **Start.** The application starts the model servers, the store, the tool
+   service and N agent processes, and passes each process what it uses. Each
+   process's `AgentHost` starts its agents, from a list or as they arrive, up
+   to a cap of live agents. Thousands of agents share the process's event
+   loop, each in one state at a time.
+2. **A model turn.** The loop sends the agent's model call through the fleet,
+   which admits it within this process's share of the caps and sends it to the
+   agent's replica of a model server.
+3. **A task tool.** The tool calls of a reply run at once. An inline tool runs
+   in the agent's process: an async one on the event loop, any other in a
+   thread pool. A task tool, such as a simulation, becomes a RHAPSODY task on
+   a worker, or a task of the application's AsyncFlow engine.
+4. **Suspend and resume.** While its task runs, the agent waits. If the tool
+   suspends it, which needs a store, the loop puts its messages in the store,
+   and the agent holds no memory in the process. When the task ends, the host resumes the agent, and the loop reads
+   its messages back.
+5. **An MCP tool.** An MCP tool goes to the tool service over queues: one
+   service calls the MCP servers for every agent process.
+6. **The end.** When the agent answers, the loop deletes its state from the
+   store, and the host hands its result to the application, through `on_done`
+   or the future that `submit` returned.
+<!-- --8<-- [end:execution] -->
+
 ## Status
 
 The agents-at-scale path, new in 0.5.0, is in active development. It runs many

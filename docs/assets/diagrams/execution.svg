@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1010" viewBox="0 0 1200 1010" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" role="img" aria-labelledby="exec-title exec-desc">
+  <title id="exec-title">How agents run: the agent processes on an allocation, and one agent's calls</title>
+  <desc id="exec-desc">The application starts the model servers, the store, the tool service and N agent processes. In each agent process, AgentHost starts agents up to a cap and resumes those whose task ended; thousands of agents share the process, each in one state. Inline tools run in the process: async ones on the event loop, others in a thread pool. Step 1: the application starts the agent processes and gives each its agents. Step 2: a model turn goes from the loop through the fleet, within the process's share of the caps, to the agent's replica of a model server, such as vLLM on one GPU. Step 3: a task tool becomes a RHAPSODY or AsyncFlow task on a worker, and its agent waits. Step 4: if the tool suspends its agent, the agent's messages go to the store, RaDEX, with one put, and come back with one get when its task ends. Step 5: an MCP tool goes to the tool service over queues. Step 6: when the agent ends, its state is deleted and its result goes back to the application. Dragon provides the processes, queues and memory; on a laptop, the same parts run on threads, local queues and a dictionary.</desc>
+  <defs>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1f5fbf"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="1010" fill="#ffffff"/>
+
+  <!-- Title -->
+  <text x="40" y="46" font-size="26" font-weight="bold" fill="#111">How agents run</text>
+  <text x="40" y="76" font-size="16" fill="#666">On an HPC allocation, under Dragon. Blue arrows are one agent's calls; grey ones are the application's.</text>
+  <text x="40" y="98" font-size="16" fill="#666">On a laptop the same parts run on threads, local queues and a dictionary. The numbers are the steps listed at the bottom.</text>
+
+  <!-- The application -->
+  <rect x="40" y="118" width="1120" height="68" rx="10" fill="none" stroke="#111" stroke-width="2"/>
+  <text x="60" y="146" font-size="18" font-weight="bold" fill="#222">Your application</text>
+  <text x="60" y="171" font-size="15" fill="#444">starts the model servers, the store, the tool service and N agent processes, and passes each process what it uses</text>
+
+  <path d="M400,186 V296" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <circle cx="400" cy="228" r="12" fill="#ffffff" stroke="#555" stroke-width="1.5"/>
+  <text x="400" y="233" font-size="13" font-weight="bold" fill="#555" text-anchor="middle">1</text>
+  <text x="420" y="233" font-size="14" fill="#555">start</text>
+  <path d="M600,300 V190" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <circle cx="600" cy="228" r="12" fill="#ffffff" stroke="#555" stroke-width="1.5"/>
+  <text x="600" y="233" font-size="13" font-weight="bold" fill="#555" text-anchor="middle">6</text>
+  <text x="620" y="233" font-size="14" fill="#555">results</text>
+
+  <!-- N agent processes: two copies behind the one shown -->
+  <rect x="80" y="276" width="740" height="552" rx="10" fill="#ffffff" stroke="#bbb" stroke-width="1.2"/>
+  <rect x="70" y="268" width="740" height="552" rx="10" fill="#ffffff" stroke="#999" stroke-width="1.2"/>
+  <rect x="60" y="260" width="740" height="552" rx="10" fill="#ffffff" stroke="#111" stroke-width="2"/>
+  <text x="80" y="288" font-size="18" font-weight="bold" fill="#222">Agent process <tspan font-weight="normal" font-size="15" fill="#666">· one of N; one Python process, one event loop</tspan></text>
+
+  <!-- AgentHost -->
+  <rect x="80" y="302" width="700" height="58" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="100" y="326" font-size="16" font-weight="bold" fill="#222">AgentHost</text>
+  <text x="100" y="348" font-size="14" fill="#444">starts agents, from a list or as they arrive, up to a cap; resumes those whose task ended</text>
+
+  <!-- The agents, each in one state -->
+  <g font-size="13" font-weight="bold" fill="#222">
+    <rect x="80" y="374" width="110" height="48" rx="5" fill="none" stroke="#888" stroke-width="1.2"/>
+    <text x="92" y="394">agent</text>
+    <rect x="200" y="374" width="110" height="48" rx="5" fill="none" stroke="#888" stroke-width="1.2"/>
+    <text x="212" y="394">agent</text>
+    <rect x="320" y="374" width="110" height="48" rx="5" fill="none" stroke="#888" stroke-width="1.2"/>
+    <text x="332" y="394">agent</text>
+    <rect x="440" y="374" width="110" height="48" rx="5" fill="none" stroke="#888" stroke-width="1.2"/>
+    <text x="452" y="394">agent</text>
+    <rect x="560" y="374" width="170" height="48" rx="5" fill="none" stroke="#999" stroke-width="1.2" stroke-dasharray="5 4"/>
+    <text x="572" y="394" fill="#777">agent</text>
+  </g>
+  <g font-size="11" font-family="Menlo, monospace" fill="#555">
+    <text x="92" y="412">WORKING</text>
+    <text x="212" y="412">MODEL_QUEUED</text>
+    <text x="332" y="412">MODEL_REQUEST</text>
+    <text x="452" y="412">TOOL_CALL</text>
+    <text x="572" y="412" fill="#777">TOOL_WAIT, suspended</text>
+  </g>
+  <text x="744" y="404" font-size="20" fill="#666">…</text>
+  <text x="80" y="442" font-size="13" fill="#666">thousands of agents per process, each in one state; dashed: one that waits suspended, its state in the store</text>
+
+  <!-- The loop -->
+  <rect x="80" y="456" width="250" height="340" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="100" y="482" font-size="16" font-weight="bold" fill="#222">loop <tspan font-weight="normal" font-size="13" fill="#888">LoopRunner</tspan></text>
+  <text x="100" y="506" font-size="14" fill="#444">each agent's turns:</text>
+  <text x="100" y="524" font-size="14" fill="#444">a model call, then all</text>
+  <text x="100" y="542" font-size="14" fill="#444">its tool calls at once,</text>
+  <text x="100" y="560" font-size="14" fill="#444">until it answers</text>
+  <text x="100" y="590" font-size="14" fill="#444">inline tools run here:</text>
+  <text x="100" y="608" font-size="14" fill="#444">async ones on the loop,</text>
+  <text x="100" y="626" font-size="14" fill="#444">others in a thread pool</text>
+  <text x="100" y="656" font-size="13" fill="#888">or GraphRunner, for</text>
+  <text x="100" y="673" font-size="13" fill="#888">a LangGraph graph</text>
+
+  <!-- Fleet, store, tool runtime -->
+  <rect x="380" y="456" width="400" height="76" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="400" y="482" font-size="16" font-weight="bold" fill="#222">fleet</text>
+  <text x="400" y="504" font-size="14" fill="#444">admits each call within this process's share</text>
+  <text x="400" y="522" font-size="14" fill="#444">of the caps, and sends it to the agent's replica</text>
+
+  <rect x="380" y="548" width="400" height="76" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="400" y="574" font-size="16" font-weight="bold" fill="#222">store</text>
+  <text x="400" y="596" font-size="14" fill="#444">a suspended agent's messages: one put,</text>
+  <text x="400" y="614" font-size="14" fill="#444">then one get when its task ends</text>
+
+  <rect x="380" y="640" width="400" height="156" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="400" y="666" font-size="16" font-weight="bold" fill="#222">tool runtime</text>
+  <text x="400" y="690" font-size="14" fill="#444">a task tool becomes a RHAPSODY or AsyncFlow</text>
+  <text x="400" y="708" font-size="14" fill="#444">task; its agent waits, and may suspend</text>
+  <text x="400" y="770" font-size="14" fill="#444">an MCP tool goes to the tool service</text>
+
+  <!-- One agent's calls inside the process -->
+  <path d="M330,494 H376" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+  <path d="M330,586 H376" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+  <path d="M330,718 H376" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+
+  <!-- Out of the process -->
+  <path d="M780,494 H856" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+  <circle cx="830" cy="494" r="12" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+  <text x="830" y="499" font-size="13" font-weight="bold" fill="#1f5fbf" text-anchor="middle">2</text>
+  <path d="M784,586 H856" fill="none" stroke="#1f5fbf" stroke-width="2" stroke-dasharray="6 4" marker-start="url(#ab)" marker-end="url(#ab)"/>
+  <circle cx="830" cy="586" r="12" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+  <text x="830" y="591" font-size="13" font-weight="bold" fill="#1f5fbf" text-anchor="middle">4</text>
+  <path d="M780,690 H856" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+  <circle cx="830" cy="690" r="12" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+  <text x="830" y="695" font-size="13" font-weight="bold" fill="#1f5fbf" text-anchor="middle">3</text>
+  <path d="M780,770 H856" fill="none" stroke="#1f5fbf" stroke-width="2" marker-end="url(#ab)"/>
+  <circle cx="830" cy="770" r="12" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+  <text x="830" y="775" font-size="13" font-weight="bold" fill="#1f5fbf" text-anchor="middle">5</text>
+
+  <!-- The services -->
+  <rect x="860" y="452" width="300" height="84" rx="8" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="880" y="478" font-size="16" font-weight="bold" fill="#222">Model servers <tspan font-weight="normal" font-size="14" fill="#666">· e.g. vLLM</tspan></text>
+  <text x="880" y="500" font-size="14" fill="#444">OpenAI-compatible HTTP,</text>
+  <text x="880" y="520" font-size="13" fill="#666">one replica per GPU</text>
+
+  <rect x="860" y="548" width="300" height="76" rx="8" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="880" y="574" font-size="16" font-weight="bold" fill="#222">Store <tspan font-weight="normal" font-size="14" fill="#666">· RaDEX</tspan></text>
+  <text x="880" y="596" font-size="14" fill="#444">Dragon's distributed dictionary,</text>
+  <text x="880" y="614" font-size="13" fill="#666">across the nodes</text>
+
+  <rect x="860" y="648" width="300" height="84" rx="8" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="880" y="674" font-size="16" font-weight="bold" fill="#222">Task workers</text>
+  <text x="880" y="696" font-size="14" fill="#444">of RHAPSODY, or of an AsyncFlow engine</text>
+  <text x="880" y="716" font-size="13" fill="#666">run task tools on the nodes' cores and GPUs</text>
+
+  <rect x="860" y="740" width="300" height="72" rx="8" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="880" y="764" font-size="16" font-weight="bold" fill="#222">Tool service <tspan font-weight="normal" font-size="14" fill="#666">· one process</tspan></text>
+  <text x="880" y="786" font-size="14" fill="#444">calls the application's MCP</text>
+  <text x="880" y="804" font-size="13" fill="#666">servers, for every agent process</text>
+
+  <!-- Dragon -->
+  <rect x="40" y="844" width="1120" height="52" rx="8" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="60" y="876" font-size="16" font-weight="bold" fill="#222">Dragon <tspan font-weight="normal" font-size="14" fill="#666">· processes, queues and distributed memory across the allocation's nodes</tspan></text>
+
+  <!-- The steps -->
+  <g font-size="15" fill="#444">
+    <circle cx="52" cy="925" r="11" fill="#ffffff" stroke="#555" stroke-width="1.5"/>
+    <text x="52" y="930" font-size="12" font-weight="bold" fill="#555" text-anchor="middle">1</text>
+    <text x="72" y="930">start: the application starts N processes and gives each its agents</text>
+    <circle cx="52" cy="953" r="11" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+    <text x="52" y="958" font-size="12" font-weight="bold" fill="#1f5fbf" text-anchor="middle">2</text>
+    <text x="72" y="958">a model turn: the loop, the fleet, the agent's replica</text>
+    <circle cx="52" cy="981" r="11" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+    <text x="52" y="986" font-size="12" font-weight="bold" fill="#1f5fbf" text-anchor="middle">3</text>
+    <text x="72" y="986">a task tool: a RHAPSODY or AsyncFlow task on a worker</text>
+    <circle cx="642" cy="925" r="11" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+    <text x="642" y="930" font-size="12" font-weight="bold" fill="#1f5fbf" text-anchor="middle">4</text>
+    <text x="662" y="930">meanwhile the agent may suspend: its state, put and read back</text>
+    <circle cx="642" cy="953" r="11" fill="#ffffff" stroke="#1f5fbf" stroke-width="1.5"/>
+    <text x="642" y="958" font-size="12" font-weight="bold" fill="#1f5fbf" text-anchor="middle">5</text>
+    <text x="662" y="958">an MCP tool, through the tool service, over queues</text>
+    <circle cx="642" cy="981" r="11" fill="#ffffff" stroke="#555" stroke-width="1.5"/>
+    <text x="642" y="986" font-size="12" font-weight="bold" fill="#555" text-anchor="middle">6</text>
+    <text x="662" y="986">the end: the agent's state is deleted; its result goes back</text>
+  </g>
+</svg>
