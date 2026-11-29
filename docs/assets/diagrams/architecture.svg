@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1030" viewBox="0 0 1200 1030" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Flowgentic's architecture: its components, by module, and the interfaces at its edge</title>
+  <desc id="arch-desc">Inside Flowgentic's boundary. Host: AgentHost runs a process's agents through a runner. Runners: LoopRunner, Flowgentic's own loop; GraphRunner, a LangGraph graph per agent; LangChain adapters. Services: the Fleet admits and routes model calls; the ToolRuntime runs task tools as tasks and sends MCP calls to the tool service; the store keeps suspended agents' state. Support: the agent context, the tool service, the runtime gateways to RHAPSODY and AsyncFlow, and telemetry. Workflows: bind_agent, accept, and the frozen LangGraphIntegration. An application or middleware uses AgentHost; an AsyncFlow workflow uses bind_agent. At the edge: LangGraph, LangChain, OpenAI-compatible HTTP, MCP, queues, RaDEX, RHAPSODY, AsyncFlow and OpenTelemetry.</desc>
+  <defs>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="1030" fill="#ffffff"/>
+
+  <!-- Title and key -->
+  <text x="40" y="46" font-size="26" font-weight="bold" fill="#111">Flowgentic's architecture</text>
+  <text x="40" y="76" font-size="16" fill="#666">Flowgentic's own components, by module, inside its boundary. Other systems appear only as interfaces at the edge:</text>
+  <text x="40" y="98" font-size="16" fill="#666">above it, what uses Flowgentic; below it, what Flowgentic uses.</text>
+
+  <rect x="40" y="118" width="30" height="18" rx="3" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="80" y="132" font-size="15" fill="#444">a component, with its module</text>
+  <rect x="310" y="118" width="30" height="18" rx="3" fill="none" stroke="#999" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text x="350" y="132" font-size="15" fill="#444">frozen: fixes only</text>
+  <path d="M510,127 H554" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="564" y="132" font-size="15" fill="#444">uses</text>
+  <text x="630" y="132" font-size="15" font-weight="bold" fill="#1f5fbf">blue <tspan font-weight="normal" fill="#444">what each component needs from other systems</tspan></text>
+
+  <!-- What uses Flowgentic -->
+  <g font-size="14" fill="#1f5fbf">
+    <text x="320" y="172" font-weight="bold" text-anchor="middle">an application or middleware</text>
+    <text x="320" y="190" font-size="13" text-anchor="middle">builds the parts; runs agents on a host</text>
+    <text x="1003" y="172" font-weight="bold" text-anchor="middle">an AsyncFlow workflow</text>
+    <text x="1003" y="190" font-size="13" text-anchor="middle">binds agents as its tasks</text>
+  </g>
+  <path d="M320,196 V266" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <path d="M1003,196 V266" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+
+  <!-- Boundary -->
+  <rect x="40" y="228" width="1120" height="694" rx="10" fill="none" stroke="#111" stroke-width="2.2"/>
+  <text x="1140" y="906" font-size="18" font-weight="bold" fill="#111" text-anchor="end">Flowgentic <tspan font-weight="normal" font-size="15" fill="#666">· the flowgentic package</tspan></text>
+
+  <g font-size="12" font-weight="bold" fill="#888" letter-spacing="1.2">
+    <text x="60" y="258">HOST</text>
+    <text x="866" y="258">WORKFLOWS</text>
+    <text x="60" y="420">RUNNERS</text>
+    <text x="60" y="584">SERVICES</text>
+    <text x="60" y="748">SUPPORT</text>
+  </g>
+
+  <!-- Row 1 -->
+  <rect x="60" y="270" width="788" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="76" y="298" font-size="16" font-weight="bold" fill="#222">AgentHost</text>
+  <text x="76" y="316" font-size="12" font-family="Menlo, monospace" fill="#888">host/</text>
+  <text x="76" y="338" font-size="14" fill="#444">runs a process's agents through a runner: a list with run, or one at a time with submit;</text>
+  <text x="76" y="356" font-size="14" fill="#444">caps the live agents, resumes those suspended on a task, counts agents by state</text>
+  <text x="76" y="374" font-size="13" fill="#1f5fbf">OpenTelemetry</text>
+
+  <rect x="866" y="270" width="274" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="882" y="298" font-size="16" font-weight="bold" fill="#222">bind_agent</text>
+  <text x="882" y="316" font-size="12" font-family="Menlo, monospace" fill="#888">agent.py</text>
+  <text x="882" y="338" font-size="14" fill="#444">an agent component as an</text>
+  <text x="882" y="356" font-size="14" fill="#444">AsyncFlow task, a span a call</text>
+  <text x="882" y="374" font-size="13" fill="#1f5fbf">AsyncFlow · OpenTelemetry</text>
+
+  <!-- Host to runners -->
+  <path d="M186,386 V428" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <path d="M454,386 V428" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="200" y="412" font-size="14" fill="#555">runs each agent through a runner</text>
+
+  <!-- Row 2 -->
+  <rect x="60" y="432" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="76" y="460" font-size="16" font-weight="bold" fill="#222">LoopRunner</text>
+  <text x="76" y="478" font-size="12" font-family="Menlo, monospace" fill="#888">loop/</text>
+  <text x="76" y="500" font-size="14" fill="#444">Flowgentic's own agent loop,</text>
+  <text x="76" y="518" font-size="14" fill="#444">on OpenAI-format messages</text>
+  <text x="76" y="536" font-size="13" fill="#1f5fbf">no other system</text>
+
+  <rect x="328" y="432" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="344" y="460" font-size="16" font-weight="bold" fill="#222">GraphRunner</text>
+  <text x="344" y="478" font-size="12" font-family="Menlo, monospace" fill="#888">langgraph/</text>
+  <text x="344" y="500" font-size="14" fill="#444">a LangGraph graph per agent;</text>
+  <text x="344" y="518" font-size="14" fill="#444">checkpoints in the store</text>
+  <text x="344" y="536" font-size="13" fill="#1f5fbf">LangGraph</text>
+
+  <rect x="596" y="432" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="612" y="460" font-size="16" font-weight="bold" fill="#222">LangChain adapters</text>
+  <text x="612" y="478" font-size="12" font-family="Menlo, monospace" fill="#888">langchain/</text>
+  <text x="612" y="500" font-size="14" fill="#444">its chat models as replicas,</text>
+  <text x="612" y="518" font-size="14" fill="#444">its tools in the loop</text>
+  <text x="612" y="536" font-size="13" fill="#1f5fbf">LangChain</text>
+
+  <rect x="866" y="432" width="274" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="882" y="460" font-size="16" font-weight="bold" fill="#222">accept</text>
+  <text x="882" y="478" font-size="12" font-family="Menlo, monospace" fill="#888">acceptance.py</text>
+  <text x="882" y="500" font-size="14" fill="#444">checks an agent's output</text>
+  <text x="882" y="518" font-size="14" fill="#444">before it becomes HPC work</text>
+  <text x="882" y="536" font-size="13" fill="#1f5fbf">OpenTelemetry</text>
+
+  <!-- Runners to services -->
+  <path d="M186,548 V592" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <path d="M454,548 V592" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <path d="M186,572 H722 V592" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="470" y="566" font-size="14" fill="#555">model calls, tools, state</text>
+
+  <!-- Row 3 -->
+  <rect x="60" y="596" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="76" y="624" font-size="16" font-weight="bold" fill="#222">Fleet</text>
+  <text x="76" y="642" font-size="12" font-family="Menlo, monospace" fill="#888">fleet/</text>
+  <text x="76" y="664" font-size="14" fill="#444">admits each model call</text>
+  <text x="76" y="682" font-size="14" fill="#444">under caps; picks a replica</text>
+  <text x="76" y="700" font-size="13" fill="#1f5fbf">OpenAI-compatible HTTP</text>
+
+  <rect x="328" y="596" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="344" y="624" font-size="16" font-weight="bold" fill="#222">ToolRuntime</text>
+  <text x="344" y="642" font-size="12" font-family="Menlo, monospace" fill="#888">tools/</text>
+  <text x="344" y="664" font-size="14" fill="#444">runs task tools as tasks;</text>
+  <text x="344" y="682" font-size="14" fill="#444">MCP calls go to the service</text>
+  <text x="344" y="700" font-size="13" fill="#1f5fbf">RHAPSODY · AsyncFlow</text>
+
+  <rect x="596" y="596" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="612" y="624" font-size="16" font-weight="bold" fill="#222">store</text>
+  <text x="612" y="642" font-size="12" font-family="Menlo, monospace" fill="#888">store/</text>
+  <text x="612" y="664" font-size="14" fill="#444">KeyValueStore: RadexStore,</text>
+  <text x="612" y="682" font-size="14" fill="#444">MemoryStore</text>
+  <text x="612" y="700" font-size="13" fill="#1f5fbf">RaDEX</text>
+
+  <rect x="866" y="596" width="274" height="116" rx="6" fill="none" stroke="#999" stroke-width="1.3" stroke-dasharray="5 4"/>
+  <text x="882" y="624" font-size="16" font-weight="bold" fill="#666">LangGraphIntegration</text>
+  <text x="882" y="642" font-size="12" font-family="Menlo, monospace" fill="#888">langgraph/main.py</text>
+  <text x="882" y="664" font-size="14" fill="#444">a graph's tools and nodes</text>
+  <text x="882" y="682" font-size="14" fill="#444">as AsyncFlow tasks</text>
+  <text x="882" y="700" font-size="13" fill="#1f5fbf">LangGraph · AsyncFlow</text>
+
+  <!-- ToolRuntime to the tool service and the gateways -->
+  <path d="M454,712 V756" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="444" y="740" font-size="14" fill="#555" text-anchor="end">MCP tools, over queues</text>
+  <path d="M560,712 V732 H700 V756" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="710" y="750" font-size="14" fill="#555">task tools</text>
+
+  <!-- Workflows to the gateways -->
+  <path d="M866,328 H857 V818 H852" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <path d="M866,654 H857" fill="none" stroke="#555" stroke-width="1.6"/>
+
+  <!-- Row 4 -->
+  <rect x="60" y="760" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="76" y="788" font-size="16" font-weight="bold" fill="#222">agent context</text>
+  <text x="76" y="806" font-size="12" font-family="Menlo, monospace" fill="#888">_agents.py</text>
+  <text x="76" y="828" font-size="14" fill="#444">the current agent and its</text>
+  <text x="76" y="846" font-size="14" fill="#444">state, for fleet and tools</text>
+  <text x="76" y="864" font-size="13" fill="#1f5fbf">no other system</text>
+
+  <rect x="328" y="760" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="344" y="788" font-size="16" font-weight="bold" fill="#222">tool service</text>
+  <text x="344" y="806" font-size="12" font-family="Menlo, monospace" fill="#888">tools/service.py · mcp.py</text>
+  <text x="344" y="828" font-size="14" fill="#444">one process calls MCP tools</text>
+  <text x="344" y="846" font-size="14" fill="#444">for many agent processes</text>
+  <text x="344" y="864" font-size="13" fill="#1f5fbf">MCP · queues</text>
+
+  <rect x="596" y="760" width="252" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="612" y="788" font-size="16" font-weight="bold" fill="#222">runtime gateways</text>
+  <text x="612" y="806" font-size="12" font-family="Menlo, monospace" fill="#888">_rhapsody.py · _asyncflow.py</text>
+  <text x="612" y="828" font-size="14" fill="#444">the one module that calls</text>
+  <text x="612" y="846" font-size="14" fill="#444">each runtime, in the trace</text>
+  <text x="612" y="864" font-size="13" fill="#1f5fbf">RHAPSODY · AsyncFlow</text>
+
+  <rect x="866" y="760" width="274" height="116" rx="6" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="882" y="788" font-size="16" font-weight="bold" fill="#222">telemetry</text>
+  <text x="882" y="806" font-size="11" font-family="Menlo, monospace" fill="#888">_telemetry.py · telemetry.py · otlp.py</text>
+  <text x="882" y="828" font-size="14" fill="#444">spans and metrics of every</text>
+  <text x="882" y="846" font-size="14" fill="#444">part; checks a run's export</text>
+  <text x="882" y="864" font-size="13" fill="#1f5fbf">OpenTelemetry</text>
+
+  <!-- The interfaces at the edge -->
+  <g font-size="15" fill="#1f5fbf">
+    <text x="40" y="958"><tspan font-weight="bold">LangGraph</tspan> · graphs, the checkpointer base</text>
+    <text x="40" y="982"><tspan font-weight="bold">LangChain</tspan> · chat models, tools, messages</text>
+    <text x="40" y="1006"><tspan font-weight="bold">OpenAI-compatible HTTP</tspan> · model servers</text>
+    <text x="420" y="958"><tspan font-weight="bold">MCP</tspan> · the application's MCP servers</text>
+    <text x="420" y="982"><tspan font-weight="bold">queues</tspan> · multiprocessing's or Dragon's</text>
+    <text x="420" y="1006"><tspan font-weight="bold">RaDEX</tspan> · Dragon's distributed dictionary</text>
+    <text x="800" y="958"><tspan font-weight="bold">RHAPSODY</tspan> · a Session, its tasks</text>
+    <text x="800" y="982"><tspan font-weight="bold">AsyncFlow</tspan> · engines, function tasks</text>
+    <text x="800" y="1006"><tspan font-weight="bold">OpenTelemetry</tspan> · the API; the SDK with otlp</text>
+  </g>
+</svg>

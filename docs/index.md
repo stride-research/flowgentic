@@ -11,6 +11,24 @@ Flowgentic's own agent loop and OpenAI-compatible model servers; LangGraph is
 optional. This
 documentation describes Flowgentic 0.7.0.
 
+## Where Flowgentic sits
+
+![Where Flowgentic sits: what uses it, what it uses, and the seams where another tool fits](assets/diagrams/stack.svg)
+
+--8<-- "README.md:stack"
+
+## Architecture
+
+![Flowgentic's architecture: its components by module, and the interfaces at its edge](assets/diagrams/architecture.svg)
+
+--8<-- "README.md:architecture"
+
+## How agents run
+
+![How agents run: N agent processes on an allocation, and one agent's calls to the model servers, the store, the task workers and the tool service](assets/diagrams/execution.svg)
+
+--8<-- "README.md:execution"
+
 ## Status
 
 The agents-at-scale path, new in 0.5.0, is in active development. It runs many

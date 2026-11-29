@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" role="img" aria-labelledby="stack-title stack-desc">
+  <title id="stack-title">Where Flowgentic sits: what uses it, what it uses, and which of those another tool can replace</title>
+  <desc id="stack-desc">Above Flowgentic, what uses it: AUTONMI, agentic middleware; LangGraph agents, graphs that Flowgentic runs; AsyncFlow workflows that call agents as tasks, with the agentic Workflow Mini-Apps on top; and, as other choices, A2A services or your own application. Flowgentic runs agents, thousands per process, each through a runner; admits and routes their model calls; keeps the state of agents that wait; runs MCP tools through its tool service; records spans and metrics; and runs task tools as tasks. Seams, named by their interface, where another tool fits today: model servers over OpenAI-compatible HTTP, such as vLLM or SGLang, or the application's own Transport; a store through Flowgentic's KeyValueStore, such as RaDEX; MCP servers; OpenTelemetry. Seams where another tool fits after some work: the agent framework, through the host's Runner, such as LangGraph through GraphRunner or Flowgentic's own loop; and the task runtime, a RHAPSODY Session or an AsyncFlow engine. Under it, the runtime: processes, queues and memory, such as Dragon across nodes or threads locally, which the application passes in.</desc>
+  <defs>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="1200" fill="#ffffff"/>
+
+  <!-- Title and key -->
+  <text x="40" y="46" font-size="26" font-weight="bold" fill="#111">Where Flowgentic sits</text>
+  <text x="40" y="76" font-size="16" fill="#666">What uses Flowgentic 0.7.0, and what it uses. Each box is a whole system; each arrow means "uses". A blue box is a seam,</text>
+  <text x="40" y="98" font-size="16" fill="#666">named by its interface: the tool in it is one Flowgentic is tested with, an example of the layer.</text>
+
+  <rect x="40" y="118" width="30" height="18" rx="3" fill="none" stroke="#111" stroke-width="2"/>
+  <text x="80" y="132" font-size="15" fill="#444">this package</text>
+  <rect x="210" y="118" width="30" height="18" rx="3" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="250" y="132" font-size="15" fill="#444">another tool fits today</text>
+  <rect x="440" y="118" width="30" height="18" rx="3" fill="none" stroke="#1f5fbf" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="480" y="132" font-size="15" fill="#444">another tool fits after some work</text>
+  <path d="M740,127 H784" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="794" y="132" font-size="15" fill="#444">uses</text>
+
+  <!-- What uses Flowgentic -->
+  <rect x="40" y="156" width="1120" height="160" rx="10" fill="none" stroke="#888" stroke-width="1.3"/>
+  <text x="60" y="184" font-size="18" font-weight="bold" fill="#222">Uses Flowgentic <tspan font-weight="normal" font-size="15" fill="#666">· middleware, agent frameworks and workflows; dashed: other choices</tspan></text>
+
+  <rect x="60" y="198" width="203" height="100" rx="6" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="74" y="224" font-size="17" font-weight="bold" fill="#222">AUTONMI</text>
+  <text x="74" y="248" font-size="14" fill="#444">agentic middleware:</text>
+  <text x="74" y="268" font-size="14" fill="#444">campaigns of agents</text>
+  <text x="74" y="288" font-size="14" fill="#444">on HPC</text>
+
+  <rect x="279" y="198" width="203" height="100" rx="6" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="293" y="224" font-size="17" font-weight="bold" fill="#222">LangGraph agents</text>
+  <text x="293" y="248" font-size="14" fill="#444">graphs, which</text>
+  <text x="293" y="268" font-size="14" fill="#444">Flowgentic runs</text>
+
+  <rect x="498" y="198" width="203" height="44" rx="6" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="512" y="217" font-size="15" font-weight="bold" fill="#222">Workflow Mini-Apps</text>
+  <text x="512" y="235" font-size="13" fill="#444">the agentic ones</text>
+  <rect x="498" y="250" width="203" height="48" rx="6" fill="none" stroke="#444" stroke-width="1.5"/>
+  <text x="512" y="271" font-size="17" font-weight="bold" fill="#222">AsyncFlow</text>
+  <text x="512" y="290" font-size="14" fill="#444">agents as their tasks</text>
+
+  <rect x="717" y="198" width="203" height="100" rx="6" fill="none" stroke="#888" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="731" y="224" font-size="17" font-weight="bold" fill="#444">A2A services</text>
+  <text x="731" y="248" font-size="14" fill="#444">agents that answer</text>
+  <text x="731" y="268" font-size="14" fill="#444">other agents' calls</text>
+
+  <rect x="936" y="198" width="203" height="100" rx="6" fill="none" stroke="#888" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="950" y="224" font-size="17" font-weight="bold" fill="#444">Your application</text>
+  <text x="950" y="248" font-size="14" fill="#444">or your own</text>
+  <text x="950" y="268" font-size="14" fill="#444">middleware</text>
+
+  <path d="M490,316 V340" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+
+  <!-- Flowgentic: one layer -->
+  <rect x="40" y="344" width="560" height="556" rx="10" fill="none" stroke="#111" stroke-width="2.2"/>
+  <text x="60" y="374" font-size="21" font-weight="bold" fill="#111">Flowgentic <tspan font-weight="normal" font-size="16" fill="#666">· this package</tspan></text>
+  <text x="60" y="402" font-size="15" fill="#444">runs agents, thousands per process, each through a runner:</text>
+  <text x="60" y="423" font-size="15" fill="#444">its own loop or LangGraph's; caps how many are live;</text>
+  <text x="60" y="444" font-size="15" fill="#444">binds agents as AsyncFlow tasks; checks their outputs</text>
+  <text x="60" y="512" font-size="15" fill="#444">admits and routes their model calls</text>
+  <text x="60" y="622" font-size="15" fill="#444">keeps the state of agents that wait</text>
+  <text x="60" y="732" font-size="15" fill="#444">runs MCP tools through its tool service</text>
+  <text x="60" y="842" font-size="15" fill="#444">records spans and metrics</text>
+  <text x="60" y="882" font-size="15" fill="#444">runs task tools as tasks</text>
+
+  <!-- Seams on the right -->
+  <path d="M602,397 H706" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="654" y="389" font-size="14" fill="#555" text-anchor="middle">agents</text>
+  <rect x="710" y="350" width="450" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="730" y="380" font-size="19" font-weight="bold" fill="#1f5fbf">Agent framework <tspan font-weight="normal" font-size="15">· the host's Runner</tspan></text>
+  <text x="730" y="406" font-size="16" fill="#222">e.g. LangGraph, through GraphRunner</text>
+  <text x="730" y="430" font-size="14" fill="#666">or Flowgentic's own loop; another needs a Runner for it</text>
+
+  <path d="M602,507 H706" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="654" y="499" font-size="14" fill="#555" text-anchor="middle">model calls</text>
+  <rect x="710" y="460" width="450" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="730" y="490" font-size="19" font-weight="bold" fill="#1f5fbf">Model servers <tspan font-weight="normal" font-size="15">· OpenAI-compatible HTTP</tspan></text>
+  <text x="730" y="516" font-size="16" fill="#222">e.g. vLLM or SGLang, in jobs of their own</text>
+  <text x="730" y="540" font-size="14" fill="#666">or a hosted API; or the application's own Transport</text>
+
+  <path d="M602,617 H706" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="654" y="609" font-size="14" fill="#555" text-anchor="middle">state</text>
+  <rect x="710" y="570" width="450" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="730" y="600" font-size="19" font-weight="bold" fill="#1f5fbf">Store <tspan font-weight="normal" font-size="15">· Flowgentic's KeyValueStore</tspan></text>
+  <text x="730" y="626" font-size="16" fill="#222">e.g. RaDEX, on Dragon's distributed dictionary</text>
+  <text x="730" y="650" font-size="14" fill="#666">or a dictionary in memory, locally</text>
+
+  <path d="M602,727 H706" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="654" y="719" font-size="14" fill="#555" text-anchor="middle">MCP calls</text>
+  <rect x="710" y="680" width="450" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="730" y="710" font-size="19" font-weight="bold" fill="#1f5fbf">MCP servers <tspan font-weight="normal" font-size="15">· MCP, by URL</tspan></text>
+  <text x="730" y="736" font-size="16" fill="#222">the application's own</text>
+  <text x="730" y="760" font-size="14" fill="#666">one tool service calls them for every agent process</text>
+
+  <path d="M602,837 H706" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="654" y="829" font-size="14" fill="#555" text-anchor="middle">records</text>
+  <rect x="710" y="790" width="450" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="730" y="820" font-size="19" font-weight="bold" fill="#1f5fbf">Telemetry <tspan font-weight="normal" font-size="15">· the OpenTelemetry API</tspan></text>
+  <text x="730" y="846" font-size="16" fill="#222">e.g. an OTLP collector and Grafana</text>
+  <text x="730" y="870" font-size="14" fill="#666">the application sets up the SDK and its exporters</text>
+
+  <!-- Task runtime and runtime -->
+  <path d="M200,900 V936" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="210" y="924" font-size="14" fill="#555">task tools</text>
+  <rect x="40" y="940" width="560" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2" stroke-dasharray="7 5"/>
+  <text x="60" y="970" font-size="19" font-weight="bold" fill="#1f5fbf">Task runtime <tspan font-weight="normal" font-size="15">· a RHAPSODY Session, or an AsyncFlow engine</tspan></text>
+  <text x="60" y="996" font-size="16" fill="#222">e.g. RHAPSODY: native Dragon on HPC, a local pool</text>
+  <text x="60" y="1020" font-size="14" fill="#666">ToolRuntime takes one of the two; another needs code in Flowgentic</text>
+
+  <path d="M200,1036 V1072" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ag)"/>
+  <text x="210" y="1060" font-size="14" fill="#555">processes</text>
+  <rect x="40" y="1076" width="560" height="96" rx="8" fill="none" stroke="#1f5fbf" stroke-width="2"/>
+  <text x="60" y="1106" font-size="19" font-weight="bold" fill="#1f5fbf">Runtime <tspan font-weight="normal" font-size="15">· processes, queues, memory</tspan></text>
+  <text x="60" y="1132" font-size="16" fill="#222">e.g. Dragon across nodes; threads locally</text>
+  <text x="60" y="1156" font-size="14" fill="#666">the application passes them in; Flowgentic imports no Dragon</text>
+</svg>
