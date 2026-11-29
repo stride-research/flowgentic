@@ -7,7 +7,7 @@ All notable changes to Flowgentic are recorded here. The format follows
 Tags `v0.1.0` (`3e43c13c`, 23 Sep 2025) and `0.2.0` (`72e972d4`, 2 Oct 2025)
 predate this changelog, so their changes are not listed here.
 
-## [0.7.0]
+## [0.7.0] - 2026-11-29
 
 Agents at scale can serve: a host takes agents one at a time, as a server's
 messages arrive, and answers each with a future of how its agent ended. The
