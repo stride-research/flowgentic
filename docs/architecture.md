@@ -1,5 +1,9 @@
 # Architecture
 
+![Flowgentic's architecture: its components by module, and the interfaces at its edge](assets/diagrams/architecture.svg)
+
+--8<-- "README.md:architecture"
+
 Flowgentic has two paths for agents on HPC resources.
 
 - **Agents at scale** runs many thousands of agents per process. An agent

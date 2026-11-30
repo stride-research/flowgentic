@@ -34,6 +34,10 @@ of their key.
   logged as a warning, the others at debug.
 - **`LoopRunner(store_threads=8)`:** the threads that call a store without
   async calls; 0 calls it on the event loop.
+- The README and the documentation site draw Flowgentic in three diagrams:
+  where it sits, with what uses it and the seams where another tool fits; its
+  architecture, by module; and how agents run on an HPC allocation, step by
+  step.
 
 ### Changed
 
@@ -1339,6 +1343,7 @@ on `main`.
   - Each test matrix job runs its own Python with the dev extra.
   - The bandit job runs again.
 
+[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.0...HEAD
 [0.7.0]: https://github.com/stride-research/flowgentic/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/stride-research/flowgentic/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/stride-research/flowgentic/compare/v0.5.0...v0.5.1
