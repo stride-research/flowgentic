@@ -1,10 +1,10 @@
 name: Newest dependency releases
 # Weekly, and by hand: the suite and the docs build on the newest releases the
 # dependency ranges allow, which a fresh install gets; and the suite on the
-# newest AsyncFlow and Academy releases beyond the ranges, so a coming AsyncFlow
-# 0.7 or Academy 2.0 shows up before anyone widens a range. A scheduled failure
-# within the ranges opens an issue; the job beyond the ranges reports without
-# failing the run.
+# newest AsyncFlow and Academy releases beyond the ranges, so AsyncFlow's next
+# minor release or Academy 2.0 shows up before anyone widens a range. A
+# scheduled failure within the ranges opens an issue; the job beyond the ranges
+# reports without failing the run.
 on:
   schedule:
     - cron: "17 6 * * 1"

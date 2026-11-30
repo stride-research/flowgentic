@@ -348,9 +348,9 @@ def test_metrics_stay_cumulative_whatever_the_environment_prefers(tmp_path):
 
 
 def test_the_example_keeps_a_tenth_of_its_agents_each_the_root_of_its_trace():
-	"""RHAPSODY's ``start_telemetry()`` leaves its session span current; the
-	example's agents must still start traces of their own, or every agent
-	follows the session's sampling and lands in one trace."""
+	"""RHAPSODY 0.7's ``start_telemetry()`` leaves its session span current
+	(0.8's does not); the example's agents must still start traces of their
+	own, or every agent follows the session's sampling and lands in one trace."""
 	with Receiver() as collector:
 		done = subprocess.run(
 			[sys.executable, str(EXAMPLE), "--agents", "300", "--otlp", collector.url],

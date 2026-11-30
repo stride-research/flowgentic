@@ -80,12 +80,12 @@ run, and a graph that should change between runs is built anew as a
 
 | Path | Agent framework | Runs tasks on | Python |
 | --- | --- | --- | --- |
-| Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 on a thread pool, in CI; RHAPSODY's native Dragon backend, not yet released, by hand | 3.11, 3.12, 3.13 |
+| Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 on a thread pool, in CI; RHAPSODY's native Dragon backend, not yet released, by hand | 3.11, 3.12, 3.13 |
 | AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
 
 Tested environment, from `uv.lock`: httpx 0.28.1, openai 3.36.1, LangGraph
 1.2.22, langgraph-checkpoint 4.3.2, langchain-core 1.8.3, langchain 1.5.0,
-rhapsody-py 0.7.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
+rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
 the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.45.2. CI runs the
 test suite on Python 3.11, 3.12 and 3.13, and on Python 3.11 with the lowest
 versions the dependency ranges allow; it also installs the wheel with the
@@ -103,12 +103,14 @@ metrics, and `httpx>=0.27,<1`, for the fleet's default transport,
   `>=1.0,<2.0`.
 - `openai`: `openai>=1.109,<4`, for `OpenAITransport`, the transport over the
   `openai` SDK.
-- `rhapsody`: `rhapsody-py>=0.7,<0.8`, for task tools.
+- `rhapsody`: `rhapsody-py>=0.7,<0.9`, for task tools.
 - `mcp`: `mcp>=2.3,<2.4`, for the tool service's MCP clients.
-- `asyncflow`: `radical-asyncflow>=0.7,<0.8`, because before 1.0 an AsyncFlow
+- `asyncflow`: `radical-asyncflow>=0.7,<0.9`, because before 1.0 an AsyncFlow
   minor release may break. 0.7 is the floor: it sets a task's uid when the
   task is called, which task tools on an engine record, and its task spans
-  name the backend each task ran on.
+  name the backend each task ran on. The suite passed on AsyncFlow 0.8.0 from
+  its release branch, before its release; the lock keeps 0.7.0 until 0.8.0 is
+  on PyPI.
 - `agents`: `rhapsody` and `mcp`, for agents at scale.
 - `otlp`: `opentelemetry-sdk>=1.43,<2` and
   `opentelemetry-exporter-otlp-proto-http>=1.43,<2`, for `flowgentic.otlp`,

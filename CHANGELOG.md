@@ -16,6 +16,23 @@ predate this changelog, so their changes are not listed here.
   architecture, by module; and how agents run on an HPC allocation, step by
   step.
 
+### Changed
+
+- Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8: the `rhapsody`
+  and `examples` extras allow `rhapsody-py>=0.7,<0.9`, and the `asyncflow`
+  extra `radical-asyncflow>=0.7,<0.9` (both were `<0.8`). The lock moves to
+  RHAPSODY 0.8.0, and CI runs the suite on it, and on 0.7.0 at the floor.
+  AsyncFlow 0.8.0 is not on PyPI yet: the suite passed on its release branch,
+  and the lock keeps 0.7.0 until it is.
+- RHAPSODY 0.8's `start_telemetry()` no longer leaves its `session` span
+  current in the caller's context, as 0.7's did. Without a span of the
+  application's own around the run, the session is now a trace of its own,
+  and each decision the root of another. A decision, its task and its model
+  call still form one trace. The AI-HPC demo's `--trace` keeps each run one
+  trace, on 0.7 and 0.8, with a span of its own around the run, the root of
+  the trace; [Telemetry](https://stride-research.github.io/flowgentic/features/telemetry/#set-it-up)
+  shows how.
+
 ## [0.7.0] - 2026-11-29
 
 Agents at scale can serve: a host takes agents one at a time, as a server's
