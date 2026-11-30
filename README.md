@@ -254,8 +254,8 @@ If you use Flowgentic in your work, please cite it. [CITATION.cff](https://githu
 holds the metadata, and GitHub's "Cite this repository" menu turns it into APA
 or BibTeX:
 
-> Alsaadi, A., Amirghofran, Y., Barbero, C., Cordovez, D., Dominguez, J.,
-> Oliveros, D., & Turilli, M. (2026). *Flowgentic* (Version 0.7.1) [Computer
+> Turilli, M., Alsaadi, A., Dominguez, J., Amirghofran, Y., Cordovez, D.,
+> Barbero, C., & Oliveros, D. (2026). *Flowgentic* (Version 0.7.1) [Computer
 > software]. https://github.com/stride-research/flowgentic
 
 ## License
