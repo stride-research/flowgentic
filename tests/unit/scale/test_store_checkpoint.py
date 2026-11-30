@@ -3,6 +3,7 @@ checkpointer over a store."""
 
 import asyncio
 import contextlib
+import math
 import operator
 import os
 import sys
@@ -16,9 +17,16 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
+from _basics import until
 
 from flowgentic.langgraph import KeyValueSaver
-from flowgentic.store import AsyncKeyValueStore, KeyValueStore, MemoryStore, RadexStore
+from flowgentic.store import (
+	AsyncKeyValueStore,
+	KeyValueStore,
+	MemoryStore,
+	RadexStore,
+	_Lanes,
+)
 
 
 class FakeRadex:
@@ -202,14 +210,6 @@ def test_radex_attach_is_once_per_descriptor(monkeypatch):
 	assert RadexStore.attach("d1") is RadexStore.attach("d1")
 	assert RadexStore.attach("d2") is not RadexStore.attach("d1")
 	assert fake.clients == 2
-
-
-async def until(condition, seconds: float = 10.0) -> None:
-	"""Wait, without holding the event loop, until ``condition()`` holds."""
-	end = time.monotonic() + seconds
-	while not condition():
-		assert time.monotonic() < end, "gave up waiting"
-		await asyncio.sleep(0.01)
 
 
 class Clock:
@@ -398,9 +398,37 @@ def test_a_radex_store_needs_a_client_for_its_async_calls(monkeypatch):
 
 def test_a_radex_store_needs_a_deadline_of_zero_or_more(monkeypatch):
 	FakeRadex().install(monkeypatch)
-	with pytest.raises(ValueError, match="deadline"):
-		RadexStore("d", deadline=-1)
+	for deadline in (-1, float("nan")):
+		with pytest.raises(ValueError, match="deadline"):
+			RadexStore("d", deadline=deadline)
 	RadexStore("d", deadline=0)  # no calls made again
+	RadexStore("d", deadline=float("inf"))  # none given up
+
+
+async def test_a_call_cancelled_as_its_lane_frees_is_cancelled_and_does_not_run():
+	"""On Python 3.11, ``wait_for`` returns normally, and swallows a cancel,
+	when its waiter is cancelled just after the future it waits for resolved: the
+	call would take the lane it was cancelled for, and run."""
+	lanes = _Lanes()
+	await lanes.take(frozenset({0}), time.monotonic() + 10)
+	waiter = asyncio.ensure_future(lanes.take(frozenset({0}), time.monotonic() + 10))
+	await asyncio.sleep(0.05)
+	lanes.give(frozenset({0}))  # the waiter's future is resolved ...
+	waiter.cancel()  # ... and the waiter is cancelled in the same iteration
+	with pytest.raises(asyncio.CancelledError):
+		await waiter
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_wait_for_a_lane_without_a_deadline_ends_when_the_lane_frees():
+	lanes = _Lanes()
+	await lanes.take(frozenset({0}), math.inf)
+	waiter = asyncio.ensure_future(lanes.take(frozenset({0}), math.inf))
+	await asyncio.sleep(0.05)
+	assert not waiter.done()
+	lanes.give(frozenset({0}))
+	await asyncio.wait_for(waiter, 5)
+	assert lanes._busy == {0}
 
 
 def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(monkeypatch, caplog):

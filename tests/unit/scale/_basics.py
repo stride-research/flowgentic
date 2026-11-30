@@ -4,7 +4,9 @@ messages. ``_support`` adds LangChain's."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from pydantic import BaseModel
@@ -13,6 +15,14 @@ from flowgentic.host import Agent, Stagger
 
 RUNS: dict[str, int] = {}
 _RUNS_LOCK = threading.Lock()
+
+
+async def until(condition, seconds: float = 10.0) -> None:
+    """Wait, without holding the event loop, until ``condition()`` holds."""
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "gave up waiting"
+        await asyncio.sleep(0.01)
 
 
 def count(name: str) -> None:

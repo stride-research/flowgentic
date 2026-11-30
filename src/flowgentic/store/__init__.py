@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 
 # Values come from processes of the same job.
@@ -154,7 +155,8 @@ class RadexStore:
 	then twice as long each time up to 5 s, until ``deadline`` seconds have
 	passed since the call was made, its wait for a lane included; then the last
 	timeout is raised, or, for a call that waited that long for a lane, a
-	timeout of the same kind. Every call is safe to make again: a put replaces,
+	timeout of the same kind. The last attempt begins before the deadline and
+	can end up to ``timeout`` after it. Every call is safe to make again: a put replaces,
 	and a delete checks first. A sync call made on the thread of a running
 	event loop is tried once, as in 0.6.0: the loop would wait for every pause,
 	and so would all its agents. ``timeouts``: the times a call's operation, or
@@ -189,7 +191,7 @@ class RadexStore:
 	) -> None:
 		if clients < 1:
 			raise ValueError("clients must be at least 1")
-		if deadline < 0:
+		if not deadline >= 0:  # not for a NaN either; infinity is allowed
 			raise ValueError("deadline must be 0 or more")
 		try:
 			from radex import exceptions as radex_exceptions
@@ -495,15 +497,20 @@ class _Lanes:
 			waiting = self._waiting.setdefault(busy, [])
 			waiting.append(freed)
 			try:
-				await asyncio.wait_for(freed, left)
-			except TimeoutError:
-				raise _NoLane from None
+				# Not ``wait_for``: on Python 3.11 it returns normally, and swallows
+				# the cancel, when its waiter is cancelled just after ``give`` freed
+				# the lane, and the call would run that was cancelled.
+				await asyncio.wait({freed}, timeout=None if left == math.inf else left)
+				woken = freed.done()
 			finally:
 				# A call that stops waiting, timed out or cancelled, leaves the list.
+				freed.cancel()
 				with contextlib.suppress(ValueError):
 					waiting.remove(freed)
 				if not waiting and self._waiting.get(busy) is waiting:
 					del self._waiting[busy]
+			if not woken:
+				raise _NoLane
 
 	def give(self, managers: frozenset[int]) -> None:
 		# Every call that waits for a freed lane looks again: the first to run
