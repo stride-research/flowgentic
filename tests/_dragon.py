@@ -3,8 +3,9 @@
 Tests marked ``dragon`` run the parts on a real Dragon runtime: RaDEX on a
 Dragon distributed dictionary made by RHAPSODY's ``DragonDataBackend``, Dragon
 processes and queues, and RHAPSODY's native Dragon backend. They need Dragon,
-RaDEX's Python client and a RHAPSODY with that backend, which no package
-index has, so CI skips them. Run them by hand, under ``dragon``::
+RaDEX's Python client, which is built from source, and RHAPSODY 0.8 or later,
+for that backend, and they run under the ``dragon`` launcher, so CI skips
+them. Run them by hand, under ``dragon``::
 
     dragon tests/dragon_pytest.py -m dragon tests
 

@@ -52,10 +52,10 @@ openai = [
     "openai>=1.109,<4",
 ]
 asyncflow = [
-    "radical-asyncflow>=0.7,<0.8",
+    "radical-asyncflow>=0.7,<0.9",
 ]
 rhapsody = [
-    "rhapsody-py>=0.7,<0.8",
+    "rhapsody-py>=0.7,<0.9",
 ]
 mcp = [
     "mcp>=2.3,<2.4",
@@ -76,7 +76,7 @@ examples = [
     "opentelemetry-sdk>=1.43,<2",
     "opentelemetry-instrumentation-genai-langchain>=1.3b0,<1.4",
     "opentelemetry-instrumentation-genai-openai>=1.3b0,<1.4",
-    "rhapsody-py[telemetry]>=0.7,<0.8",
+    "rhapsody-py[telemetry]>=0.7,<0.9",
 ]
 dev = [
     "flowgentic[examples,agents,openai,otlp]",

@@ -6,8 +6,9 @@ turns on OpenTelemetry's LangChain instrumentation for model, tool and graph
 spans and its OpenAI instrumentation, which adds the server's address to each
 model call, and gives RHAPSODY a processor for AsyncFlow's task spans. A
 logger provider receives the events, such as acceptance's evaluation results,
-which are log records. Every span and event goes to one file, one JSON object
-per line.
+which are log records. A span of the application's own holds the run, so the
+run is one trace. Every span and event goes to one file, one JSON object per
+line.
 """
 
 from __future__ import annotations
@@ -37,7 +38,12 @@ def _one_line(item: ReadableSpan | ReadableLogRecord) -> str:
 
 # --8<-- [start:run-trace]
 class RunTrace:
-    """The tracing of one run: the application's spans and events, and RHAPSODY's."""
+    """The tracing of one run: the application's spans and events, and RHAPSODY's.
+
+    ``span`` is the run's own span, the root of its one trace. ``run_trace()``
+    keeps it current while the run lasts, so RHAPSODY's session span, the
+    agents' decisions and the campaign's tasks all descend from it.
+    """
 
     def __init__(self, path: Path, service_name: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +65,7 @@ class RunTrace:
         for instrumentor in self._instrumentors:
             instrumentor.instrument()
         self._telemetry: Any = None
+        self.span = self._provider.get_tracer(__name__).start_span(service_name)
 
     async def attach(self, flow: WorkflowEngine) -> None:
         """Send the engine's task spans to the same file.
@@ -72,15 +79,18 @@ class RunTrace:
         )
 
     async def close(self) -> None:
-        """Stop RHAPSODY's telemetry, once the engine has shut down, and flush."""
-        if self._telemetry is not None:
-            await self._telemetry.stop()
-        for instrumentor in self._instrumentors:
-            instrumentor.uninstrument()
-        self._provider.shutdown()
-        self._events.shutdown()
-        self._file.close()
-# --8<-- [end:run-trace]
+        """Stop RHAPSODY's telemetry, once the engine has shut down, end the
+        run's span and flush, even if RHAPSODY's stop fails."""
+        try:
+            if self._telemetry is not None:
+                await self._telemetry.stop()
+        finally:
+            self.span.end()
+            for instrumentor in self._instrumentors:
+                instrumentor.uninstrument()
+            self._provider.shutdown()
+            self._events.shutdown()
+            self._file.close()
 
 
 @asynccontextmanager
@@ -93,6 +103,9 @@ async def run_trace(path: Path | None, service_name: str) -> AsyncIterator[
         return
     tracing = RunTrace(path, service_name)
     try:
-        yield tracing
+        # Current until the run ends; close() ends it after RHAPSODY's session
+        with trace.use_span(tracing.span):
+            yield tracing
     finally:
         await tracing.close()
+# --8<-- [end:run-trace]

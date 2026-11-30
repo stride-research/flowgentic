@@ -125,7 +125,7 @@ def check_engine(engine: WorkflowEngine) -> None:
 		raise ToolSetupError(
 			"Flowgentic's task tools read the engine's workflow scope "
 			f"(WorkflowEngine._workflow_id_ctx), which radical-asyncflow "
-			f"{installed} lacks: Flowgentic supports radical-asyncflow>=0.7,<0.8"
+			f"{installed} lacks: Flowgentic supports radical-asyncflow>=0.7,<0.9"
 		)
 
 

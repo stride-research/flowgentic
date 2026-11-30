@@ -51,9 +51,9 @@ _sessions: weakref.WeakKeyDictionary[Any, _Session] = weakref.WeakKeyDictionary(
 def _session(session: Any) -> _Session:
 	"""The session's record, made on first use.
 
-	A RHAPSODY 0.7 session that closes resolves the futures of the tasks it
-	drops on some backends and not on others, such as the thread-pool one, so a
-	run could wait forever on a task that will never end. The first use of a
+	A RHAPSODY 0.7 or 0.8 session that closes resolves the futures of the tasks
+	it drops on some backends and not on others, such as the thread-pool one, so
+	a run could wait forever on a task that will never end. The first use of a
 	session wraps its ``close``: once the session has closed, every run still
 	waiting on one of its tasks is told."""
 	try:

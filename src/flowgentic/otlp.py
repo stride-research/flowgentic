@@ -192,11 +192,12 @@ class OtlpTelemetry:
 		task, so with its agent; its metrics keep the SDK's default exemplars,
 		which ``OTEL_METRICS_EXEMPLAR_FILTER=always_off`` turns off.
 
-		``start_telemetry()`` also leaves RHAPSODY's ``session`` span current in
-		the caller's context until the session closes. Agents started there
-		are its children, and per-agent sampling follows it: every agent keeps
-		its spans, all in one trace. Start the agents in a context of their
-		own:
+		RHAPSODY 0.7's ``start_telemetry()`` also leaves its ``session`` span
+		current in the caller's context until the session closes; 0.8's does
+		not. Agents started under a current span, that one or one of the
+		application's, are its children, and per-agent sampling follows it:
+		every agent keeps its spans, or none does, all in one trace. Start the
+		agents in a context of their own:
 
 			token = context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
 			try:

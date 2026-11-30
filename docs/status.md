@@ -80,12 +80,12 @@ run, and a graph that should change between runs is built anew as a
 
 | Path | Agent framework | Runs tasks on | Python |
 | --- | --- | --- | --- |
-| Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 on a thread pool, in CI; RHAPSODY's native Dragon backend, not yet released, by hand | 3.11, 3.12, 3.13 |
+| Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 on a thread pool, in CI; RHAPSODY's native Dragon backend, released in 0.8, by hand | 3.11, 3.12, 3.13 |
 | AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
 
-Tested environment, from `uv.lock`: httpx 0.28.1, openai 3.36.1, LangGraph
-1.2.22, langgraph-checkpoint 4.3.2, langchain-core 1.8.3, langchain 1.5.0,
-rhapsody-py 0.7.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
+Tested environment, from `uv.lock`: httpx 0.29.0, openai 3.60.0, LangGraph
+1.2.24, langgraph-checkpoint 4.3.2, langchain-core 1.8.5, langchain 1.5.2,
+rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
 the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.45.2. CI runs the
 test suite on Python 3.11, 3.12 and 3.13, and on Python 3.11 with the lowest
 versions the dependency ranges allow; it also installs the wheel with the
@@ -103,12 +103,13 @@ metrics, and `httpx>=0.27,<1`, for the fleet's default transport,
   `>=1.0,<2.0`.
 - `openai`: `openai>=1.109,<4`, for `OpenAITransport`, the transport over the
   `openai` SDK.
-- `rhapsody`: `rhapsody-py>=0.7,<0.8`, for task tools.
+- `rhapsody`: `rhapsody-py>=0.7,<0.9`, for task tools.
 - `mcp`: `mcp>=2.3,<2.4`, for the tool service's MCP clients.
-- `asyncflow`: `radical-asyncflow>=0.7,<0.8`, because before 1.0 an AsyncFlow
+- `asyncflow`: `radical-asyncflow>=0.7,<0.9`, because before 1.0 an AsyncFlow
   minor release may break. 0.7 is the floor: it sets a task's uid when the
   task is called, which task tools on an engine record, and its task spans
-  name the backend each task ran on.
+  name the backend each task ran on. The suite passed on AsyncFlow's 0.8.0
+  release branch (`dc72a8b`), before its release.
 - `agents`: `rhapsody` and `mcp`, for agents at scale.
 - `otlp`: `opentelemetry-sdk>=1.43,<2` and
   `opentelemetry-exporter-otlp-proto-http>=1.43,<2`, for `flowgentic.otlp`,
@@ -142,8 +143,9 @@ Agents at scale:
   0.7.0 the example ran on the agent loop and, with `--runner graph`, as
   LangGraph graphs, and, with 200 agents arriving one at a time, on hosts that
   took them as they came. They passed under Dragon 0.15.0 on Python 3.12, with
-  RHAPSODY at commit `9e103fd`, whose native Dragon backend is not in a
-  release yet, and RaDEX at commit `9f9b0df`. The tests marked `dragon` make
+  RHAPSODY at commit `9e103fd`, before RHAPSODY 0.8.0 released its native
+  Dragon backend, and RaDEX at commit `9f9b0df`; they have not run on 0.8.0
+  yet. The tests marked `dragon` make
   these checks, the last one with the example's `--dragon` flag on the loop;
   the contributing guide says how to run them.
 - RaDEX has no package: `RadexStore` needs RaDEX's Python client built from
@@ -170,9 +172,10 @@ Agents at scale:
       unique ids, as vLLM and OpenAI do, are not affected.
     - `ToolRuntime(retained=...)` bounds what Flowgentic keeps of ended tasks,
       not what RHAPSODY keeps. Flowgentic drops a task's arguments and result
-      from its description once it has read them, but RHAPSODY 0.7 still keeps
-      each task's description for the life of its session, so a process's
-      memory still grows with the tasks it runs, by a few kilobytes a task.
+      from its description once it has read them, but RHAPSODY 0.7 and 0.8
+      still keep each task's description for the life of its session, so a
+      process's memory still grows with the tasks it runs, by a few kilobytes
+      a task.
 - The fleet:
     - Model admission is split among agent processes in static parts, exact
       with `Fleet(process=...)`: a process with fewer agents, or whose agents
@@ -264,7 +267,9 @@ The AsyncFlow path:
 - Tracing (see [Telemetry](features/telemetry.md)):
     - A model call inside an AsyncFlow task is a sibling of the task's span, not
       its child.
-    - AsyncFlow block spans hang from the session span, not from the caller's.
+    - AsyncFlow block spans hang from the application's span that was current
+      when the engine was created, or from the session span if none was; not
+      from the caller's.
     - No cost that a provider reports is recorded.
     - Acceptance's evaluation events are log records, emitted through Python's
       OpenTelemetry Logs API, which still lives in the module
