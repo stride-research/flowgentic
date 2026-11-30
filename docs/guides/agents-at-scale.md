@@ -171,7 +171,9 @@ therefore be safe to call from several threads at once**: `MemoryStore` and
 share, or `LoopRunner(..., store_threads=0)`, which calls it on the event loop,
 one call at a time. An agent that is cancelled, or that its host ends while it
 is suspended, does not wait for its state to go: the delete is begun at once
-and goes on in the background.
+and goes on in the background, and a new run of the same agent id waits for
+it. Await `runner.aclose()` before the process ends, so that those deletes
+finish.
 
 `--json` prints the whole summary, with each process's `HostReport` figures,
 the fleet's, the tools' and the loop's counters.
