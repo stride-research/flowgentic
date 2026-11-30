@@ -42,10 +42,11 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
   at debug.
 - **`LoopRunner(store_threads=8)`:** the threads that call a store without
   async calls; 0 calls it on the event loop.
-- **`LoopRunner.aclose(timeout=30.0)`** waits for the deletes of cancelled
-  agents' state that are still on their way, then closes the runner;
-  `stats()["deletes_left"]` counts those that were not done when the runner
-  closed, or when its loop ended, apart from `delete_failures`.
+- **`LoopRunner.aclose(timeout=30.0)`** waits for the puts that cancelled
+  agents left on their way to the store, and the deletes that follow them,
+  then closes the runner; `stats()["deletes_left"]` counts those that were not
+  done when the runner closed, or when its loop ended, apart from
+  `delete_failures`.
 - The README and the documentation site draw Flowgentic in three diagrams:
   where it sits, with what uses it and the seams where another tool fits; its
   architecture, by module; and how agents run on an HPC allocation, step by
@@ -70,18 +71,18 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
 - **`LoopRunner` calls the store off the event loop.** It awaits a store's
   async calls when it has them (`RadexStore`'s), and runs the others on its
   store threads: a call that waits holds its agent, not the process's other
-  agents. An agent that ends by itself still waits for its state to go. One
-  that is cancelled, or that its host ends while it is suspended, does not:
-  its delete is begun at once, off the event loop, and goes on after the host
-  returns, so that stopping a host never waits for the store, a manager that
-  does not answer included. Its state can still be in the store for a while
-  after the host returns. A new run of the same agent id waits for that
-  delete, or for a put that was cancelled, before it starts, resumes or
-  saves, so that it never loses its state to the old run's. A process that
-  ends first leaves the delete undone, unless it awaits `runner.aclose()`:
-  `close()` and a loop that ends count the deletes still on their way in
-  `deletes_left`, not in `delete_failures`, and log it once. A put that failed
-  after its agent was cancelled put no state, and is not deleted.
+  agents. An agent that ends by itself waits for its state to go. One that is
+  cancelled, or that its host ends while it is suspended, has its state
+  deleted on the event loop before its host returns, as in 0.7.0; a sync call
+  of `RadexStore` on the loop is tried once, so the loop waits for one call's
+  timeout at most. The exception is a put that was still on its way when the
+  agent was cancelled: it goes on, and its delete follows in the background.
+  A new run of the same agent id waits until what an earlier run left on its
+  way has ended, before it starts, resumes or saves. A process that ends first
+  loses that delete, unless it awaits `runner.aclose()`: `close()` and a loop
+  that ends count those still on their way in `deletes_left`, not in
+  `delete_failures`, and log it once. A put that failed after its agent was
+  cancelled put no state, and is not deleted.
 - **A custom store must be thread-safe.** `LoopRunner` now calls a store's
   sync calls from `store_threads` threads (8 by default), up to that many at
   once. `store_threads=0` restores the old behaviour: the calls are made on

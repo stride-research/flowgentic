@@ -150,7 +150,8 @@ runtime they run on, and the store.
 And its host, which builds each agent's input as a slot opens, runs the
 process's share of the agents, each starting a trace of its own (see
 [Live dashboard](../features/live-dashboard.md#stream-a-run-to-it)), and then
-stops the tool service client and closes the RHAPSODY session:
+stops the tool service client, closes the RHAPSODY session and awaits the loop
+runner's `aclose()`:
 
 ```python
 --8<-- "examples/agents-at-scale/campaign.py:host"
@@ -170,10 +171,13 @@ therefore be safe to call from several threads at once**: `MemoryStore` and
 `RadexStore` are; a store of your own needs a lock around what its calls
 share, or `LoopRunner(..., store_threads=0)`, which calls it on the event loop,
 one call at a time. An agent that is cancelled, or that its host ends while it
-is suspended, does not wait for its state to go: the delete is begun at once
-and goes on in the background, and a new run of the same agent id waits for
-it. Await `runner.aclose()` before the process ends, so that those deletes
-finish.
+is suspended, has its state deleted on the event loop before its host returns,
+as in 0.7.0; `RadexStore` tries a sync call on the loop once, so the loop waits
+for one call's timeout at most. A put that was still on its way when the agent
+was cancelled is the exception: it goes on, and its delete follows in the
+background. A new run of that agent id waits for both, and a process that ends
+while such a put is in flight should await `runner.aclose()`, as the example
+does, so that the delete is not lost.
 
 `--json` prints the whole summary, with each process's `HostReport` figures,
 the fleet's, the tools' and the loop's counters.

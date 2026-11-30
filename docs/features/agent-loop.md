@@ -92,13 +92,15 @@ on a laptop.
   that are suspended, or running since a suspension: what a Dragon dictionary,
   whose size is fixed, needs. An agent that never suspends never touches the
   store. An agent that ends by itself waits for its state to go, off the event
-  loop. One that is cancelled, or that its host ends while it is suspended,
-  does not: its delete is begun at once and goes on after the host returns, so
-  that stopping a host never waits for a slow store. A new run of the same
-  agent id waits for that delete before it starts. A process that ends first
-  would leave the delete undone: `await runner.aclose()` waits for the deletes
-  on their way, up to `timeout` seconds (30), and `deletes_left` in
-  `runner.stats()` counts those that were not done when the runner closed.
+  loop. One that is cancelled, or that its host ends while it is suspended, has
+  its state deleted on the event loop before its host returns, as in 0.7.0;
+  `RadexStore` tries a sync call on the loop once, so the loop waits for one
+  call's timeout at most. The exception is a put that was still on its way when
+  the agent was cancelled: it goes on, and its delete follows in the
+  background. A new run of that agent id waits until both have ended. A process
+  that ends while such a put is in flight should `await runner.aclose()`, which
+  waits for them, up to `timeout` seconds (30); `deletes_left` in
+  `runner.stats()` counts those still on their way when the runner closed.
 - **It never runs a call twice.** A task or MCP call is keyed by the agent, the
   turn (a token of the runner's own, the number of the agent's run on it, and
   the number of the model call that made it) and the call's id. When the
@@ -230,8 +232,8 @@ below.
 `runner.stats()` counts model calls, tool calls and their errors,
 suspensions, interrupts, and the store's puts, gets and deletes. A deletion
 that fails is logged and counted in `delete_failures`; the agent's outcome
-stands. A deletion that was still on its way when the runner closed, or its
-loop ended, is counted in `deletes_left`, and logged once.
+stands. A put or deletion that was still on its way when the runner closed,
+or its loop ended, is counted in `deletes_left`, and logged once.
 
 The agent's states are counted as the host's other parts count them: model
 calls in `MODEL_QUEUED` and `MODEL_REQUEST` (through the fleet, or around a
