@@ -758,9 +758,9 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.2.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "python-dotenv", marker = "extra == 'examples'", specifier = ">=1.0" },
-    { name = "radical-asyncflow", marker = "extra == 'asyncflow'", specifier = ">=0.7,<0.8" },
-    { name = "rhapsody-py", marker = "extra == 'rhapsody'", specifier = ">=0.7,<0.8" },
-    { name = "rhapsody-py", extras = ["telemetry"], marker = "extra == 'examples'", specifier = ">=0.7,<0.8" },
+    { name = "radical-asyncflow", marker = "extra == 'asyncflow'", specifier = ">=0.7,<0.9" },
+    { name = "rhapsody-py", marker = "extra == 'rhapsody'", specifier = ">=0.7,<0.9" },
+    { name = "rhapsody-py", extras = ["telemetry"], marker = "extra == 'examples'", specifier = ">=0.7,<0.9" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12.11" },
 ]
 provides-extras = ["langgraph", "openai", "asyncflow", "rhapsody", "mcp", "agents", "otlp", "examples", "dev"]
@@ -3050,16 +3050,16 @@ wheels = [
 
 [[package]]
 name = "rhapsody-py"
-version = "0.7.0"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "requests" },
     { name = "typeguard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2f/1c/9beff17fcea6420ef69bece7328c926930d7114eeb90f2525c83257a3ca7/rhapsody_py-0.7.0.tar.gz", hash = "sha256:0cbd9d475d824b71457ac8ec65ccde207919f4f6c211ea27cf0551f63ca1ece3", size = 276471, upload-time = "2026-11-10T01:14:36.319Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/a0/b77196636541b78371fa5e4efc1f28e65b29e39589f50dac7dc066020964/rhapsody_py-0.8.0.tar.gz", hash = "sha256:dc9a2d07abed1665f6b009cac37a08e2722ba6d03d41d3b12088b66611f9c19f", size = 475601, upload-time = "2026-11-30T02:04:40.392Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/21/7682588771f6721a2b30dda871bf95b92f8b9b61910023a4d98c2b0f497a/rhapsody_py-0.7.0-py3-none-any.whl", hash = "sha256:12849e0766832974d17fad3e0cc4155f6615a4cddb70014cb2fc9f59ccc0aa1c", size = 126725, upload-time = "2026-11-10T01:14:34.469Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/7f/430b099588134328fe8bae7f4849ab102cdfbfb738bef32dc12dfbf7ece4/rhapsody_py-0.8.0-py3-none-any.whl", hash = "sha256:642701151f81aa41b5ea30aad1e1429abe6fc962b4ee8d8d0939d940c2a260e1", size = 190711, upload-time = "2026-11-30T02:04:39.392Z" },
 ]
 
 [package.optional-dependencies]

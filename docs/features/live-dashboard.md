@@ -90,11 +90,12 @@ span is always kept; each `task` span is kept or dropped with the span that
 submitted the task, so with its agent; its metrics keep the SDK's default
 exemplars, which `OTEL_METRICS_EXEMPLAR_FILTER=always_off` turns off.
 
-`start_telemetry()` also leaves RHAPSODY's `session` span current in the
-caller's context, until the session closes. Agents started there would be
-its children, and per-agent sampling would follow the session, which is
-always kept: every agent would keep its spans, all in one trace. Start the
-agents in a context of their own, as the example does:
+RHAPSODY 0.7's `start_telemetry()` also leaves its `session` span current in
+the caller's context, until the session closes; 0.8's does not. Agents started
+under a current span, that one or one of the application's, would be its
+children, and per-agent sampling would follow it: every agent would keep its
+spans, or none would, all in one trace. Start the agents in a context of their
+own, as the example does:
 
 ```python
 from opentelemetry import context, trace

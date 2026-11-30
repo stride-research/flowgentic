@@ -456,8 +456,8 @@ async def run_agents(
         task = f"Find the best temperature for cand-{i:06d}"
         return {"messages": [{"role": "user", "content": task}]}
 
-    # Each agent starts a trace of its own, sampled on its own: RHAPSODY's
-    # start_telemetry() left its session span current.
+    # Each agent starts a trace of its own, sampled on its own, whatever span
+    # is current: RHAPSODY 0.7's start_telemetry() left its session span current.
     root = otel_context.attach(trace.set_span_in_context(trace.INVALID_SPAN))
     replies: dict[str, int] = {}
     try:

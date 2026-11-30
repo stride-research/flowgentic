@@ -3,6 +3,11 @@
 A decision bound with ``bind_agent`` calls a scripted OpenAI-compatible model
 inside an AsyncFlow task. OpenTelemetry's LangChain instrumentation records the
 model call, RHAPSODY records the task, and Flowgentic records the decision.
+
+RHAPSODY 0.7 leaves its ``session`` span current in the caller's context, so
+the decision is the session's child and the session joins the trace. 0.8 does
+not: the session is a trace of its own and the decision a root, unless a span
+of the application's own holds the run. The tests hold on both.
 """
 
 # ruff: noqa: S101
@@ -16,6 +21,7 @@ from typing import Any
 
 import pytest
 from langchain_openai import ChatOpenAI
+from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -113,7 +119,10 @@ async def test_decision_task_and_model_call_form_one_trace(
     task = only(spans, "task")
     chat = only(spans, "chat scripted-model")
 
-    assert {span.context.trace_id for span in spans} == {decision.context.trace_id}
+    # Every span but RHAPSODY's session, which only 0.7 makes the decision's parent
+    assert {
+        span.context.trace_id for span in spans if span.name != "session"
+    } == {decision.context.trace_id}
     assert task.parent.span_id == decision.context.span_id
     assert task.attributes["task_id"] == decision.attributes["flowgentic.task.uid"]
     assert "invoke_agent planner" in ancestors(chat, spans)
@@ -127,6 +136,23 @@ async def test_decision_task_and_model_call_form_one_trace(
         "gen_ai.usage.cache_read.input_tokens": 64,
         "gen_ai.usage.reasoning.output_tokens": 5,
     }
+
+
+async def test_a_span_around_the_run_holds_rhapsodys_session_too(
+    run_decision: RunDecision,
+) -> None:
+    with trace.get_tracer(__name__).start_as_current_span("run") as run:
+        spans = await run_decision(USAGE)
+
+    decision = only(spans, "invoke_agent planner")
+    session = only(spans, "session")
+    chat = only(spans, "chat scripted-model")
+    run_id = run.get_span_context()
+    assert {span.context.trace_id for span in spans} == {run_id.trace_id}
+    assert session.parent.span_id == run_id.span_id
+    assert "invoke_agent planner" in ancestors(chat, spans)
+    # 0.7: run > session > decision; 0.8: run > decision
+    assert decision.parent.span_id in {run_id.span_id, session.context.span_id}
 
 
 async def test_a_response_without_usage_records_none(

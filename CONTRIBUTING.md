@@ -42,9 +42,10 @@ uv run --extra dev pytest -q
 - Add tests that demonstrate the new behavior and prevent regressions.
 - Tests marked `dragon` run the agents-at-scale parts on a real Dragon runtime:
   RaDEX on a Dragon distributed dictionary, Dragon processes and queues, and
-  RHAPSODY's native Dragon backend. CI skips them, since Dragon, RaDEX and that
-  backend come from no package index. Run them by hand on a Linux machine
-  where all three are installed, under `dragon`:
+  RHAPSODY's native Dragon backend, which RHAPSODY 0.8 has. CI skips them:
+  they run under the `dragon` launcher, and RaDEX is built from source. Run
+  them by hand on a Linux machine where Dragon, RaDEX and RHAPSODY 0.8 are
+  installed, under `dragon`:
 
 ```bash
 dragon tests/dragon_pytest.py -m dragon tests

@@ -3,11 +3,14 @@
 Flowgentic records a run as OpenTelemetry spans and events that follow
 OpenTelemetry's
 [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai).
-An agent's decision, the AsyncFlow task it runs in, the model call it makes,
-the checks its output passed or failed, and the simulations the run launches
-form one trace. Agents run at scale, by an [agent host](agent-host.md), are
-also counted, in [metrics](#metrics): what the agents are doing, the host's
-own health, the tools' durations and the model fleet's load.
+An agent's decision, the AsyncFlow task it runs in and the model call it
+makes form one trace. A span of the application's own around the run makes the
+whole run one trace: the decisions, the checks their outputs passed or failed,
+the simulations the run launches and RHAPSODY's session; see
+[Set it up](#set-it-up). Agents run at scale, by an
+[agent host](agent-host.md), are also counted, in [metrics](#metrics): what
+the agents are doing, the host's own health, the tools' durations and the
+model fleet's load.
 
 Flowgentic depends on `opentelemetry-api` only. Until the application
 configures the OpenTelemetry SDK, every span, event and metric is a no-op.
@@ -373,15 +376,21 @@ file, one JSON object per line:
 --8<-- "examples/ai-hpc-coupling/tracing.py:run-trace"
 ```
 
-The runner creates a `RunTrace` before the engine. Then:
+The runner enters `run_trace()` before it creates the engine, and leaves it
+after the engine has shut down. In between, it calls `attach(flow)` once the
+engine exists, before the campaign's tasks run.
 
-1. It calls `attach(flow)` once the engine exists, before the campaign's tasks
-   run.
-2. It calls `close()` after the engine has shut down.
+`run_trace()` keeps the run's own span current while the run lasts, so the run
+is one trace: RHAPSODY's `session` span, the decisions, the checks and the
+tasks all descend from it. Without a span of the application's own, the run is
+several traces on RHAPSODY 0.8: the session's, with what the run does outside
+a decision, and one per decision. RHAPSODY 0.7 left its session span current
+in the caller's context, which made the session the run's root; 0.8 does not.
 
 `engine.shutdown()` does not stop RHAPSODY's telemetry, and RHAPSODY's
-`stop()` shuts down the processors it was given, so stop it last. The demo's
-runners take the same setup as an option:
+`stop()` shuts down the processors it was given, so `close()` stops it last,
+and then ends the run's span. The demo's runners take the same setup as an
+option:
 
 ```bash
 uv run --extra examples python examples/ai-hpc-coupling/augmented_campaign.py --trace spans.jsonl
@@ -400,11 +409,12 @@ The packages are in the `examples` extra:
 
 ## What a trace looks like
 
-The start of the augmented demo's trace, in rehearsal mode, where the agents
-make no model calls:
+The start of the augmented demo's trace on RHAPSODY 0.8, in rehearsal mode,
+where the agents make no model calls:
 
 ```text
-session                        backend=rhapsody
+ai-hpc-augmented-demo          the run's own span
+├─ session                     backend=rhapsody
 ├─ task                        executable=load_surrogate  task_id=task.000001
 ├─ task                        executable=propose_candidates
 ├─ invoke_agent planner        flowgentic.task.uid=task.000003  flowgentic.task.backend=ai
@@ -415,6 +425,9 @@ session                        backend=rhapsody
 ├─ invoke_agent analyst        …
 └─ invoke_agent supervisor     …
 ```
+
+On RHAPSODY 0.7, the tasks and decisions hang from `session` instead, under
+the run's span.
 
 The planner's LangGraph component runs inside its task, on the `ai` backend,
 and its spans nest under the decision. The `task` span's `backend` and
@@ -516,8 +529,9 @@ and the changelog lists each one.
 - A model call inside a task is a sibling of RHAPSODY's `task` span, under the
   caller's span, not its child: RHAPSODY creates the task span after the call,
   so the caller cannot hand it to the task.
-- An AsyncFlow block's span hangs from RHAPSODY's `session` span, not from the
-  span that called the block.
+- An AsyncFlow block's span hangs from the application's span that was
+  current when the engine was created, or, if none was, from RHAPSODY's
+  `session` span; not from the span that called the block.
 - No cost reported by a provider is recorded.
 - Without the OpenAI instrumentation, `chat` spans carry no `server.address`.
 
