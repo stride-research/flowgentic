@@ -206,7 +206,12 @@ class OtlpTelemetry:
 				context.detach(token)
 
 		Each call makes a new reader and span processor; RHAPSODY shuts them
-		down when its session closes."""
+		down when its telemetry stops. A session's ``close()`` stops it; an
+		AsyncFlow engine's ``shutdown()`` does not, so stop the manager
+		``start_telemetry()`` returned once the engine has shut down. Whatever
+		it exports, RHAPSODY's telemetry keeps every event and span in memory
+		while its manager lives, a few kilobytes a task, with no bound in
+		RHAPSODY 0.8."""
 		options: dict[str, Any] = {
 			"metric_readers": [self._reader(self._metric_exporter())],
 			"resource": self.resource,

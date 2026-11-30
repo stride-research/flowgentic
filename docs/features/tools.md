@@ -89,8 +89,8 @@ in one; the function itself is called as on a session, with no event loop
 running in its thread, so it may run one of its own, as `asyncio.run` does.
 
 The engine is the application's: Flowgentic neither starts it nor shuts it
-down. AsyncFlow 0.7.0 keeps every task, with its arguments and value, or a failed
-task's exception and its traceback, until the engine shuts down, so a
+down. AsyncFlow 0.7 and 0.8 keep every task, with its arguments and value, or
+a failed task's exception and its traceback, until the engine shuts down, so a
 campaign's memory grows with the tasks its agents ask for. A task still
 running when the engine shuts down ends with `TaskCancelled`, and so does one
 asked for after.
@@ -390,6 +390,23 @@ runtime = ToolRuntime(engine=flow, backend="compute", telemetry=telemetry)
 
 The telemetry must be that engine's own: the engine emits to no other, so
 another engine's is a `ValueError`.
+
+The telemetry is RHAPSODY's `TelemetryManager`, which keeps every event and
+every span of the engine's session in memory for as long as the manager
+lives, after `stop()` too, where its `summary()` and `task_spans()` read
+them: a few kilobytes a task, with no bound in RHAPSODY 0.8. With telemetry
+on, a process's memory grows with the tasks it runs: about 1 GB for 300,000
+tasks. The engine's `shutdown()` does not stop the telemetry, so the
+application stops it once the engine has shut down,
+which ends its resource polling and flushes what it exports:
+
+```python
+try:
+    ...  # the run
+finally:
+    await flow.shutdown()
+    await telemetry.stop()
+```
 
 The telemetry delivers its events in batches, after the fact. A task whose
 `TaskStarted` event has not arrived when the task ends, as can happen in a
