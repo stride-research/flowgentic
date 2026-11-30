@@ -347,13 +347,34 @@ def test_metrics_stay_cumulative_whatever_the_environment_prefers(tmp_path):
 	assert read_export(tmp_path).check(sampled=True) == []  # it refuses delta
 
 
-def test_the_example_keeps_a_tenth_of_its_agents_each_the_root_of_its_trace():
+# A sampled span of the application's, current when the example starts
+APP_TRACE = "0af7651916cd43dd8448eb211c80319c"
+UNDER_AN_APP_SPAN = f"""
+import runpy, sys
+from opentelemetry import context, trace
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+app = SpanContext(
+	int("{APP_TRACE}", 16), 0xB7AD6B7169203331, is_remote=False,
+	trace_flags=TraceFlags(TraceFlags.SAMPLED),
+)
+context.attach(trace.set_span_in_context(NonRecordingSpan(app)))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("under_an_app_span", [False, True], ids=["alone", "app-span"])
+def test_the_example_keeps_a_tenth_of_its_agents_each_the_root_of_its_trace(
+	under_an_app_span,
+):
 	"""RHAPSODY 0.7's ``start_telemetry()`` leaves its session span current
-	(0.8's does not); the example's agents must still start traces of their
-	own, or every agent follows the session's sampling and lands in one trace."""
+	(0.8's does not), and an application may have a span of its own current;
+	the example's agents must still start traces of their own, or every agent
+	follows that span's sampling and lands in one trace."""
+	python = [sys.executable, *(["-c", UNDER_AN_APP_SPAN] if under_an_app_span else [])]
 	with Receiver() as collector:
 		done = subprocess.run(
-			[sys.executable, str(EXAMPLE), "--agents", "300", "--otlp", collector.url],
+			[*python, str(EXAMPLE), "--agents", "300", "--otlp", collector.url],
 			capture_output=True,
 			text=True,
 			check=False,
@@ -371,6 +392,8 @@ def test_the_example_keeps_a_tenth_of_its_agents_each_the_root_of_its_trace():
 	assert {s.trace for s in tasks} <= kept
 	(session,) = [s for s in spans if (s.scope, s.name) == ("rhapsody", "session")]
 	assert session.trace not in kept
+	if under_an_app_span:  # the application's span was current: the case is real
+		assert session.trace == APP_TRACE
 
 
 def test_shutdown_with_the_collector_down_is_bounded():

@@ -529,8 +529,9 @@ and the changelog lists each one.
 - A model call inside a task is a sibling of RHAPSODY's `task` span, under the
   caller's span, not its child: RHAPSODY creates the task span after the call,
   so the caller cannot hand it to the task.
-- An AsyncFlow block's span hangs from RHAPSODY's `session` span, not from the
-  span that called the block.
+- An AsyncFlow block's span hangs from the application's span that was
+  current when the engine was created, or, if none was, from RHAPSODY's
+  `session` span; not from the span that called the block.
 - No cost reported by a provider is recorded.
 - Without the OpenAI instrumentation, `chat` spans carry no `server.address`.
 

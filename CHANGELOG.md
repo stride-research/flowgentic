@@ -22,8 +22,8 @@ predate this changelog, so their changes are not listed here.
   and `examples` extras allow `rhapsody-py>=0.7,<0.9`, and the `asyncflow`
   extra `radical-asyncflow>=0.7,<0.9` (both were `<0.8`). The lock moves to
   RHAPSODY 0.8.0, and CI runs the suite on it, and on 0.7.0 at the floor.
-  AsyncFlow 0.8.0 is not on PyPI yet: the suite passed on its release branch,
-  and the lock keeps 0.7.0 until it is.
+  The suite passed on AsyncFlow's 0.8.0 release branch (`dc72a8b`), before
+  its release.
 - RHAPSODY 0.8's `start_telemetry()` no longer leaves its `session` span
   current in the caller's context, as 0.7's did. Without a span of the
   application's own around the run, the session is now a trace of its own,

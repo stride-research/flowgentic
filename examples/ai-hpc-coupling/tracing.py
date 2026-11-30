@@ -80,15 +80,17 @@ class RunTrace:
 
     async def close(self) -> None:
         """Stop RHAPSODY's telemetry, once the engine has shut down, end the
-        run's span and flush."""
-        if self._telemetry is not None:
-            await self._telemetry.stop()
-        self.span.end()
-        for instrumentor in self._instrumentors:
-            instrumentor.uninstrument()
-        self._provider.shutdown()
-        self._events.shutdown()
-        self._file.close()
+        run's span and flush, even if RHAPSODY's stop fails."""
+        try:
+            if self._telemetry is not None:
+                await self._telemetry.stop()
+        finally:
+            self.span.end()
+            for instrumentor in self._instrumentors:
+                instrumentor.uninstrument()
+            self._provider.shutdown()
+            self._events.shutdown()
+            self._file.close()
 
 
 @asynccontextmanager
