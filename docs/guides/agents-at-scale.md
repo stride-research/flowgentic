@@ -173,8 +173,9 @@ share, or `LoopRunner(..., store_threads=0)`, which calls it on the event loop,
 one call at a time. An agent that is cancelled, or that its host ends while it
 is suspended, has its state deleted on the event loop before its host returns,
 as in 0.7.0; `RadexStore` tries a sync call on the loop once, so the loop waits
-for one call's timeout at most. A put that was still on its way when the agent
-was cancelled is the exception: it goes on, and its delete follows in the
+for one call's timeout at most per agent: cancelling N agents whose manager
+does not answer holds it for up to N timeouts, as in 0.7.0. A put that was
+still on its way when the agent was cancelled is the exception: it goes on, and its delete follows in the
 background. A new run of that agent id waits for both, and a process that ends
 while such a put is in flight should await `runner.aclose()`, as the example
 does, so that the delete is not lost.

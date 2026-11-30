@@ -95,8 +95,9 @@ on a laptop.
   loop. One that is cancelled, or that its host ends while it is suspended, has
   its state deleted on the event loop before its host returns, as in 0.7.0;
   `RadexStore` tries a sync call on the loop once, so the loop waits for one
-  call's timeout at most. The exception is a put that was still on its way when
-  the agent was cancelled: it goes on, and its delete follows in the
+  call's timeout at most per agent: cancelling N agents whose manager does not
+  answer holds it for up to N timeouts, as in 0.7.0. The exception is a put
+  that was still on its way when the agent was cancelled: it goes on, and its delete follows in the
   background. A new run of that agent id waits until both have ended. A process
   that ends while such a put is in flight should `await runner.aclose()`, which
   waits for them, up to `timeout` seconds (30); `deletes_left` in

@@ -75,8 +75,9 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
   cancelled, or that its host ends while it is suspended, has its state
   deleted on the event loop before its host returns, as in 0.7.0; a sync call
   of `RadexStore` on the loop is tried once, so the loop waits for one call's
-  timeout at most. The exception is a put that was still on its way when the
-  agent was cancelled: it goes on, and its delete follows in the background.
+  timeout at most per agent: cancelling N agents whose manager does not
+  answer holds it for up to N timeouts, as in 0.7.0. The exception is a put
+  that was still on its way when the agent was cancelled: it goes on, and its delete follows in the background.
   A new run of the same agent id waits until what an earlier run left on its
   way has ended, before it starts, resumes or saves. A process that ends first
   loses that delete, unless it awaits `runner.aclose()`: `close()` and a loop
