@@ -3,7 +3,8 @@
 A tool declares where it runs by how it is made:
 
 - **Inline:** any tool of the agent's framework, such as a LangChain ``@tool``.
-  It runs in the agent's process, on its event loop. For short Python.
+  It runs in the agent's process: an ``async`` tool on its event loop, any
+  other in a thread pool. For short Python.
 - **Task:** ``task_tool(fn)``. ``fn`` runs as a function task: compute the
   agent waits for, such as a simulation. It runs in the agent process's
   RHAPSODY session, or, in an AsyncFlow application, as an AsyncFlow task on a
@@ -462,7 +463,8 @@ class ToolRuntime:
 	that task tools run on, unless a tool names its own; by default the
 	session's or the engine's default. ``telemetry``: on an engine, the
 	telemetry ``engine.start_telemetry()`` returned, from which each task's
-	record takes its start. ``service``: a started
+	record takes its start; the engine's ``shutdown()`` does not stop it, so
+	the application does, after. ``service``: a started
 	``flowgentic.tools.service.ToolServiceClient``, for MCP tools. ``order``:
 	when tasks are submitted, ``Immediate()`` by default. ``place``: where
 	each task runs, below. ``retained``: of how many ended tasks the outcome is
@@ -486,8 +488,8 @@ class ToolRuntime:
 	run's record arrives: when the runtime has seen the run end, which for a
 	cancelled task is before its worker stops.
 
-	On an engine, AsyncFlow 0.7.0 keeps each task, with its value, or its exception
-	and the frames it passed through, until the engine shuts down; a task
+	On an engine, AsyncFlow 0.7 and 0.8 keep each task, with its value, or its
+	exception and the frames it passed through, until the engine shuts down; a task
 	still running then ends with ``TaskCancelled``, as on a session that
 	closes.
 

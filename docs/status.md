@@ -38,6 +38,14 @@ runs](features/tools.md#where-each-task-runs)); and runs a task again when its
 worker is lost ([A lost worker](features/tools.md#a-lost-worker)). It only
 adds to 0.6.0: an application on 0.6.0 needs no change.
 
+0.7.1 is the first release on PyPI. Its loop calls the store off the event
+loop, so that a slow store holds the agents that wait on it, not the
+process's others, and `RadexStore`'s async calls wait only for the manager of
+their key ([Agents at scale](guides/agents-at-scale.md#a-worked-example)). It
+installs beside RHAPSODY 0.8 and AsyncFlow 0.8. An application on 0.7.0 needs
+no change, unless it gives the loop a store of its own that is not
+thread-safe; the [changelog](changelog.md) says why.
+
 [Agents at scale](guides/agents-at-scale.md) shows the parts together, in an
 example that runs on a laptop, with or without LangGraph. Their interfaces
 may still change before 1.0, as the changelog will say.
@@ -81,11 +89,11 @@ run, and a graph that should change between runs is built anew as a
 | Path | Agent framework | Runs tasks on | Python |
 | --- | --- | --- | --- |
 | Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 on a thread pool, in CI; RHAPSODY's native Dragon backend, released in 0.8, by hand | 3.11, 3.12, 3.13 |
-| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
+| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7 and 0.8, local backends | 3.11, 3.12, 3.13 |
 
 Tested environment, from `uv.lock`: httpx 0.29.0, openai 3.60.0, LangGraph
 1.2.24, langgraph-checkpoint 4.3.2, langchain-core 1.8.5, langchain 1.5.2,
-rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
+rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.8.0, academy-py 1.0.0, and
 the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.45.2. CI runs the
 test suite on Python 3.11, 3.12 and 3.13, and on Python 3.11 with the lowest
 versions the dependency ranges allow; it also installs the wheel with the
@@ -93,6 +101,9 @@ versions the dependency ranges allow; it also installs the wheel with the
 runs the agent loop's tests, the default transport's and the agents-at-scale
 example there. A weekly workflow runs the
 suite, and builds the docs, on the newest releases within the ranges.
+
+Flowgentic is on PyPI from 0.7.1: `pip install flowgentic` installs the core,
+and `pip install "flowgentic[agents]"` the core with the `agents` extra.
 
 The core requires `pydantic`, `opentelemetry-api>=1.43,<2`, for its spans and
 metrics, and `httpx>=0.27,<1`, for the fleet's default transport,
@@ -108,8 +119,7 @@ metrics, and `httpx>=0.27,<1`, for the fleet's default transport,
 - `asyncflow`: `radical-asyncflow>=0.7,<0.9`, because before 1.0 an AsyncFlow
   minor release may break. 0.7 is the floor: it sets a task's uid when the
   task is called, which task tools on an engine record, and its task spans
-  name the backend each task ran on. The suite passed on AsyncFlow's 0.8.0
-  release branch (`dc72a8b`), before its release.
+  name the backend each task ran on.
 - `agents`: `rhapsody` and `mcp`, for agents at scale.
 - `otlp`: `opentelemetry-sdk>=1.43,<2` and
   `opentelemetry-exporter-otlp-proto-http>=1.43,<2`, for `flowgentic.otlp`,
@@ -144,12 +154,15 @@ Agents at scale:
   LangGraph graphs, and, with 200 agents arriving one at a time, on hosts that
   took them as they came. They passed under Dragon 0.15.0 on Python 3.12, with
   RHAPSODY at commit `9e103fd`, before RHAPSODY 0.8.0 released its native
-  Dragon backend, and RaDEX at commit `9f9b0df`; they have not run on 0.8.0
-  yet. The tests marked `dragon` make
-  these checks, the last one with the example's `--dragon` flag on the loop;
-  the contributing guide says how to run them.
+  Dragon backend, and RaDEX at commit `9f9b0df`. For 0.7.1, whose store calls
+  RaDEX from threads, the tests marked `dragon` passed under Dragon 0.15.0 on
+  Python 3.12, with RHAPSODY 0.8.0 from PyPI and RaDEX at commit `50449a0`.
+  The tests marked `dragon` make these checks, the last one with the
+  example's `--dragon` flag on the loop, with 200 agents; the contributing
+  guide says how to run them.
 - RaDEX has no package: `RadexStore` needs RaDEX's Python client built from
-  source with its C++ core.
+  source with its C++ core. It is not on PyPI, and no Flowgentic extra
+  installs it.
 - An agent resumes only in the process that suspended it, because that
   process awaits the agent's tasks.
 - A host that serves agents on demand keeps, until `stop`, the task
@@ -175,7 +188,10 @@ Agents at scale:
       from its description once it has read them, but RHAPSODY 0.7 and 0.8
       still keep each task's description for the life of its session, so a
       process's memory still grows with the tasks it runs, by a few kilobytes
-      a task.
+      a task. With its telemetry on, RHAPSODY 0.8 also keeps every event and
+      span of the session, a few kilobytes more a task, and an AsyncFlow
+      engine's `shutdown()` does not stop it: see
+      [Tool placement](features/tools.md#the-decision-record).
 - The fleet:
     - Model admission is split among agent processes in static parts, exact
       with `Fleet(process=...)`: a process with fewer agents, or whose agents
@@ -233,10 +249,10 @@ The AsyncFlow path:
   on RHAPSODY's thread-pool and process-pool backends and AsyncFlow's own
   `LocalExecutionBackend` only. Cancellation reaching in-flight
   AsyncFlow tasks is validated on local backends only.
-- Task tools on an AsyncFlow engine: AsyncFlow 0.7.0 keeps every task, with its
-  arguments and value, or a failed task's exception and its traceback, until
-  the engine shuts down, so a campaign's memory grows with the tasks its
-  agents ask for.
+- Task tools on an AsyncFlow engine: AsyncFlow 0.7 and 0.8 keep every task,
+  with its arguments and value, or a failed task's exception and its
+  traceback, until the engine shuts down, so a campaign's memory grows with
+  the tasks its agents ask for.
 - A task's record has a finish time only on an AsyncFlow engine, and a start
   time only when the application hands the runtime the engine's telemetry, on
   a backend that reports a task running (RHAPSODY's do; AsyncFlow's own
@@ -254,8 +270,8 @@ The AsyncFlow path:
 - The recipe for calling Academy agents from AsyncFlow tasks is tested with
   Academy's local exchange and AsyncFlow's local backend only; see
   [Academy actions as AsyncFlow tasks](guides/academy-on-asyncflow.md#limitations).
-- AsyncFlow 0.7 has no per-task retry or timeout, so applications wrap the
-  task calls that need them. A task tool's task can run again after its
+- AsyncFlow 0.7 and 0.8 have no per-task retry or timeout, so applications
+  wrap the task calls that need them. A task tool's task can run again after its
   worker was lost (`task_tool(fn, retries=..., retry_on=...)`), but nothing
   runs a task again after its own error, and nothing times it out. See
   [Retries and timeouts](guides/retries-and-timeouts.md).

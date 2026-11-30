@@ -639,7 +639,7 @@ wheels = [
 
 [[package]]
 name = "flowgentic"
-version = "0.7.0"
+version = "0.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -2890,7 +2890,7 @@ wheels = [
 
 [[package]]
 name = "radical-asyncflow"
-version = "0.7.0"
+version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
@@ -2898,9 +2898,9 @@ dependencies = [
     { name = "requests" },
     { name = "typeguard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5f/af/ac3214c66d09bbf752275a9a23fc153a46a317cf3904dc3d3e83edefd7af/radical_asyncflow-0.7.0.tar.gz", hash = "sha256:f52199ffc12caf6fa7668bb21b87064bd1e300e2f203abba6ed19c4fcf555216", size = 41709, upload-time = "2026-11-10T03:45:58.305Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b9/7e/c160ca121c4c17ebf9dfb12e18d65dfaea3d53b06f75527eaa4b9c31e0ae/radical_asyncflow-0.8.0.tar.gz", hash = "sha256:3889957c6745fbe6de855e19a573da7ffd1ae46df1bb164a97087c892d3797b4", size = 47013, upload-time = "2026-11-30T17:01:56.503Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/82/4c/00b89bf60e77fa8735927b3a099a7dbd0b4a950212b2432a79ed91495887/radical_asyncflow-0.7.0-py3-none-any.whl", hash = "sha256:22a141887c6749bf991d474da33591a4ed9eb0d4266ec37f2c150797c2617a41", size = 39298, upload-time = "2026-11-10T03:45:57.068Z" },
+    { url = "https://files.pythonhosted.org/packages/97/90/f312213fc23c00517a1f7e660d27248e4b51194aac20dbcb5542027bbc3b/radical_asyncflow-0.8.0-py3-none-any.whl", hash = "sha256:08926ee87c02a9c64f0b056a5c628837129e789fb0960cfaa05bafbc605c3674", size = 44502, upload-time = "2026-11-30T17:01:55.452Z" },
 ]
 
 [[package]]

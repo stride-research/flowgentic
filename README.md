@@ -24,7 +24,7 @@ Documentation: [stride-research.github.io/flowgentic](https://stride-research.gi
 
 ## Where Flowgentic sits
 
-![Where Flowgentic sits: what uses it, what it uses, and the seams where another tool fits](docs/assets/diagrams/stack.svg)
+![Where Flowgentic sits: what uses it, what it uses, and the seams where another tool fits](https://raw.githubusercontent.com/stride-research/flowgentic/main/docs/assets/diagrams/stack.svg)
 
 <!-- --8<-- [start:stack] -->
 The stack answers where Flowgentic sits: what uses it, what it uses, and which
@@ -52,7 +52,7 @@ them.
 
 ## Architecture
 
-![Flowgentic's architecture: its components by module, and the interfaces at its edge](docs/assets/diagrams/architecture.svg)
+![Flowgentic's architecture: its components by module, and the interfaces at its edge](https://raw.githubusercontent.com/stride-research/flowgentic/main/docs/assets/diagrams/architecture.svg)
 
 <!-- --8<-- [start:architecture] -->
 The architecture answers what Flowgentic's own components are, what each does,
@@ -64,7 +64,7 @@ fixes, not features.
 
 ## How agents run
 
-![How agents run: N agent processes on an allocation, and one agent's calls to the model servers, the store, the task workers and the tool service](docs/assets/diagrams/execution.svg)
+![How agents run: N agent processes on an allocation, and one agent's calls to the model servers, the store, the task workers and the tool service](https://raw.githubusercontent.com/stride-research/flowgentic/main/docs/assets/diagrams/execution.svg)
 
 <!-- --8<-- [start:execution] -->
 The execution model answers what happens, in order, when agents run, and in
@@ -108,13 +108,13 @@ LangGraph execution adapter (`LangGraphIntegration`) is frozen. New
 applications can bind agents with `bind_agent`, or run LangGraph on AsyncFlow
 directly.
 
-0.7.0 requires Python 3.11 or later, and installs each path's dependencies as
+0.7.1 requires Python 3.11 or later, and installs each path's dependencies as
 an extra.
 
 | Path | Agent framework | Runs tasks on | Python |
 | --- | --- | --- | --- |
 | Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 | 3.11, 3.12, 3.13 |
-| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
+| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7 and 0.8, local backends | 3.11, 3.12, 3.13 |
 
 [Project status](https://stride-research.github.io/flowgentic/status/) lists the tested versions, the known limitations
 and the archived branches.
@@ -173,7 +173,32 @@ The AsyncFlow path:
 
 ## Install
 
-From a clone, with the locked environment:
+From PyPI, with the extra of each path you use:
+
+```bash
+pip install "flowgentic[agents]"
+```
+
+Flowgentic's core installs no agent framework and no workflow engine. Each
+path is an extra:
+
+| Extra | Installs | For |
+| --- | --- | --- |
+| `agents` | `rhapsody` and `mcp` | Agents at scale |
+| `rhapsody` | RHAPSODY | Task tools on a RHAPSODY session |
+| `mcp` | The MCP SDK | The tool service's MCP clients |
+| `langgraph` | LangGraph and LangChain | LangGraph graphs on agents at scale (`agents,langgraph`), and the LangGraph integration on AsyncFlow (`langgraph,asyncflow`) |
+| `asyncflow` | RADICAL AsyncFlow | `bind_agent`, and task tools on an AsyncFlow engine |
+| `openai` | The `openai` SDK | `OpenAITransport`, the fleet's transport over the SDK |
+| `otlp` | The OpenTelemetry SDK and its OTLP/HTTP exporter | Streaming a run's telemetry to an OpenTelemetry collector, for a live dashboard |
+
+RaDEX, which keeps agents' state in a Dragon distributed dictionary on an
+allocation, is not on PyPI, and no extra installs it: `RadexStore` needs its
+Python client, built from source with its C++ core; see
+[radical-cybertools/radex](https://github.com/radical-cybertools/radex). A
+laptop needs neither RaDEX nor Dragon.
+
+The examples and the demos run from a clone, with the locked environment:
 
 ```bash
 git clone https://github.com/stride-research/flowgentic.git
@@ -181,21 +206,7 @@ cd flowgentic
 uv sync --locked
 ```
 
-Flowgentic's core installs no agent framework and no workflow engine. Each
-path is an extra: `agents` for agents at scale (`rhapsody` and `mcp`), with
-`langgraph` to run LangGraph graphs on them; `langgraph` and `asyncflow` for
-the LangGraph integration on AsyncFlow; `asyncflow` for `bind_agent`; `otlp`
-to stream a run's telemetry to an OpenTelemetry collector, for a live
-dashboard. The demos' `make` targets add what they need.
-
-Or build the wheel and install it into a new environment, with the extras you
-use:
-
-```bash
-uv build
-uv venv --python 3.11 flowgentic-env
-uv pip install --python flowgentic-env/bin/python "dist/flowgentic-0.7.0-py3-none-any.whl[agents]"
-```
+The demos' `make` targets add the extras they need.
 
 ## Run the examples
 
@@ -232,21 +243,21 @@ uv run --extra dev pytest -q
 uv run --extra dev mkdocs build --strict
 ```
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the environment, coding style,
+[CONTRIBUTING.md](https://github.com/stride-research/flowgentic/blob/main/CONTRIBUTING.md) covers the environment, coding style,
 tests and pull requests. Report bugs and requests as
 [GitHub issues](https://github.com/stride-research/flowgentic/issues/new).
-[CHANGELOG.md](CHANGELOG.md) lists the changes in each release.
+[CHANGELOG.md](https://github.com/stride-research/flowgentic/blob/main/CHANGELOG.md) lists the changes in each release.
 
 ## How to cite
 
-If you use Flowgentic in your work, please cite it. [CITATION.cff](CITATION.cff)
+If you use Flowgentic in your work, please cite it. [CITATION.cff](https://github.com/stride-research/flowgentic/blob/main/CITATION.cff)
 holds the metadata, and GitHub's "Cite this repository" menu turns it into APA
 or BibTeX:
 
 > Alsaadi, A., Amirghofran, Y., Barbero, C., Cordovez, D., Dominguez, J.,
-> Oliveros, D., & Turilli, M. (2026). *Flowgentic* (Version 0.7.0) [Computer
+> Oliveros, D., & Turilli, M. (2026). *Flowgentic* (Version 0.7.1) [Computer
 > software]. https://github.com/stride-research/flowgentic
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](https://github.com/stride-research/flowgentic/blob/main/LICENSE).

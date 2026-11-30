@@ -7,8 +7,14 @@ The agents run on Flowgentic's own agent loop, on OpenAI-compatible model
 servers such as vLLM and SGLang. LangGraph is optional:
 [With LangGraph](#with-langgraph) runs the same agents as a LangGraph graph.
 
-Flowgentic is not published on PyPI. Install it from a clone, with this path's
-extra, `agents` (RHAPSODY and MCP):
+Install Flowgentic from PyPI with this path's extra, `agents` (RHAPSODY and
+MCP), and `langgraph` as well to run LangGraph graphs:
+
+```bash
+pip install "flowgentic[agents]"
+```
+
+The worked example below runs from a clone, with the locked environment:
 
 ```bash
 git clone https://github.com/stride-research/flowgentic.git
@@ -16,16 +22,9 @@ cd flowgentic
 uv sync --locked --extra agents
 ```
 
-Or install a wheel, attached to a
-[release](https://github.com/stride-research/flowgentic/releases) or built
-from a clone with `uv build`, into your own environment:
-
-```bash
-uv pip install "dist/flowgentic-0.7.0-py3-none-any.whl[agents]"
-```
-
-RaDEX, which keeps agents' state in a Dragon distributed dictionary, is built
-from source with its C++ core: see
+RaDEX, which keeps agents' state in a Dragon distributed dictionary, is not on
+PyPI, and no extra installs it: its Python client is built from source with
+its C++ core; see
 [radical-cybertools/radex](https://github.com/radical-cybertools/radex). A
 laptop needs neither RaDEX nor Dragon: the worked example below runs without
 them.
@@ -340,7 +339,8 @@ adapted to Dragon, with 1,000 agents in two processes, on the loop and with
 arriving one at a time (`--arrivals`). They passed under
 Dragon 0.15.0 on Python 3.12, with RHAPSODY at commit `9e103fd`, before
 RHAPSODY 0.8.0 released its native Dragon backend, and RaDEX at commit
-`9f9b0df`; they have not run on 0.8.0 yet.
+`9f9b0df`. For 0.7.1, the tests marked `dragon` passed under Dragon 0.15.0 on
+Python 3.12, with RHAPSODY 0.8.0 from PyPI and RaDEX at commit `50449a0`.
 See [Project status](../status.md#known-limitations).
 
 ## With LangGraph

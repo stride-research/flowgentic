@@ -7,14 +7,28 @@ All notable changes to Flowgentic are recorded here. The format follows
 Tags `v0.1.0` (`3e43c13c`, 23 Sep 2025) and `0.2.0` (`72e972d4`, 2 Oct 2025)
 predate this changelog, so their changes are not listed here.
 
-## [Unreleased]
+## [0.7.1] - 2026-11-30
 
-One slow node no longer stalls every agent of a process: the store's calls wait
-off the event loop, and `RadexStore`'s async calls wait only for the manager
-of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
+Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra
+for each path. One slow node no longer stalls every agent of a process: the
+store's calls wait off the event loop, and `RadexStore`'s async calls wait
+only for the manager of their key. Flowgentic installs beside RHAPSODY 0.8
+and AsyncFlow 0.8.
 
 ### Added
 
+- **Flowgentic is on PyPI.** `pip install flowgentic` installs the core, and
+  each path is an extra: `agents` (`rhapsody` and `mcp`), `rhapsody`, `mcp`,
+  `asyncflow`, `langgraph`, `openai` and `otlp`. RaDEX is not on PyPI, and no
+  extra installs it: `RadexStore` needs RaDEX's Python client, built from
+  source. A published GitHub release uploads the sdist and the wheel to
+  TestPyPI, then to PyPI, through PyPI's trusted publishing, with
+  attestations (`.github/workflows/publish.yml`).
+- The tools and live-dashboard pages say what RHAPSODY's telemetry keeps:
+  every event and span of its session, in memory, a few kilobytes a task,
+  with no bound in RHAPSODY 0.8. An application stops the telemetry it
+  started on an AsyncFlow engine once the engine has shut down, since the
+  engine's `shutdown()` does not stop it.
 - **`RadexStore`'s async calls.** `aget`, `aput`, `adelete`, `acontains`,
   `aput_tensor` and `aget_tensor` run on a pool of threads, each with a RaDEX
   client of its own (`RadexStore(..., clients=8)`, and `attach(..., clients=)`).
@@ -57,9 +71,8 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
 - Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8: the `rhapsody`
   and `examples` extras allow `rhapsody-py>=0.7,<0.9`, and the `asyncflow`
   extra `radical-asyncflow>=0.7,<0.9` (both were `<0.8`). The lock moves to
-  RHAPSODY 0.8.0, and CI runs the suite on it, and on 0.7.0 at the floor.
-  The suite passed on AsyncFlow's 0.8.0 release branch (`dc72a8b`), before
-  its release.
+  RHAPSODY 0.8.0 and AsyncFlow 0.8.0, and CI runs the suite on them, and on
+  RHAPSODY 0.7.0 and AsyncFlow 0.7.0 at the floor.
 - RHAPSODY 0.8's `start_telemetry()` no longer leaves its `session` span
   current in the caller's context, as 0.7's did. Without a span of the
   application's own around the run, the session is now a trace of its own,
@@ -95,6 +108,17 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
 - **A process that uses `RadexStore`'s async calls attaches more Dragon
   clients:** up to `clients` more (8 by default), and one to hash keys, each
   with its own Dragon channels.
+- The package's metadata gives its license as an SPDX expression, `MIT`, and
+  the sdist and the wheel carry `LICENSE` (PEP 639). Building Flowgentic from
+  source needs setuptools 77 or later, which `pip` and `uv build` fetch.
+- The README's images and links are absolute, so that they work on PyPI's
+  page too.
+
+### Fixed
+
+- `flowgentic.tools` said that an inline tool runs on its agent's event loop.
+  An `async` one does; any other runs in a thread pool, so that it does not
+  hold the process's other agents.
 
 ## [0.7.0] - 2026-11-29
 
@@ -1392,7 +1416,7 @@ on `main`.
   - Each test matrix job runs its own Python with the dev extra.
   - The bandit job runs again.
 
-[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.0...HEAD
+[0.7.1]: https://github.com/stride-research/flowgentic/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/stride-research/flowgentic/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/stride-research/flowgentic/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/stride-research/flowgentic/compare/v0.5.0...v0.5.1
