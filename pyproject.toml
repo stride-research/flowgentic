@@ -1,8 +1,10 @@
 [project]
 name = "flowgentic"
-version = "0.7.0"
+version = "0.7.1"
 description = "Flowgentic runs LLM agents on HPC resources with the RADICAL stack: as AsyncFlow workflow tasks, and as agents at scale, on its own agent loop and OpenAI-compatible model servers, whose tools run as RHAPSODY tasks and whose state lives in RaDEX; LangGraph is optional."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Javier Dominguez", email = "jdominguez.ieu2023@student.ie.edu"},
     { name = "Yousef Amirghofran", email = "yamirghofran.ieu2023@student.ie.edu" },
@@ -102,7 +104,8 @@ Issues = "https://github.com/stride-research/flowgentic/issues"
 Changelog = "https://github.com/stride-research/flowgentic/blob/main/CHANGELOG.md"
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+# 77 reads `license` as an SPDX expression and `license-files` (PEP 639).
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

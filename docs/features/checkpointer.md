@@ -20,6 +20,7 @@ await graph.ainvoke(state, {"configurable": {"thread_id": agent_id}}, durability
 `flowgentic.store` needs no extra. `KeyValueSaver` needs the `langgraph`
 extra. `RadexStore` needs RaDEX's Python client, which is built from source
 with its C++ core: see [RaDEX](https://github.com/radical-cybertools/radex).
+RaDEX is not on PyPI, and no Flowgentic extra installs it.
 Tensors, in either store, need NumPy.
 
 ## Stores

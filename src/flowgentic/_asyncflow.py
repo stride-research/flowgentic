@@ -158,7 +158,7 @@ def workflow(engine: WorkflowEngine) -> str | None:
 	engine; ``None`` outside both.
 
 	AsyncFlow labels each task with it, and makes a task called in a block one
-	of the block's, cancelled with it. AsyncFlow 0.7 keeps it in a context
+	of the block's, cancelled with it. AsyncFlow 0.7 and 0.8 keep it in a context
 	variable of the engine's, with no public accessor: this is the one place
 	that reads it."""
 	return engine._workflow_id_ctx.get()

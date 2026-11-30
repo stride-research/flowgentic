@@ -10,7 +10,7 @@ that failed:
 | A model call: a rate limit, a server error, a lost connection | The provider SDK, through the chat model's `max_retries`; OpenAI's SDK retries twice by default. An agent built with `create_agent` can add `ModelRetryMiddleware` and `ModelFallbackMiddleware` | The chat model's `timeout` |
 | A tool in an agent loop | `ToolRetryMiddleware`, or the application around the tool call | The tool |
 | A graph node | LangGraph: `add_node(..., retry_policy=RetryPolicy(...))` | LangGraph: `add_node(..., timeout=...)`, from LangGraph 1.2 |
-| An AsyncFlow task | The application: AsyncFlow 0.7 has no per-task retry | The application: AsyncFlow 0.7 has no per-task timeout |
+| An AsyncFlow task | The application: AsyncFlow 0.7 and 0.8 have no per-task retry | The application: AsyncFlow 0.7 and 0.8 have no per-task timeout |
 | A task tool's task whose worker died | The application, through `task_tool(fn, retries=..., retry_on=...)`: `retry_on` says which errors mean a lost worker, and `fn` must be safe to run again with the same arguments ([A lost worker](../features/tools.md#a-lost-worker)) | The task |
 
 `ToolNode(handle_tool_errors=...)` does not retry a tool. It returns the error
@@ -54,8 +54,8 @@ is awaiting; that cancellation is validated on local backends only.
 
 ## An AsyncFlow task
 
-AsyncFlow 0.7 has no per-task retry or timeout, so the application wraps the
-calls that need them. The AI-HPC demos retry a simulation once after a
+AsyncFlow 0.7 and 0.8 have no per-task retry or timeout, so the application
+wraps the calls that need them. The AI-HPC demos retry a simulation once after a
 transient failure, with 5 s per attempt:
 
 ```python
