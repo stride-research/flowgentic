@@ -11,20 +11,20 @@ abstract: >-
   Flowgentic's own agent loop and OpenAI-compatible model servers; LangGraph
   is optional.
 authors:
-  - given-names: Aymen
-    family-names: Alsaadi
-  - given-names: Yousef
-    family-names: Amirghofran
-  - given-names: Caterina
-    family-names: Barbero
-  - given-names: Diana
-    family-names: Cordovez
-  - given-names: Javier
-    family-names: Dominguez
-  - given-names: Diego
-    family-names: Oliveros
   - given-names: Matteo
     family-names: Turilli
+  - given-names: Aymen
+    family-names: Alsaadi
+  - given-names: Javier
+    family-names: Dominguez
+  - given-names: Yousef
+    family-names: Amirghofran
+  - given-names: Diana
+    family-names: Cordovez
+  - given-names: Caterina
+    family-names: Barbero
+  - given-names: Diego
+    family-names: Oliveros
 repository-code: "https://github.com/stride-research/flowgentic"
 url: "https://stride-research.github.io/flowgentic/"
 license: MIT
