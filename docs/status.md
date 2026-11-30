@@ -83,8 +83,8 @@ run, and a graph that should change between runs is built anew as a
 | Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 on a thread pool, in CI; RHAPSODY's native Dragon backend, not yet released, by hand | 3.11, 3.12, 3.13 |
 | AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
 
-Tested environment, from `uv.lock`: httpx 0.28.1, openai 3.36.1, LangGraph
-1.2.22, langgraph-checkpoint 4.3.2, langchain-core 1.8.3, langchain 1.5.0,
+Tested environment, from `uv.lock`: httpx 0.29.0, openai 3.60.0, LangGraph
+1.2.24, langgraph-checkpoint 4.3.2, langchain-core 1.8.5, langchain 1.5.2,
 rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.7.0, academy-py 1.0.0, and
 the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.45.2. CI runs the
 test suite on Python 3.11, 3.12 and 3.13, and on Python 3.11 with the lowest
