@@ -6,6 +6,7 @@ the host's other parts use. No LangChain: they run without it installed.
 LangChain's models and tools, through its adapter: ``test_loop_langchain``."""
 
 import asyncio
+import gc
 import json
 import re
 import threading
@@ -193,20 +194,37 @@ async def test_an_agent_that_never_suspends_never_touches_the_store():
     assert store.calls == {}
 
 
+async def until(condition, seconds: float = 10.0) -> None:
+    """Wait, without holding the event loop, until ``condition()`` holds."""
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "gave up waiting"
+        await asyncio.sleep(0.01)
+
+
 class SlowStore(CountingStore):
-    """A store whose calls for one key wait in the caller's thread, as a store's
+    """A store whose calls for one key (every key if ``slow_key`` is None), or
+    only some of them (``slow``), wait in the caller's thread, as a store's
     calls wait for a manager on a slow node; it notes the threads that call it."""
 
-    def __init__(self, slow_key: str = "", seconds: float = 1.0) -> None:
+    def __init__(
+        self,
+        slow_key: str | None = "",
+        seconds: float = 1.0,
+        slow: tuple[str, ...] = ("get", "put", "delete"),
+    ) -> None:
         super().__init__()
-        self.slow_key, self.seconds = slow_key, seconds
+        self.slow_key, self.seconds, self.slow = slow_key, seconds, slow
         self.threads: set[str] = set()
         self.started: Counter[str] = Counter()
+
+    def _is_slow(self, what, key):
+        return what in self.slow and self.slow_key in (None, key)
 
     def _wait(self, what, key):
         self.threads.add(threading.current_thread().name)
         self.started[what] += 1
-        if key == self.slow_key:
+        if self._is_slow(what, key):
             time.sleep(self.seconds)
 
     def get(self, key, *default):
@@ -235,9 +253,11 @@ async def test_a_slow_store_holds_only_the_agents_that_wait_for_it():
     await session.close()
     assert report.finished == 10
     # agent-0's state takes 1 s to go in, 1 s to come back and 1 s to go; the
-    # others go on meanwhile, on the same event loop
+    # others go on meanwhile, on the same event loop. They end a second or more
+    # before it does; with the store on the loop, as on main, they would wait
+    # for each of its stalls and end with it.
     assert ends["agent-0"] >= 3.0
-    assert max(t for agent, t in ends.items() if agent != "agent-0") < 1.0
+    assert max(t for agent, t in ends.items() if agent != "agent-0") < ends["agent-0"] - 1.0
     assert store.threads and all(name.startswith("flowgentic-store") for name in store.threads)
     assert store.keys() == []
 
@@ -265,13 +285,13 @@ class AsyncSlowStore(SlowStore):
     """A ``SlowStore`` with async calls, as ``RadexStore`` has: the slow key's
     calls wait on the event loop, without a thread."""
 
-    def __init__(self, slow_key: str = "", seconds: float = 1.0) -> None:
-        super().__init__(slow_key, seconds)
+    def __init__(self, slow_key: str | None = "", seconds: float = 1.0, slow: tuple[str, ...] = ("get", "put", "delete")) -> None:
+        super().__init__(slow_key, seconds, slow)
         self.awaited: Counter[str] = Counter()
 
     async def _await(self, what, key):
         self.awaited[what] += 1
-        if key == self.slow_key:
+        if self._is_slow(what, key):
             await asyncio.sleep(self.seconds)
 
     async def aget(self, key, default=MISSING):
@@ -310,7 +330,7 @@ async def test_the_loop_awaits_a_store_s_own_async_calls():
     assert store.started == {}  # no call of the store's own: no thread for them
     # agent-0's state takes 1 s to go in, 1 s to come back and 1 s to go
     assert ends["agent-0"] >= 3.0
-    assert max(t for agent, t in ends.items() if agent != "agent-0") < 1.0
+    assert max(t for agent, t in ends.items() if agent != "agent-0") < ends["agent-0"] - 1.0
     assert store.keys() == []
 
 
@@ -332,6 +352,105 @@ async def test_an_agent_cancelled_while_its_state_goes_in_leaves_no_state():
     await session.close()
     assert store.calls["put"] == 1 and store.calls["delete"] == 1
     assert store.keys() == []
+
+
+async def test_a_put_that_fails_after_its_agent_was_cancelled_is_not_left_unretrieved():
+    class FailingPut(SlowStore):
+        def put(self, key, value):
+            self._wait("put", key)
+            raise ConnectionError("store gone")
+
+    session = await thread_session()
+    store = FailingPut("loop/agent-0", seconds=0.3, slow=("put",))
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+    )
+    unretrieved = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, context: unretrieved.append(context["message"]))
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
+    await until(lambda: store.started["put"])
+    run.cancel()  # while its put waits, and then fails
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await until(lambda: store.started["delete"])  # the state goes all the same
+    gc.collect()
+    await asyncio.sleep(0.1)
+    await session.close()
+    assert unretrieved == []
+
+
+async def test_an_agent_cancelled_while_its_state_is_deleted_still_ends_once(monkeypatch):
+    """It ended by itself, and its delete is on a store thread: cancelled there,
+    the delete goes on and the fleet hears of the agent once."""
+    session = await thread_session()
+    forgotten = []
+    monkeypatch.setattr(Fleet, "agent_done", lambda self, agent: forgotten.append(agent))
+    store = SlowStore("loop/agent-0", seconds=0.5, slow=("delete",))
+    fleet = Fleet([transport(("simulate", {"x": 1.0}))])
+    runner = LoopRunner(fleet, [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store)
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
+    await until(lambda: store.started["delete"])  # the agent has answered
+    run.cancel()  # while its state goes
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await until(lambda: store.keys() == [])
+    await session.close()
+    assert forgotten == ["agent-0"]
+    assert store.calls["delete"] == 1 and not runner._saved
+    await until(lambda: runner.stats()["store_deletes"] == 1)
+
+
+async def test_a_delete_still_queued_when_its_agent_is_cancelled_goes_all_the_same():
+    store = SlowStore("busy", seconds=0.5)
+    runner = LoopRunner(transport(), store=store, store_threads=1)
+    store.put(runner.key("a"), {"messages": []})
+    runner._saved.add("a")
+    busy = runner._store_call("put", "busy", 1)  # holds the one store thread
+    await until(lambda: store.started["put"] == 2)
+    finish = asyncio.ensure_future(runner._finish("a"))  # its delete queues behind
+    await asyncio.sleep(0.05)
+    finish.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await finish
+    await busy
+    await until(lambda: store.keys() == ["busy"])  # the delete ran
+    assert not runner._saved
+    runner.close()
+
+
+@pytest.mark.parametrize("store_class", [SlowStore, AsyncSlowStore])
+async def test_stopping_a_host_does_not_hold_the_loop_for_the_store(monkeypatch, store_class):
+    """The agents wait for their tasks when the host is cancelled: their state
+    goes from the host's cancellation, and the store takes a second to delete
+    each. The event loop goes on meanwhile."""
+    session = await thread_session(workers=4)
+    forgotten = []
+    monkeypatch.setattr(Fleet, "agent_done", lambda self, agent: forgotten.append(agent))
+    store = store_class(None, seconds=1.0, slow=("delete",))
+    fleet = Fleet([transport(("slow_simulate", {"x": 1.0}))])
+    runner = LoopRunner(fleet, [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=store)
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(4)))
+    await until(lambda: runner.stats()["suspensions"] == 4)  # all wait for their tasks
+    gaps = []
+
+    async def beat():
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    heart = asyncio.create_task(beat())
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await until(lambda: store.keys() == [] and runner.stats()["store_deletes"] == 4)
+    heart.cancel()
+    await session.close()
+    # Deleted on the loop, as on main, the four deletes would hold it for 4 s.
+    assert max(gaps) < 0.5
+    assert sorted(forgotten) == [f"agent-{i}" for i in range(4)]
 
 
 async def test_a_call_id_reused_in_a_later_turn_is_a_new_task():
@@ -760,14 +879,13 @@ async def test_cancelling_the_host_while_agents_wait_leaves_the_store_empty(monk
     fleet = Fleet([transport(("slow_simulate", {"x": 1.0}))])
     runner = LoopRunner(fleet, [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=store)
     run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(4)))
-    while len(store.keys()) < 4:
-        await asyncio.sleep(0.01)
+    await until(lambda: runner.stats()["suspensions"] == 4)  # all wait for their tasks
     assert sorted(store.keys()) == [f"loop/agent-{i}" for i in range(4)]
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run
     await session.close()
-    assert store.keys() == []
+    await until(lambda: store.keys() == [])  # the deletes are on their way
     assert sorted(forgotten) == [f"agent-{i}" for i in range(4)]
 
 
