@@ -21,8 +21,12 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
   With a RaDEX that tells a key's manager (`DragonClient.manager_of`), each of
   the dictionary's managers has a lane: one async call at a time per manager
   and event loop. A call on two managers (a tensor's value and its metadata)
-  takes both lanes at once, and waits for a busy one holding neither. A
-  manager that does not answer holds the calls for its own keys, one thread,
+  takes both lanes at once, and waits for a busy one holding neither. A freed
+  lane goes to one waiting call, the first to come of those whose lanes are
+  then all free, so many calls waiting for one manager cost one hand-off each;
+  a call on two managers goes when both are free at once, so while both have
+  calls waiting, the later calls go first.
+  A manager that does not answer holds the calls for its own keys, one thread,
   and at most one other lane, that of the call in flight; the others go on
   (`RadexStore.lanes` says whether the store has lanes). A call that is
   cancelled keeps its lanes until its thread's call ends, so a later call for
