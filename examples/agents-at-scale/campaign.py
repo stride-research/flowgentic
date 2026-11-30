@@ -472,6 +472,9 @@ async def run_agents(
         otel_context.detach(root)
         client.stop()
         await session.close()
+        if graph is None:
+            # Waits for what a cancelled agent's put left on its way to the store.
+            await agent_runner.aclose()
         if telemetry is not None:
             telemetry.shutdown()  # exports what is left
     # --8<-- [end:host]

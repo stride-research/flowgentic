@@ -29,7 +29,22 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   reads the state back with one get and goes on. The entry is deleted when the
   agent ends, however it ends, so the store holds the agents that are
   suspended or running since a suspension. A suspended agent holds no memory
-  in the process.
+  in the process. The store's calls run off the event loop: a slow store, as
+  a store across nodes with one node slow, holds only the agents that wait for
+  it, not every agent of the process. The runner awaits a store's own async
+  calls (``AsyncKeyValueStore``: ``RadexStore``'s wait only for the manager
+  they need), and runs a store's other calls on threads of its own, so such
+  a store must be safe to call from several threads. A store that bounds its
+  calls, as ``RadexStore`` does, bounds the agents' waits. An agent that ends
+  by itself waits for its state to go, off the event loop. One that is
+  cancelled, or that its host ends while it is suspended, has its state
+  deleted on the event loop before its host returns, as in 0.7.0, and the
+  loop waits for one call of the store at most: ``RadexStore`` tries a sync
+  call on the loop once. The exception is a put that was still on its way
+  when the agent was cancelled: it goes on, and its delete follows in the
+  background. A new run of the same agent id waits until what an earlier run
+  left on its way has ended, and a process that ends meanwhile awaits
+  ``runner.aclose()``.
 - **Repeat safety.** A task or MCP call is keyed by the agent, the turn (the
   number of the model call that made it) and the call's id. On resume the
   suspended task is found again, not run again; a later turn that reuses a call
@@ -219,6 +234,10 @@ class LoopRunner:
 	they are that function's for each call. With a fleet, ``reserve`` and
 	``meta`` among them are the fleet's (``Fleet.ainvoke``). ``response_format``,
 	``max_model_calls`` and ``trim``: see the module's docstring.
+	``store_threads``: the threads that call a store without async calls, off
+	the event loop, up to that many calls at once: such a store must be safe to
+	call from several threads (``KeyValueStore``). 0 calls it on the event loop,
+	one call at a time, as for a store whose calls never wait.
 	"""
 
 	def __init__(
@@ -234,9 +253,12 @@ class LoopRunner:
 		trim: Trim | None = None,
 		model_kwargs: Mapping[str, Any] | ModelKwargs | None = None,
 		key_prefix: str = "loop/",
+		store_threads: int = 8,
 	) -> None:
 		if max_model_calls < 1:
 			raise ValueError("max_model_calls must be at least 1")
+		if store_threads < 0:
+			raise ValueError("store_threads must be 0 or more")
 		if not (
 			model_kwargs is None
 			or isinstance(model_kwargs, Mapping)
@@ -315,6 +337,16 @@ class LoopRunner:
 		self._threads = min(32, (os.cpu_count() or 1) + 4)
 		self._executor: ThreadPoolExecutor | None = None
 		self._finalizer: weakref.finalize | None = None
+		# The store's calls run on threads of their own, off the event loop: a
+		# call that waits on a slow store holds one agent, not the process's.
+		self._store_threads = store_threads
+		self._store_executor: ThreadPoolExecutor | None = None
+		self._store_finalizer: weakref.finalize | None = None
+		# The puts and deletes of an agent's state that may outlive the task that
+		# awaits them, by agent id: a put that a cancel left on its store thread,
+		# its delete, and a delete that a cancel left. The next run of the id
+		# waits until there are none (``_settled``), and so does ``aclose``.
+		self._in_flight: dict[str, set[asyncio.Future]] = {}
 		self.model_calls = 0
 		self.tool_calls = 0
 		self.tool_errors = 0
@@ -324,6 +356,7 @@ class LoopRunner:
 		self.store_gets = 0
 		self.store_deletes = 0
 		self.delete_failures = 0
+		self.deletes_left = 0
 
 	def key(self, agent_id: str) -> str:
 		"""The store key of an agent's saved state."""
@@ -333,13 +366,15 @@ class LoopRunner:
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
+		await self._settled(agent.id)
 		messages = _answer_skipped(_messages(agent.input))
 		token = f"{self._token}-{next(self._runs)}"
 		return await self._run(agent.id, messages, 0, token)
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
-		state = self.store.get(self.key(agent.id), None)
+		await self._settled(agent.id)
+		state = await self._stored("get", self.key(agent.id), None)
 		self.store_gets += 1
 		if state is None:
 			raise RuntimeError(
@@ -354,11 +389,75 @@ class LoopRunner:
 		return await self._run(agent.id, state["messages"], state["model_calls"], token)
 
 	def close(self) -> None:
-		"""End the threads that run sync inline tools, once their calls end; a
-		later run makes new ones. They end, too, when the runner is collected."""
+		"""End the threads that run sync inline tools and call the store, once
+		their calls end; a later run makes new ones. They end, too, when the
+		runner is collected.
+
+		A put that a cancelled agent left on its way, and its delete, are not
+		waited for, which a sync call on the event loop cannot do: they are counted
+		in ``deletes_left`` and logged, and go on. ``await aclose()`` waits for
+		them first."""
+		self._leave_behind()
+		self._close_pools()
+
+	async def aclose(self, timeout: float = 30.0) -> None:
+		"""``close``, after waiting up to ``timeout`` seconds for the puts that
+		cancelled agents left on their way, and the deletes that follow them, to
+		end. An agent cancelled while its state goes in leaves that put on its
+		store thread, and a loop that ends first, as ``asyncio.run`` does when its
+		main task returns, cancels those of a store with async calls. What is still
+		on its way after ``timeout`` is counted in ``deletes_left``, not in
+		``delete_failures``, and logged once; it goes on on its thread."""
+		end = time.monotonic() + timeout
+		self._leave_behind(keep=asyncio.get_running_loop())
+		while self._in_flight and (left := end - time.monotonic()) > 0:
+			calls = {c for calls in self._in_flight.values() for c in calls}
+			await asyncio.wait(calls, timeout=left)
+		self.close()
+
+	def _leave_behind(
+		self,
+		keep: asyncio.AbstractEventLoop | None = None,
+		agent_id: str | None = None,
+	) -> None:
+		"""Count the calls still on their way as left, once each, and stop tracking
+		them: all of them (of one agent, with ``agent_id``), or, with ``keep``,
+		those of loops other than that one, which have ended and will never
+		report back."""
+		gone = 0
+		for aid in [agent_id] if agent_id is not None else list(self._in_flight):
+			calls = self._in_flight.get(aid)
+			if not calls:
+				continue
+			out = {c for c in calls if keep is None or c.get_loop() is not keep}
+			calls -= out
+			gone += len(out)
+			if not calls:
+				del self._in_flight[aid]
+		if gone:
+			self._left(gone)
+
+	def _left(self, n: int) -> None:
+		"""``n`` of an agent's puts or deletes did not report back before the
+		runner closed or its loop ended: the state may still be in the store. Left,
+		not failed: they may yet end."""
+		self.deletes_left += n
+		log.log(
+			logging.WARNING if self.deletes_left == n else logging.DEBUG,
+			"%d puts or deletes of agents' state were still on their way when the "
+			"runner closed or its loop ended; the state may stay in the store "
+			"(``await runner.aclose()`` waits for them)",
+			n,
+		)
+
+	def _close_pools(self) -> None:
 		finalizer, self._finalizer, self._executor = self._finalizer, None, None
 		if finalizer is not None:
 			finalizer()  # shuts the pool down, without waiting, once
+		finalizer, self._store_finalizer = self._store_finalizer, None
+		self._store_executor = None
+		if finalizer is not None:
+			finalizer()
 
 	def _pool(self) -> ThreadPoolExecutor:
 		if self._executor is None:
@@ -370,9 +469,43 @@ class LoopRunner:
 			)
 		return self._executor
 
+	def _store_pool(self) -> ThreadPoolExecutor:
+		if self._store_executor is None:
+			self._store_executor = ThreadPoolExecutor(
+				max_workers=self._store_threads, thread_name_prefix="flowgentic-store"
+			)
+			self._store_finalizer = weakref.finalize(
+				self, self._store_executor.shutdown, wait=False
+			)
+		return self._store_executor
+
+	def _store_call(self, name: str, *args: Any) -> asyncio.Future:
+		"""The store's call ``name(*args)``, begun now, as a future of this loop:
+		the store's own async call (``aget`` for ``get``) if it has one, else
+		the call on the runner's store threads."""
+		acall = getattr(self.store, "a" + name, None)
+		if acall is not None:
+			return asyncio.ensure_future(acall(*args))
+		return asyncio.get_running_loop().run_in_executor(
+			self._store_pool(), partial(getattr(self.store, name), *args)
+		)
+
+	def _store_waits(self, name: str) -> bool:
+		"""Whether the store's call ``name`` is awaited, not made on the loop."""
+		return bool(self._store_threads) or hasattr(self.store, "a" + name)
+
+	async def _stored(self, name: str, *args: Any) -> Any:
+		"""The store's call ``name(*args)``, off the event loop unless the store
+		has no async call and ``store_threads`` is 0."""
+		if not self._store_waits(name):
+			return getattr(self.store, name)(*args)
+		return await self._store_call(name, *args)
+
 	def stats(self) -> dict:
 		"""Model calls, tool calls and their errors, suspensions, interrupts, and
-		the calls made to the store."""
+		the calls made to the store: the deletes that failed (``delete_failures``),
+		and those still on their way when the runner closed or its loop ended
+		(``deletes_left``)."""
 		return {
 			"model_calls": self.model_calls,
 			"tool_calls": self.tool_calls,
@@ -383,6 +516,7 @@ class LoopRunner:
 			"store_gets": self.store_gets,
 			"store_deletes": self.store_deletes,
 			"delete_failures": self.delete_failures,
+			"deletes_left": self.deletes_left,
 		}
 
 	# --- the loop --------------------------------------------------------------------
@@ -392,11 +526,15 @@ class LoopRunner:
 	) -> Step:
 		try:
 			step = await self._loop(agent_id, messages, calls, token)
+		except Exception:
+			await self._finish(agent_id)
+			raise
 		except BaseException:
+			# Cancelled: its host does not wait for the store.
 			self._end(agent_id)
 			raise
 		if not isinstance(step, Suspended):
-			self._end(agent_id)
+			await self._finish(agent_id)
 		return step
 
 	async def _loop(
@@ -524,7 +662,7 @@ class LoopRunner:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
 		if waits:
-			self._save(agent_id, messages, calls, token)
+			await self._save(agent_id, messages, calls, token)
 			return Suspended(tuple(waits))
 		if answer is not None:
 			return Finished(LoopOutput(messages, answer, calls))
@@ -683,11 +821,23 @@ class LoopRunner:
 
 	# --- state -----------------------------------------------------------------------
 
-	def _save(
+	async def _save(
 		self, agent_id: str, messages: list[dict], calls: int, token: str
 	) -> None:
+		await self._settled(agent_id)
 		state = {"messages": messages, "model_calls": calls, "token": token}
-		self.store.put(self.key(agent_id), state)
+		key = self.key(agent_id)
+		if not self._store_waits("put"):
+			self.store.put(key, state)
+		else:
+			put = self._store_call("put", key, state)
+			try:
+				await asyncio.shield(put)
+			except asyncio.CancelledError:
+				# Ended while its state went in: the state goes once it is in, and
+				# a new run of this id waits until it has (``_settled``).
+				self._track(agent_id, put, self._put_after_end)
+				raise
 		self.store_puts += 1
 		self.suspensions += 1
 		self._saved.add(agent_id)
@@ -700,24 +850,146 @@ class LoopRunner:
 			self._end(agent_id)
 
 	def _end(self, agent_id: str) -> None:
-		"""The agent makes no more calls: forget its state, and tell the fleet."""
-		if agent_id in self._saved:
-			self._saved.discard(agent_id)
-			try:
-				self.store.delete(self.key(agent_id))
-				self.store_deletes += 1
-			except Exception as exc:
-				# The agent's own outcome stands; only its state stays behind.
-				self.delete_failures += 1
-				log.log(
-					logging.WARNING if self.delete_failures == 1 else logging.DEBUG,
-					"could not delete agent %s's state (%s: %s); it stays in the store",
-					agent_id,
-					type(exc).__name__,
-					exc,
-				)
+		"""The agent makes no more calls: delete its state, and tell the fleet. For
+		an agent that was cancelled, or that its host ended while it was suspended.
+
+		The delete is a sync call on the event loop, as in 0.7.0, so that the
+		state is gone when the host returns, whatever ends the process next: a
+		sync caller cannot wait for a call on a thread. The loop waits for one call
+		of the store at most: ``RadexStore`` makes a sync call on a loop's thread
+		once, and a store of your own bounds its own. A delete off the loop, in the
+		background, would hold neither the loop nor the host, but it would leave
+		the state in the store when the host returned, and a process that ended
+		next would lose the delete.
+		A put that is still on its way is not this state: ``_save`` follows it with
+		a delete of its own, in the background."""
+		try:
+			if agent_id in self._saved:
+				self._saved.discard(agent_id)
+				try:
+					self.store.delete(self.key(agent_id))
+					self.store_deletes += 1
+				except Exception as exc:
+					self._delete_failed(agent_id, exc)
+		finally:
+			self._tell_fleet(agent_id)
+
+	async def _finish(self, agent_id: str) -> None:
+		"""The agent ended by itself, finished or failed: delete its state off the
+		event loop, then tell the fleet. If this task is cancelled meanwhile, the
+		delete goes on all the same, and the fleet is told once."""
+		try:
+			if agent_id in self._saved:
+				self._saved.discard(agent_id)
+				call = self._delete(agent_id)
+				if call is not None:
+					# ``wait`` neither cancels the call with this task, nor raises its
+					# error: ``_deleted`` takes it.
+					await asyncio.wait({call})
+		finally:
+			self._tell_fleet(agent_id)
+
+	def _tell_fleet(self, agent_id: str) -> None:
 		if self._fleet is not None:
 			self._fleet.agent_done(agent_id)
+
+	def _delete(self, agent_id: str) -> asyncio.Future | None:
+		"""Begin deleting the key of the agent's state, now, off the event loop
+		unless the store's calls are made on it. ``_deleted`` counts it when it
+		ends, whoever waits. A store whose call raises at once, before it returns
+		anything to wait for, has failed to delete: counted, and nothing else is
+		skipped."""
+		key = self.key(agent_id)
+		try:
+			if not self._store_waits("delete"):
+				self.store.delete(key)
+				self.store_deletes += 1
+				return None
+			call = self._store_call("delete", key)
+		except Exception as exc:
+			self._delete_failed(agent_id, exc)
+			return None
+		self._track(agent_id, call, self._deleted)
+		return call
+
+	def _track(
+		self,
+		agent_id: str,
+		call: asyncio.Future,
+		then: Callable[[str, asyncio.Future, bool], None],
+	) -> None:
+		"""Note a put or delete of the agent's state that may outlive its caller,
+		and call ``then(agent_id, call, left)`` when it ends: ``left`` says that it
+		was counted in ``deletes_left``, when the runner closed or its loop ended."""
+		self._in_flight.setdefault(agent_id, set()).add(call)
+		call.add_done_callback(partial(self._ended, agent_id, then))
+
+	def _ended(
+		self,
+		agent_id: str,
+		then: Callable[[str, asyncio.Future, bool], None],
+		call: asyncio.Future,
+	) -> None:
+		calls = self._in_flight.get(agent_id)
+		tracked = calls is not None and call in calls
+		if tracked:
+			calls.discard(call)
+			if not calls:
+				del self._in_flight[agent_id]
+		then(agent_id, call, not tracked)
+
+	async def _settled(self, agent_id: str) -> None:
+		"""Wait until what an earlier run of this id left on its way to the store
+		has ended. The host frees an agent's id when its task ends, with a put
+		that was cancelled, or a delete, still on a store thread: a new run of the
+		id that saved its state meanwhile would find it replaced by the old put, or
+		deleted by the old delete. Only a run of the same id waits, and only for
+		its own predecessor's calls. A put that was cancelled is followed by its
+		delete, which joins the calls before this looks again. Calls of a loop that
+		has ended, as ``asyncio.run`` ends one, will never report back: they are
+		left, not waited for."""
+		if agent_id not in self._in_flight:
+			return
+		loop = asyncio.get_running_loop()
+		while True:
+			self._leave_behind(keep=loop, agent_id=agent_id)
+			calls = self._in_flight.get(agent_id)
+			if not calls:
+				return
+			await asyncio.wait(set(calls))
+
+	def _deleted(self, agent_id: str, call: asyncio.Future, left: bool) -> None:
+		if call.cancelled():
+			# Its loop ended first, as ``asyncio.run`` ends when its main task
+			# returns: whether the state went is not known. Left, not failed.
+			if not left:
+				self._left(1)
+		elif (error := call.exception()) is None:
+			self.store_deletes += 1
+		elif isinstance(error, Exception):
+			self._delete_failed(agent_id, error)
+
+	def _put_after_end(self, agent_id: str, put: asyncio.Future, left: bool) -> None:
+		"""A put its agent left running when it was cancelled has ended: delete the
+		state it put. A put that failed put none, as for an agent that is still
+		running: it is not deleted, and nobody awaits it, so its error is taken
+		here. A put that was cancelled, with its loop, is left."""
+		if put.cancelled():
+			if not left:
+				self._left(1)
+		elif put.exception() is None:
+			self._delete(agent_id)
+
+	def _delete_failed(self, agent_id: str, exc: BaseException) -> None:
+		# The agent's own outcome stands; only its state stays behind.
+		self.delete_failures += 1
+		log.log(
+			logging.WARNING if self.delete_failures == 1 else logging.DEBUG,
+			"could not delete agent %s's state (%s: %s); it stays in the store",
+			agent_id,
+			type(exc).__name__,
+			exc,
+		)
 
 
 # --- messages ------------------------------------------------------------------------

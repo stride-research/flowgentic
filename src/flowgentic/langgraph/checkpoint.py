@@ -13,7 +13,9 @@ in tests. Keys, for thread ``t`` and namespace ``ns``::
                                    each with its parent's checkpoint id
 
 Each store call is a round trip that blocks the event loop, and a RaDEX client
-grows with each, so the layout keeps them few. With the default ``keep_last=1``
+grows with each, so the layout keeps them few. On the loop, a ``RadexStore``
+call is tried once: it is not made again after a timeout, as it would hold
+every agent of the process for the pauses. With the default ``keep_last=1``
 a checkpoint is one put, which replaces the previous one; its pending writes
 take two reads and one put; reading the newest checkpoint back is two gets; nothing is
 deleted. Pending writes are grouped by checkpoint id. Older batches are pruned

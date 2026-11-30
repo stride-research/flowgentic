@@ -9,8 +9,44 @@ predate this changelog, so their changes are not listed here.
 
 ## [Unreleased]
 
+One slow node no longer stalls every agent of a process: the store's calls wait
+off the event loop, and `RadexStore`'s async calls wait only for the manager
+of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
+
 ### Added
 
+- **`RadexStore`'s async calls.** `aget`, `aput`, `adelete`, `acontains`,
+  `aput_tensor` and `aget_tensor` run on a pool of threads, each with a RaDEX
+  client of its own (`RadexStore(..., clients=8)`, and `attach(..., clients=)`).
+  With a RaDEX that tells a key's manager (`DragonClient.manager_of`), each of
+  the dictionary's managers has a lane: one async call at a time per manager
+  and event loop. A call on two managers (a tensor's value and its metadata)
+  takes both lanes at once, and waits for a busy one holding neither. A
+  manager that does not answer holds the calls for its own keys, one thread,
+  and at most one other lane, that of the call in flight; the others go on
+  (`RadexStore.lanes` says whether the store has lanes). A call that is
+  cancelled keeps its lanes until its thread's call ends, so a later call for
+  the manager does not overtake it. `flowgentic.store.AsyncKeyValueStore` is
+  the protocol of a store with async calls.
+- **`RadexStore` makes a call that timed out again.** After RaDEX's
+  `TimeoutError`, after a pause of 0.25 s that doubles up to 5 s, until
+  `deadline` seconds have passed since the call was made
+  (`RadexStore(..., deadline=600.0)`; 0 or more); then the last timeout is
+  raised. An async call's wait for its lanes counts: one that is out of time
+  while it waits raises RaDEX's `TimeoutError` too, and counts as a timeout.
+  A call's last attempt begins before the deadline and can end up to `timeout`
+  after it. A sync call made on the thread of a running event loop is tried
+  once, as its pauses would hold the loop. A delete checks for its key in each
+  attempt. `RadexStore.timeouts` counts the operations that timed out, and
+  the waits for a lane that did; the first is logged as a warning, the others
+  at debug.
+- **`LoopRunner(store_threads=8)`:** the threads that call a store without
+  async calls; 0 calls it on the event loop.
+- **`LoopRunner.aclose(timeout=30.0)`** waits for the puts that cancelled
+  agents left on their way to the store, and the deletes that follow them,
+  then closes the runner; `stats()["deletes_left"]` counts those that were not
+  done when the runner closed, or when its loop ended, apart from
+  `delete_failures`.
 - The README and the documentation site draw Flowgentic in three diagrams:
   where it sits, with what uses it and the seams where another tool fits; its
   architecture, by module; and how agents run on an HPC allocation, step by
@@ -32,6 +68,33 @@ predate this changelog, so their changes are not listed here.
   trace, on 0.7 and 0.8, with a span of its own around the run, the root of
   the trace; [Telemetry](https://stride-research.github.io/flowgentic/features/telemetry/#set-it-up)
   shows how.
+- **`LoopRunner` calls the store off the event loop.** It awaits a store's
+  async calls when it has them (`RadexStore`'s), and runs the others on its
+  store threads: a call that waits holds its agent, not the process's other
+  agents. An agent that ends by itself waits for its state to go. One that is
+  cancelled, or that its host ends while it is suspended, has its state
+  deleted on the event loop before its host returns, as in 0.7.0; a sync call
+  of `RadexStore` on the loop is tried once, so the loop waits for one call's
+  timeout at most per agent: cancelling N agents whose manager does not
+  answer holds it for up to N timeouts, as in 0.7.0. The exception is a put
+  that was still on its way when the agent was cancelled: it goes on, and its delete follows in the background.
+  A new run of the same agent id waits until what an earlier run left on its
+  way has ended, before it starts, resumes or saves. A process that ends first
+  loses that delete, unless it awaits `runner.aclose()`: `close()` and a loop
+  that ends count those still on their way in `deletes_left`, not in
+  `delete_failures`, and log it once. A put that failed after its agent was
+  cancelled put no state, and is not deleted.
+- **A custom store must be thread-safe.** `LoopRunner` now calls a store's
+  sync calls from `store_threads` threads (8 by default), up to that many at
+  once. `store_threads=0` restores the old behaviour: the calls are made on
+  the event loop, one at a time. `MemoryStore` and `RadexStore` are
+  thread-safe.
+- **A `RadexStore` call that keeps timing out now fails after `deadline`**
+  (600 s by default), not after one timeout. A sync call made on the thread of
+  a running event loop, as `KeyValueSaver`'s are, still fails after one.
+- **A process that uses `RadexStore`'s async calls attaches more Dragon
+  clients:** up to `clients` more (8 by default), and one to hash keys, each
+  with its own Dragon channels.
 
 ## [0.7.0] - 2026-11-29
 

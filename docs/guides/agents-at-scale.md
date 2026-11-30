@@ -150,7 +150,8 @@ runtime they run on, and the store.
 And its host, which builds each agent's input as a slot opens, runs the
 process's share of the agents, each starting a trace of its own (see
 [Live dashboard](../features/live-dashboard.md#stream-a-run-to-it)), and then
-stops the tool service client and closes the RHAPSODY session:
+stops the tool service client, closes the RHAPSODY session and awaits the loop
+runner's `aclose()`:
 
 ```python
 --8<-- "examples/agents-at-scale/campaign.py:host"
@@ -161,6 +162,23 @@ however it ends, and tells the fleet that the agent makes no more model
 calls. The store then holds the agents that are suspended, or running since
 a suspension, not every agent of the campaign, which a Dragon dictionary
 needs: its size is fixed when it is created.
+
+The loop calls the store off the event loop, so that a slow store holds only
+the agents that wait for it. It awaits a store's async calls
+(`AsyncKeyValueStore`: `RadexStore` has them), and calls the other stores from
+`store_threads` threads, 8 by default. **A store without async calls must
+therefore be safe to call from several threads at once**: `MemoryStore` and
+`RadexStore` are; a store of your own needs a lock around what its calls
+share, or `LoopRunner(..., store_threads=0)`, which calls it on the event loop,
+one call at a time. An agent that is cancelled, or that its host ends while it
+is suspended, has its state deleted on the event loop before its host returns,
+as in 0.7.0; `RadexStore` tries a sync call on the loop once, so the loop waits
+for one call's timeout at most per agent: cancelling N agents whose manager
+does not answer holds it for up to N timeouts, as in 0.7.0. A put that was
+still on its way when the agent was cancelled is the exception: it goes on, and its delete follows in the
+background. A new run of that agent id waits for both, and a process that ends
+while such a put is in flight should await `runner.aclose()`, as the example
+does, so that the delete is not lost.
 
 `--json` prints the whole summary, with each process's `HostReport` figures,
 the fleet's, the tools' and the loop's counters.
@@ -270,6 +288,14 @@ on Dragon's resources:
   distributed dictionary; its endpoint's `serialize()` gives the descriptor.
   Each agent process attaches once, with `RadexStore.attach(descriptor)`, and
   passes the store to its `LoopRunner`, or to LangGraph's `KeyValueSaver`.
+  The loop awaits the store's async calls, so a manager on a slow node holds
+  only the agents whose keys it holds; tools that call the store from the
+  event loop should await them too (`await store.aget_tensor(key)`). Each
+  process attaches up to `clients` more Dragon clients for those calls (8 by
+  default), and one to hash keys.
+  A call that times out is made again until `deadline` seconds (600) have
+  passed since it was made; a sync call on the event loop's thread, as
+  `KeyValueSaver`'s, is tried once.
 - **The tasks.** Each agent process creates a RHAPSODY `Session` on a Dragon
   execution backend, and passes it to its `ToolRuntime`.
 - **The tool service.** One Dragon process runs `serve(requests, replies,

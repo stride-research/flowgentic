@@ -2,9 +2,12 @@
 checkpointer over a store."""
 
 import asyncio
+import contextlib
+import math
 import operator
 import os
 import sys
+import threading
 import time
 import types
 from collections import Counter
@@ -14,72 +17,17 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
+from _basics import until
+from _fake_radex import FakeRadex
 
 from flowgentic.langgraph import KeyValueSaver
-from flowgentic.store import KeyValueStore, MemoryStore, RadexStore
-
-
-class FakeRadex:
-	"""Stands in for RaDEX's Python client: picklables, tensors, KeyNotFoundError."""
-
-	class KeyNotFoundError(Exception):
-		pass
-
-	def __init__(self):
-		self.data = {}
-		self.deletes_of_missing = 0
-		self.clients = 0
-
-	def install(self, monkeypatch):
-		fake = self
-
-		class DragonClient:
-			def __init__(self, descriptor, timeout):
-				fake.clients += 1
-
-			def get_picklable(self, key):
-				if key not in fake.data:
-					raise FakeRadex.KeyNotFoundError(key)
-				return fake.data[key]
-
-			def put_picklable(self, key, value):
-				fake.data[key] = value
-
-			def contains(self, key):
-				return key in fake.data
-
-			def delete_item(self, handle):
-				if handle.key not in fake.data:
-					fake.deletes_of_missing += 1  # RaDEX blocks here for the timeout
-				fake.data.pop(handle.key, None)
-
-			def put_tensor(self, handle, array):
-				fake.data[handle.key] = array
-
-			def get_tensor(self, handle):
-				if handle.key not in fake.data:
-					raise FakeRadex.KeyNotFoundError(handle.key)
-				return fake.data[handle.key]
-
-		class Handle:
-			def __init__(self, key):
-				self.key = key
-
-		modules = {
-			"radex": types.ModuleType("radex"),
-			"radex.clients": types.ModuleType("radex.clients"),
-			"radex.clients.core": types.SimpleNamespace(DragonClient=DragonClient),
-			"radex.exceptions": types.SimpleNamespace(
-				KeyNotFoundError=FakeRadex.KeyNotFoundError
-			),
-			"radex.handles": types.ModuleType("radex.handles"),
-			"radex.handles.handles": types.SimpleNamespace(
-				IncomingHandle=Handle, OutgoingHandle=Handle
-			),
-		}
-		for name, module in modules.items():
-			monkeypatch.setitem(sys.modules, name, module)
-		monkeypatch.setattr(RadexStore, "_clients", {})
+from flowgentic.store import (
+	AsyncKeyValueStore,
+	KeyValueStore,
+	MemoryStore,
+	RadexStore,
+	_Lanes,
+)
 
 
 @pytest.fixture(
@@ -124,6 +72,338 @@ def test_radex_attach_is_once_per_descriptor(monkeypatch):
 	assert RadexStore.attach("d1") is RadexStore.attach("d1")
 	assert RadexStore.attach("d2") is not RadexStore.attach("d1")
 	assert fake.clients == 2
+
+
+class Clock:
+	"""The store module's ``time``, on a clock that only sleeps move."""
+
+	def __init__(self):
+		self.now = 0.0
+		self.slept = []
+
+	def monotonic(self):
+		return self.now
+
+	def sleep(self, seconds):
+		self.slept.append(seconds)
+		self.now += seconds
+
+
+def test_radex_calls_that_time_out_are_made_again(monkeypatch):
+	import flowgentic.store as store_module
+
+	fake = FakeRadex()
+	fake.install(monkeypatch)
+	clock = Clock()
+	monkeypatch.setattr(store_module, "time", clock)
+	s = RadexStore.attach("d")
+	fake.timeouts_left = 3
+	s.put("k", {"x": 1})
+	assert fake.data == {"k": {"x": 1}} and s.timeouts == 3
+	assert len(clock.slept) == 3 and clock.slept[0] < clock.slept[1] < clock.slept[2]
+	fake.timeouts_left = 2
+	assert s.get("k") == {"x": 1}
+	fake.timeouts_left = 1  # the delete's check: made again, and checked again
+	s.delete("k")
+	assert not s.contains("k") and fake.deletes_of_missing == 0
+	fake.timeouts_left = 1
+	s.put_tensor("t", [1.0])
+	fake.timeouts_left = 1
+	assert list(s.get_tensor("t")) == [1.0]
+	assert s.timeouts == 8
+	with pytest.raises(KeyError):  # a missing key is not a timeout: no wait
+		s.get("missing")
+	assert len(clock.slept) == 8
+
+
+def test_a_radex_call_that_keeps_timing_out_fails_at_its_deadline(monkeypatch, caplog):
+	import flowgentic.store as store_module
+
+	fake = FakeRadex()
+	fake.install(monkeypatch)
+	clock = Clock()
+	monkeypatch.setattr(store_module, "time", clock)
+	fake.on_timeout = lambda: clock.sleep(30)  # each attempt waits out its timeout
+	s = RadexStore("d", timeout=30, deadline=100)
+	fake.timeouts_left = 10**6
+	with pytest.raises(FakeRadex.TimeoutError):
+		s.put("k", 1)
+	assert "k" not in fake.data
+	assert s.timeouts == 4  # at 30, 60.25, 90.75 and 121.75 s
+	assert [r.levelname for r in caplog.records].count("WARNING") == 1  # once a store
+
+
+async def test_radex_async_calls_do_what_its_calls_do(monkeypatch):
+	fake = FakeRadex(managers=4)
+	fake.install(monkeypatch)
+	s = RadexStore.attach("d", clients=2)
+	assert isinstance(s, AsyncKeyValueStore) and s.lanes
+	await s.aput("a-1", {"x": 1})
+	assert await s.aget("a-1") == {"x": 1} and s.get("a-1") == {"x": 1}
+	assert await s.acontains("a-1") and not await s.acontains("b-2")
+	assert await s.aget("b-2", None) is None
+	with pytest.raises(KeyError):
+		await s.aget("b-2")
+	await s.adelete("a-1")
+	await s.adelete("a-1")  # a missing key: checked first, not waited for
+	assert not s.contains("a-1") and fake.deletes_of_missing == 0
+	await s.aput_tensor("t-3", [1.0, 2.0])
+	assert list(await s.aget_tensor("t-3")) == [1.0, 2.0]
+	with pytest.raises(KeyError):
+		await s.aget_tensor("u-3")
+	assert fake.threads and all(
+		t.startswith("radex-store") for t in fake.threads - {"MainThread"}
+	)
+
+
+async def test_a_silent_manager_holds_only_the_async_calls_for_its_keys(monkeypatch):
+	fake = FakeRadex(managers=4)
+	fake.install(monkeypatch)
+	s = RadexStore("d", timeout=1, clients=2)
+	for i in range(8):
+		s.put(f"k-{i}", i)
+	fake.silent.add(0)
+	# More calls for the silent manager than the store has threads: they wait
+	# for its lane, on the event loop, and hold one thread.
+	held = [asyncio.ensure_future(s.aget(f"k-{i}")) for i in (0, 4, 0, 4, 0)]
+	await asyncio.sleep(0.05)
+	start = time.monotonic()
+	others = await asyncio.gather(*(s.aget(f"k-{i}") for i in (1, 2, 3, 5, 6, 7) * 5))
+	assert others == [1, 2, 3, 5, 6, 7] * 5
+	# Stuck behind the silent manager they would wait for it: 10 s at least.
+	assert time.monotonic() - start < 5.0
+	assert not any(t.done() for t in held)
+	assert fake.most_in_flight[0] == 1  # one call at a time for each manager
+	fake.silent.discard(0)
+	with fake.lock:
+		fake.lock.notify_all()
+	assert await asyncio.gather(*held) == [0, 4, 0, 4, 0]
+	assert s.timeouts >= 1  # the call in flight timed out, and was made again
+	assert max(fake.most_in_flight.values()) == 1
+
+
+async def test_a_tensor_call_takes_the_lanes_of_its_key_and_its_metadata(monkeypatch):
+	fake = FakeRadex(managers=4)
+	fake.install(monkeypatch)
+	fake.placed = {"t": 1, "metadata::t": 2}
+	s = RadexStore("d", timeout=1, clients=4)
+	await s.aput_tensor("t", [1.0])
+	fake.silent.add(2)  # the metadata's manager
+	held = asyncio.ensure_future(s.aget_tensor("t"))
+	await asyncio.sleep(0.05)
+	# The value's manager is held too, by the call in flight on both.
+	blocked = asyncio.ensure_future(s.aget("x-1", None))
+	free = await asyncio.wait_for(s.aget("x-3", None), 1)
+	assert free is None and not held.done() and not blocked.done()
+	fake.silent.discard(2)
+	with fake.lock:
+		fake.lock.notify_all()
+	assert list(await held) == [1.0]
+	assert await blocked is None
+
+
+async def test_a_call_that_waits_for_a_lane_holds_no_other_lane(monkeypatch):
+	fake = FakeRadex(managers=4)
+	fake.install(monkeypatch)
+	fake.placed = {"t": 1, "metadata::t": 3}
+	s = RadexStore("d", timeout=1, clients=4)
+	await s.aput_tensor("t", [1.0])
+	fake.silent.add(3)
+	held = asyncio.ensure_future(s.aget("k-3", None))  # in manager 3's lane
+	await asyncio.sleep(0.05)
+	waiting = asyncio.ensure_future(s.aget_tensor("t"))  # waits for that lane
+	await asyncio.sleep(0.05)
+	# Manager 1's lane is free while the tensor call waits: it takes both at once.
+	assert await asyncio.wait_for(s.aget("x-1", None), 1) is None
+	assert not held.done() and not waiting.done()
+	fake.silent.discard(3)
+	with fake.lock:
+		fake.lock.notify_all()
+	assert await held is None and list(await waiting) == [1.0]
+	assert max(fake.most_in_flight.values()) == 1
+
+
+async def test_without_manager_of_the_async_calls_have_no_lanes(monkeypatch):
+	fake = FakeRadex()  # a RaDEX that cannot tell a key's manager
+	fake.install(monkeypatch)
+	s = RadexStore.attach("d", clients=3)
+	assert not s.lanes and fake.clients == 1  # no client to hash keys with
+	await asyncio.gather(*(s.aput(f"k-{i}", i) for i in range(12)))
+	assert [await s.aget(f"k-{i}") for i in range(12)] == list(range(12))
+	assert fake.clients <= 1 + 3
+
+
+async def test_an_async_call_that_times_out_waits_without_a_thread(monkeypatch):
+	import flowgentic.store as store_module
+
+	fake = FakeRadex(managers=2)
+	fake.install(monkeypatch)
+	s = RadexStore("d", timeout=1, clients=1)
+	pauses = []
+
+	async def sleep(seconds):
+		pauses.append(seconds)
+		# The one thread is free between attempts: another call gets through.
+		assert await s.aget("other-1", None) is None
+
+	monkeypatch.setattr(store_module.asyncio, "sleep", sleep)
+	fake.timeouts_of["k-0"] = 2
+	await s.aput("k-0", 1)
+	assert s.get("k-0") == 1 and s.timeouts == 2 and len(pauses) == 2
+
+
+def test_a_radex_store_needs_a_client_for_its_async_calls(monkeypatch):
+	FakeRadex().install(monkeypatch)
+	with pytest.raises(ValueError, match="clients"):
+		RadexStore("d", clients=0)
+
+
+def test_a_radex_store_needs_a_deadline_of_zero_or_more(monkeypatch):
+	FakeRadex().install(monkeypatch)
+	for deadline in (-1, float("nan")):
+		with pytest.raises(ValueError, match="deadline"):
+			RadexStore("d", deadline=deadline)
+	RadexStore("d", deadline=0)  # no calls made again
+	RadexStore("d", deadline=float("inf"))  # none given up
+
+
+async def test_a_call_cancelled_as_its_lane_frees_is_cancelled_and_does_not_run():
+	"""On Python 3.11, ``wait_for`` returns normally, and swallows a cancel,
+	when its waiter is cancelled just after the future it waits for resolved: the
+	call would take the lane it was cancelled for, and run."""
+	lanes = _Lanes()
+	await lanes.take(frozenset({0}), time.monotonic() + 10)
+	waiter = asyncio.ensure_future(lanes.take(frozenset({0}), time.monotonic() + 10))
+	await asyncio.sleep(0.05)
+	lanes.give(frozenset({0}))  # the waiter's future is resolved ...
+	waiter.cancel()  # ... and the waiter is cancelled in the same iteration
+	with pytest.raises(asyncio.CancelledError):
+		await waiter
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_wait_for_a_lane_without_a_deadline_ends_when_the_lane_frees():
+	lanes = _Lanes()
+	await lanes.take(frozenset({0}), math.inf)
+	waiter = asyncio.ensure_future(lanes.take(frozenset({0}), math.inf))
+	await asyncio.sleep(0.05)
+	assert not waiter.done()
+	lanes.give(frozenset({0}))
+	await asyncio.wait_for(waiter, 5)
+	assert lanes._busy == {0}
+
+
+def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(monkeypatch, caplog):
+	fake = FakeRadex()
+	fake.install(monkeypatch)
+	s = RadexStore("d", deadline=0)  # out of time at the first timeout
+	fake.timeouts_left = 2
+	for _ in range(2):
+		with pytest.raises(FakeRadex.TimeoutError):
+			s.put("k", 1)
+	assert s.timeouts == 2
+	assert [r.levelname for r in caplog.records].count("WARNING") == 1  # once a store
+
+
+async def test_a_sync_call_on_the_event_loop_is_tried_once(monkeypatch):
+	"""Its pauses would hold the loop, and every agent of the process, as long as
+	the deadline: there it fails after one timeout, as in 0.6.0."""
+	import flowgentic.store as store_module
+
+	fake = FakeRadex()
+	fake.install(monkeypatch)
+	clock = Clock()
+	monkeypatch.setattr(store_module, "time", clock)
+	s = RadexStore("d", deadline=600)
+	fake.timeouts_left = 1
+	with pytest.raises(FakeRadex.TimeoutError):
+		s.put("k", 1)
+	assert s.timeouts == 1 and clock.slept == []
+	fake.timeouts_left = 2  # on a thread that runs no loop, it is made again
+	await asyncio.to_thread(s.put, "k", 1)
+	assert fake.data == {"k": 1} and s.timeouts == 3 and len(clock.slept) == 2
+
+
+async def test_the_checkpointer_does_not_hold_the_loop_for_a_stores_pauses(monkeypatch):
+	"""``KeyValueSaver`` calls the store on the event loop, from the graph's
+	async methods."""
+	import flowgentic.store as store_module
+
+	fake = FakeRadex()
+	fake.install(monkeypatch)
+	clock = Clock()
+	monkeypatch.setattr(store_module, "time", clock)
+	saver = KeyValueSaver(RadexStore("d", deadline=600))
+	fake.timeouts_left = 1
+	with pytest.raises(FakeRadex.TimeoutError):
+		await saver.aput(
+			{"configurable": {"thread_id": "t", "checkpoint_ns": ""}},
+			{**empty_checkpoint(), "id": "c1"},
+			{"step": 0},
+			{},
+		)
+	assert clock.slept == []  # no pause: the saver's calls are made on the loop
+
+
+async def test_a_call_that_waits_for_a_lane_is_out_of_time_at_its_deadline(monkeypatch):
+	fake = FakeRadex(managers=2)
+	fake.install(monkeypatch)
+	s = RadexStore("d", timeout=1, deadline=0.5, clients=2)
+	fake.stalled.add(0)
+	held = asyncio.ensure_future(s.aget("k-0", None))
+	await until(lambda: fake.in_flight[0] == 1)
+	# Three more calls for the manager wait for its lane. Each is out of time
+	# half a second after it was made, with the error of a call that timed out
+	# on its manager; they do not wait for the one in flight, and one another.
+	waiting = [asyncio.ensure_future(s.aget(f"k-{2 * i}", None)) for i in (1, 2, 3)]
+	results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 5)
+	assert all(isinstance(r, FakeRadex.TimeoutError) for r in results)
+	assert s.timeouts == 3 and not held.done()
+	lanes = s._lanes_of(asyncio.get_running_loop())
+	assert lanes._busy == {0} and not lanes._waiting  # consistent: only the call in flight
+	fake.release(0)
+	assert await held is None
+	assert await asyncio.wait_for(s.aget("k-2", None), 5) is None  # the lane is free
+
+
+async def test_a_cancelled_call_keeps_its_lanes_until_its_thread_is_done(monkeypatch):
+	fake = FakeRadex(managers=2)
+	fake.install(monkeypatch)
+	s = RadexStore("d", timeout=1, clients=2)
+	fake.stalled.add(0)
+	put = asyncio.ensure_future(s.aput("k-0", "stale"))
+	await until(lambda: fake.in_flight[0] == 1)
+	put.cancel()  # its thread's call goes on
+	with pytest.raises(asyncio.CancelledError):
+		await put
+	delete = asyncio.ensure_future(s.adelete("k-0"))
+	await asyncio.sleep(0.3)
+	# The put still holds the manager's lane, and a thread: the delete does not
+	# overtake it, or the put would land after it.
+	assert fake.in_flight[0] == 1 and not delete.done()
+	fake.release(0)
+	await delete
+	assert "k-0" not in fake.data  # the put landed first, then the delete
+
+
+async def test_a_call_cancelled_before_its_thread_starts_it_gives_its_lanes_back(monkeypatch):
+	fake = FakeRadex(managers=2)
+	fake.install(monkeypatch)
+	s = RadexStore("d", timeout=1, clients=1)
+	lanes = s._lanes_of(asyncio.get_running_loop())
+	fake.stalled.add(0)
+	held = asyncio.ensure_future(s.aget("k-0", None))  # on the one thread
+	await until(lambda: fake.in_flight[0] == 1)
+	queued = asyncio.ensure_future(s.aget("k-1", None))  # lane 1 is free, no thread is
+	await until(lambda: lanes._busy == {0, 1})
+	queued.cancel()
+	with pytest.raises(asyncio.CancelledError):
+		await queued
+	await until(lambda: lanes._busy == {0})  # it never ran: its lane is back
+	assert fake.in_flight[1] == 0 and fake.most_in_flight[1] == 0
+	fake.release(0)
+	assert await held is None
+	await until(lambda: not lanes._busy)
 
 
 class BlockImport:
