@@ -7,7 +7,7 @@ All notable changes to Flowgentic are recorded here. The format follows
 Tags `v0.1.0` (`3e43c13c`, 23 Sep 2025) and `0.2.0` (`72e972d4`, 2 Oct 2025)
 predate this changelog, so their changes are not listed here.
 
-## [0.7.1] - 2026-12-01
+## [0.7.1] - 2026-11-30
 
 Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra
 for each path. One slow node no longer stalls every agent of a process: the
