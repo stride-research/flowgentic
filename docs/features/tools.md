@@ -463,37 +463,48 @@ async with serving:                       # serves calls while the batch runs
   and the arguments), the caller suspends once its call is sent, so that its
   saved state holds the callee's task id: the [agent loop](agent-loop.md)
   saves it under `agent_tasks`, and LangGraph's checkpoint in the interrupt's
-  value. On resume the caller reads the reply. A resume that finds no reply in
-  the runtime, as in another process, fetches it by that task id and sends
-  nothing. The saved state also holds the seconds the call has left, since a
+  value, which the tool reads back with `saved_interrupt(key)`. On resume the
+  caller reads the reply. A resume that finds no reply in the runtime, as in
+  another process, fetches it by that task id and sends nothing. The saved state also holds the seconds the call has left, since a
   deadline on one process's clock means nothing on another's. Held, the
   default, the agent waits in memory and reads the reply at once: fine for
   calls of seconds, one level deep.
 - **Chains of calls suspend.** When called runs call in turn, use
-  `suspend=True`. A held caller keeps its slot in its host while its call is
-  out, so in a chain the called runs that call again can fill their host and
-  wait on one another. A suspended caller can give its slot back, in a host
-  that does not count suspended agents against its cap.
+  `suspend=True`, with a serving host that does not count suspended agents
+  against its cap (`AgentHost(..., count_suspended=False)`) and gives called
+  runs slots of their own (a group, `groups={"called": N}`). A held caller
+  keeps its slot while its call is out, and so does a suspended one in a host
+  that counts it, so in a chain the called runs that call again can fill
+  their host and wait on one another until their deadlines.
 - **A hop limit.** A call carries its hop count, the calls before it in its
   chain: 0 from an agent that no call started, and a called run's own plus
   one. A call with the runtime's `max_hops` calls before it (8 by default) is
-  not sent, and the model reads why.
+  not sent, and the model reads why. The limit bounds a chain's depth, not
+  its breadth: an agent may make many calls at once, which the runtime's
+  order can bound.
 - **Deadlines.** A tool's `deadline_s` bounds each of its calls, from when the
   runtime gets it to the reply. A called run's calls get no more than what is
   left of its own deadline. Each call carries the seconds it has left when it
   is sent, not a time, so clocks on different nodes do not matter.
-- **Cancel on a give-up only.** At a call's deadline, the runtime cancels its
-  task at the callee. When a called run is given up by its own caller, as by
-  A2A's CancelTask, the calls it has out are cancelled too, so the cancel
-  passes down a chain of calls. Dropping a wait never cancels a call once it
-  is sent: not a suspension, not a host's stop, not the end of the event loop.
-  The call runs on, as a started task does, and a caller that resumes from its
-  saved task id finds its reply. A call that no one waits for before its
-  order admits it is withdrawn, never sent.
+- **Cancel on a give-up only.** At a call's deadline, or when its transport
+  fails it after the send, the runtime gives the call up and cancels its task
+  at the callee, in the background, so a cancel that hangs holds no caller.
+  When a called run is given up by its own caller, as by A2A's CancelTask, the
+  calls it has out are cancelled too, so the cancel passes down a chain of
+  calls. Dropping a wait never cancels a call once it is sent: not a
+  suspension, not a host's stop, not the end of the event loop. The call runs
+  on, as a started task does, and a caller that resumes from its saved task id
+  finds its reply. A call that no one waits for before its order admits it is
+  withdrawn, never sent.
 - **Admission.** The runtime's [order](#order-of-tasks) admits calls as it
   admits tasks, with a `TaskInfo` whose `tool` is the agent tool's name and
   whose `kwargs` hold the `agent_id` and the `message`, so an application can
-  bound the calls in flight.
+  bound the calls in flight. A call holds its admission until it ends, so on
+  a runtime whose called runs call in turn, an order that bounds all calls in
+  flight can fill up with callers whose callees' calls it cannot admit: in
+  `a -> b -> c`, `b`'s call needs a second admission while `a`'s holds the
+  first. Give such an order room for the chains' depth, or bound the calls of
+  each caller (`info.agent_id`).
 - **Records.** Each call ends in an `AgentCallRecord`, which
   `runtime.add_listener` hands to the same listeners as task records.
 
@@ -503,9 +514,10 @@ reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
 `lost` (the callee's side is gone, or no longer keeps the task), `timeout`, or
 `input_required`, a question the callee asked, or a request for
 authorization. A call never sent says why: past
-the hop limit, refused by its order, or with no time left. A runtime with no
-transport fails when the tool is bound, as one set up wrong for a task tool
-does.
+the hop limit or refused by its order (`failed`), or with no time left
+(`timeout`). A runtime with no transport, or an agent tool whose
+`args_schema` lacks an `agent_id` or a `message`, fails when the tool is
+bound, as one set up wrong for a task tool does.
 
 ### The transport
 
@@ -517,12 +529,22 @@ message, the key, the caller's run id, the hop count, the seconds it has left
 and the trace context of its `execute_tool` span. Flowgentic's core imports no
 transport's package.
 
+A `send` cancelled before it returns, at the call's deadline or when its
+caller's run is given up, must undo itself: the runtime has no task id to
+cancel, so if the callee may already have the message, the transport cancels
+that task by the call's key. The runtime runs `cancel` in the background, so
+a transport bounds its own, and a cancel that raises is logged at debug
+level: most often the task has just ended.
+
 `InProcessAgents(host)` is the one Flowgentic ships: each call runs as an
 agent of `host`, a started `AgentHost` in the same process, and needs no
 network. A host's agents that call other agents of the same host can wait
 for a slot behind each other, so called runs get a host of their own, as
-above. `accepts(agent_id)` says which agents may be called, and the
-transport keeps the replies of its last `retained` ended tasks.
+above. `accepts(agent_id)` says which agents may be called; `input(call)`
+makes a called run's input of the call, the message by default, as a
+LangGraph state for a `GraphRunner`:
+`InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})`.
+The transport keeps the replies of its last `retained` ended tasks.
 
 A transport across processes serves its calls the same way: it submits each
 called run to its host in `Incoming(caller, hops, deadline, trace).context()`,
@@ -545,7 +567,7 @@ transport sends a call again to a callee's side that restarted.
 | `t_commit`, `t_submit`, `t_admit` | As for a task |
 | `t_send` | When the callee had the call; `None` if it was never sent, or was resumed by its task id |
 | `t_end` | When the runtime had the reply, or gave the call up |
-| `outcome` | The reply's status, or `refused` for a call never sent |
+| `outcome` | The reply's status, or `refused` for a call past its hop limit or refused by its order |
 | `reply` | The reply; `None` for a call stopped from outside, as by the end of the event loop |
 
 ## What it reports

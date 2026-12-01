@@ -21,15 +21,28 @@ predate this changelog, so their changes are not listed here.
   the seconds the call has left. Each call carries a hop count (0 from an
   agent that no call started), refused at the runtime's `max_hops`, and the
   seconds left of its caller's deadline. A sent call is cancelled at the
-  callee only at its deadline, or when its caller's run is given up by its
-  own caller, so a cancel passes down a chain; a suspension, a host's stop
-  or the end of the event loop leave it running. A key is sent once while
-  the callee keeps its task: delivery is at least once. Calls are admitted by the runtime's `TaskOrder`, end in an
-  `AgentCallRecord` for its listeners, and are `execute_tool` spans whose
-  trace context goes with the call. The transport is a protocol of three
-  calls (`send`, `fetch`, `cancel`); Flowgentic ships `InProcessAgents`, which
-  runs each call as an agent of a host in the same process, and a called run
-  reads the call that started it with `incoming()`.
+  callee only when its caller gives it up: at its deadline, when its
+  transport fails it after the send, or when its caller's run is given up by
+  its own caller, so a cancel passes down a chain; a suspension, a host's
+  stop or the end of the event loop leave it running. A key is sent once
+  while the callee keeps its task: delivery is at least once. Calls are
+  admitted by the runtime's `TaskOrder`, end in an `AgentCallRecord` for its
+  listeners, and are `execute_tool` spans whose trace context goes with the
+  call. The transport is a protocol of three calls (`send`, `fetch`,
+  `cancel`); Flowgentic ships `InProcessAgents`, which runs each call as an
+  agent of a host in the same process, and a called run reads the call that
+  started it with `incoming()`.
+- **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
+  saved interrupt value, read from its checkpoint. An agent tool reads its
+  callee's task id from it when its runtime does not know the call.
+- **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
+  call under a key.
+
+### Changed
+
+- The agent loop's key token is a full UUID rather than 8 hex digits: an
+  agent call's key is its message's id at a callee that many processes
+  reach.
 
 ## [0.7.1] - 2026-11-30
 

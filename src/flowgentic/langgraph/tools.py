@@ -12,9 +12,12 @@ and the tool returns the task's result. The user's function runs once, in a
 RHAPSODY worker.
 
 An agent tool that suspends sends its call, waits until the callee has it,
-then calls ``interrupt`` with the call's key and the callee's task id, which
-the checkpoint keeps. On resume the runtime finds the call by its key, and
-the tool returns the reply: the message is sent once.
+then calls ``interrupt`` with the call's key, the callee's task id and the
+seconds the call has left, which the checkpoint keeps. On resume the runtime
+finds the call by its key, and the tool returns the reply. A runtime that does
+not know the call, as a fresh one, gets the task id and the seconds left from
+the checkpoint (``saved_interrupt``), and fetches the reply by task id: the
+message is sent once.
 
 A failed, refused or lost task or service call, and a call to another agent
 that ends with anything but an answer, reach the model as the tool's error,
@@ -44,16 +47,20 @@ from pydantic import create_model
 
 from flowgentic import _agents
 from flowgentic._agents import AgentState, ToolSetupError
-from flowgentic.langgraph.runner import PENDING_KEY, record_interrupt
+from flowgentic.langgraph.runner import PENDING_KEY, record_interrupt, saved_interrupt
 from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
 
-__all__ = ["TASK_ID_KEY", "bind_tools"]
+__all__ = ["DEADLINE_KEY", "TASK_ID_KEY", "bind_tools"]
 
 _CALL_ID = "tool_call_id"
 
 TASK_ID_KEY = "flowgentic_task_id"
 """The key of the callee's task id in the interrupt value of an agent tool
 that suspends."""
+
+DEADLINE_KEY = "flowgentic_deadline_s"
+"""The key of the seconds the call had left when it suspended, or ``None``
+for no deadline, in the interrupt value of an agent tool that suspends."""
 
 
 def bind_tools(runtime: ToolRuntime, tools: Iterable[Any]) -> list[BaseTool]:
@@ -91,7 +98,7 @@ def _agent_and_scope() -> tuple[str, str]:
 	configurable = ensure_config().get("configurable") or {}
 	agent = configurable.get("thread_id") or _agents.current_agent()
 	if not agent:
-		raise ToolException("a task or MCP tool needs the agent's thread_id")
+		raise ToolException("a task, MCP or agent tool needs the agent's thread_id")
 	ns = configurable.get("checkpoint_ns") or ""
 	_, sep, task = ns.rpartition("|")[2].partition(":")
 	return str(agent), task if sep else ""
@@ -169,19 +176,42 @@ def _agent_tool(runtime: ToolRuntime, tool: AgentTool) -> BaseTool:
 		agent, scope = _agent_and_scope()
 		key = runtime.key(agent, call_id, scope)
 		try:
-			job = runtime.call_agent(tool, agent, call_id, kwargs, scope=scope)
+			# Asked before the call is made, so a suspend that raises sends nothing.
+			suspends = tool.suspends(agent, kwargs)
+		except ToolSetupError:
+			raise
+		except Exception as exc:  # the model reads it
+			raise ToolException(
+				f"{tool.name} failed: {type(exc).__name__}: {exc}"[:500]
+			) from exc
+		saved: dict = {}
+		if suspends and not runtime.knows(key):
+			# A resume in a runtime that does not know the call, as a fresh one:
+			# what the checkpoint kept of it. None on the call's first run.
+			saved = await saved_interrupt(key) or {}
+		try:
+			job = runtime.call_agent(
+				tool,
+				agent,
+				call_id,
+				kwargs,
+				scope=scope,
+				task_id=saved.get(TASK_ID_KEY),
+				deadline_s=saved.get(DEADLINE_KEY),
+			)
 		except ToolSetupError:
 			raise  # no transport: the agent fails
 		except ValueError as exc:  # the model reads it
 			raise ToolException(f"{tool.name} failed: {exc}"[:500]) from exc
-		if tool.suspends(agent, kwargs):
+		if suspends:
 			sent = runtime.sent(key)
 			if not job.done():
 				with _agents.activity(AgentState.TOOL_WAIT):
 					await _agents.wait((job,), until=sent)
 			task_id = sent.result() if sent.done() else None
+			left = runtime.left(key)
 			try:
-				interrupt({PENDING_KEY: key, TASK_ID_KEY: task_id})
+				interrupt({PENDING_KEY: key, TASK_ID_KEY: task_id, DEADLINE_KEY: left})
 			except GraphInterrupt as exc:
 				record_interrupt(exc)  # freed when the run stops
 				raise
