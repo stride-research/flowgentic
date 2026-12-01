@@ -24,10 +24,11 @@ predate this changelog, so their changes are not listed here.
   - **Suspended agents give back their slots.** With
     `count_suspended=False`, an agent holds no slot while it is suspended.
     Once its tasks have ended, it takes its group's next free slot, before
-    any agent of the group starts. `max_suspended` bounds the agents that
-    hold no slot at once; past it, an agent keeps its slot when it suspends.
-    This fixes calls that call in turn, as long as the callers suspend. An
-    agent that waits for its call in place keeps its slot.
+    any agent of the group starts. This fixes calls that call in turn, as
+    long as the callers suspend. An agent that waits for its call in place
+    keeps its slot. `max_suspended` bounds the agents that hold no slot at
+    once. Past it, an agent keeps its slot when it suspends, so calls can
+    deadlock again, and the host logs a warning, once each run or `start`.
 - `AgentHost.slots(group)` returns a `Slots`: the group's cap, and its
   agents live, suspended with no slot, waiting to resume, and waiting to
   start. A server reads it to refuse work when a group is busy.
@@ -38,7 +39,10 @@ The defaults are unchanged: no groups, and a suspended agent keeps its slot,
 so at most `max_live_agents` agents are live, suspended ones included. A test
 runs the defaults through runs, indexed runs and started hosts, and compares
 every start, resume and end, and the event-loop pass it happened in, with a
-trace recorded from 0.7.1 (`tests/unit/scale/test_host_defaults.py`).
+trace recorded from 0.7.1 (`tests/unit/scale/test_host_defaults.py`). One
+exception: under an eager task factory, an agent counts as live from its
+first, eager step, so `max_queued` can refuse an agent submitted there one
+agent sooner than 0.7.1 did.
 
 ## [0.7.1] - 2026-11-30
 

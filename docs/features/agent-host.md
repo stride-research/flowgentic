@@ -346,7 +346,9 @@ async with host:  # start(); on an error, stop(drain=False)
   safety](tools.md#repeat-safety)).
 - **`max_queued`** bounds the agents that wait for a slot: `submit` raises
   `QueueFull` when the host holds `max_live_agents + max_queued` agents, live
-  or waiting, so a server can refuse work rather than pile it up. With
+  or waiting, so a server can refuse work rather than pile it up. It bounds
+  each group of slots on its own, and agents that gave back their slots do
+  not count ([Agents that call agents](#agents-that-call-agents)). With
   `max_queued=0`, an agent is taken only into a free slot. `None`, the
   default, accepts every agent. It does not bound `run` or `run_indexed`,
   which take their agents as slots free. With `None`, a burst can queue more
@@ -465,9 +467,14 @@ Two options fix it, for different calls:
 | | A group of slots for called runs | Suspended agents give back their slots |
 | --- | --- | --- |
 | Set with | `groups={"called": 64}` and `submit(agent, group="called")` | `count_suspended=False` and `max_suspended` |
-| Calls one level deep | Fixed | Fixed, if the callers suspend |
-| Calls that call in turn | Not fixed: callers fill the group | Fixed, if the callers suspend |
+| Calls one level deep | Fixed | Fixed, if the callers suspend, under `max_suspended` |
+| Calls that call in turn | Not fixed: callers fill the group | Fixed, if the callers suspend, under `max_suspended` |
 | Calls an agent waits for in place | Fixed, one level deep | Not fixed: the agent keeps its slot |
+
+Giving back slots fixes calls only while the agents with no slot, suspended
+or waiting to resume, stay under `max_suspended`. Past it, an agent that
+suspends keeps its slot, as with the defaults, and the calls can deadlock
+again ([A bound on agents with no slot](#suspended-agents-give-back-their-slots)).
 
 A server whose agents call one another sets both. Its called runs then never
 wait behind the batch's queue or its stagger, and callers at every level free
@@ -485,18 +492,24 @@ host = AgentHost(
     max_suspended=10_000,  # at most this many at once
 )
 
-async with host:
-    batch = [host.submit(agent) for agent in agents]
-
 
 async def handle(message):  # a call from another agent, on the host's event loop
     future = host.submit(Agent(message.run_id, message.input), group="called")
     result, output = await future
     ...
+
+
+async with host:  # start(); stop() once the server has shut down
+    batch = [host.submit(agent) for agent in agents]  # the default group
+    await serve(handle)  # takes the calls until the server shuts down
 ```
 
-The batch runs as agents submitted to the started host, not with `run`: a
-started host takes the calls too, and keeps serving once its batch has ended.
+The batch runs as agents submitted to the started host, not with `run`,
+which takes no `submit`. The host takes the calls until the server shuts
+down and the block ends, whether or not the batch has ended by then. Stop it
+only after the server: while `stop()` drains, `submit` takes only the
+agents the host's own agents submit, and refuses a call that comes from
+outside, as an A2A request does, with `RuntimeError`.
 
 ### Groups of slots
 
@@ -512,6 +525,7 @@ started host takes the calls too, and keeps serving once its batch has ended.
   batch's first wave.
 - **`max_queued` bounds each group on its own.** `submit` raises `QueueFull`
   when the group holds its cap plus `max_queued` agents, live or waiting.
+  Agents that gave back their slots do not count.
 - **Ids are unique across groups.** An agent's id must not be live or waiting
   in any group of the host.
 - **Each result names its group.** `AgentResult.group` is the group's name,
@@ -534,11 +548,14 @@ started host takes the calls too, and keeps serving once its batch has ended.
   `TOOL_WAIT`.
 - **A bound on agents with no slot.** `max_suspended` bounds the agents of
   every group that hold no slot at once, those waiting to resume included.
-  Past it, an agent that suspends keeps its slot, as with the defaults.
-  `None`, the default, sets no bound. Each suspended agent still costs
-  memory: its framework's checkpoint and the host's record of its tasks. So
-  set the bound from the memory a process can give them. `max_suspended`
-  needs `count_suspended=False`.
+  Past it, an agent that suspends keeps its slot, as with the defaults, so
+  agents that call agents can deadlock again. The host logs a warning the
+  first time, once each run or `start`. `None`, the default, sets no bound.
+  Each suspended agent still costs memory: its framework's checkpoint and
+  the host's record of its tasks. So set the bound from the memory a process
+  can give them, and above the agents that can wait on calls at once.
+  Without a group for called runs, every agent of the batch can, so the
+  bound must exceed the batch. `max_suspended` needs `count_suspended=False`.
 - **Only agents that suspend.** An agent that waits for its call in place,
   as an inline tool that awaits a call does, stays live and keeps its slot.
   So does one whose tasks had all ended when it suspended: it resumes at
@@ -551,15 +568,16 @@ started host takes the calls too, and keeps serving once its batch has ended.
   the event loop.
 - `stop(drain=False)` cancels suspended agents and agents waiting to resume,
   as it does live ones. `count_suspended` and `max_suspended` are read as
-  each agent suspends.
+  each agent suspends, and checked as each run, or `start`, begins.
 
 ### Counts
 
 `host.slots(group)` returns a group's `Slots`, read now: its `cap`; its agents
 `live` (holding a slot), `suspended` (with no slot, their tasks running),
 `resuming` (their tasks ended, waiting for a slot), and `waiting` (not started
-yet, those of `run` and `run_indexed` included). `None` is the default
-group. While the host does not run, all but `cap` are 0. A server can refuse
+yet, those of `run` and `run_indexed` included). Each agent counts in one of
+them at a time. `None` is the default group. While the host does not run,
+all but `cap` are 0. A server can refuse
 calls with "busy, retry later" once `host.slots("called").waiting` passes a
 bound of its own.
 
@@ -567,7 +585,10 @@ bound of its own.
 
 With no groups and `count_suspended=True`, the defaults, a host runs its
 agents as Flowgentic 0.7.1 did: at most `max_live_agents` agents are live,
-suspended ones included. `tests/unit/scale/test_host_defaults.py` runs the
+suspended ones included. One exception: under an eager task factory
+(`asyncio.eager_task_factory`), an agent counts as live from its first,
+eager step, so `max_queued` can refuse an agent it submits there one agent
+sooner than 0.7.1 did. `tests/unit/scale/test_host_defaults.py` runs the
 defaults through runs, indexed runs and started hosts, and compares every
 start, resume and end, and the event-loop pass it happened in, with a trace
 recorded from 0.7.1. `tests/unit/scale/test_host_calls.py` reproduces the
