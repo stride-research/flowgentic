@@ -533,31 +533,46 @@ def unwanted(future: asyncio.Future) -> bool:
 	return agent is not None and agent.finished and future not in _waits
 
 
-async def wait(futures: Iterable[asyncio.Future]) -> None:
+async def wait(
+	futures: Iterable[asyncio.Future], *, until: asyncio.Future | None = None
+) -> None:
 	"""Wait for ``futures`` to end, without raising their exceptions: read each
-	one's outcome from it afterwards.
+	one's outcome from it afterwards. With ``until``, return as soon as it
+	ends, too, as a call to another agent that suspends its caller once the
+	call is sent does.
 
 	Several waits may share a future, as calls made again with one key share
 	their task. A future whose last wait is cancelled before it ends is
 	withdrawn if it still can be (``withdrawable``), as a ``ToolRuntime``'s
 	task that its order has not admitted yet is: it never starts. Otherwise it
-	runs on. Count the agent as waiting with ``activity(AgentState.TOOL_WAIT)``
-	around the wait."""
+	runs on. A wait that returns, at ``until`` too, withdraws nothing. Count
+	the agent as waiting with ``activity(AgentState.TOOL_WAIT)`` around the
+	wait."""
 	futures = [f for f in futures if not f.done()]
-	if not futures:
+	if not futures or (until is not None and until.done()):
 		return
 	for future in futures:
 		_waits[future] = _waits.get(future, 0) + 1
+	returned = False
 	try:
-		await asyncio.wait(futures)
+		if until is None:
+			await asyncio.wait(futures)
+		else:
+			left = set(futures)
+			while left and not until.done():
+				_, left = await asyncio.wait(
+					{*left, until}, return_when=asyncio.FIRST_COMPLETED
+				)
+				left.discard(until)
+		returned = True
 	finally:
 		for future in futures:
-			left = _waits[future] - 1
-			if left:
-				_waits[future] = left
+			left_waits = _waits[future] - 1
+			if left_waits:
+				_waits[future] = left_waits
 				continue
 			del _waits[future]
-			if not future.done():
+			if not returned and not future.done():
 				withdraw = _withdraw.pop(future, None)
 				if withdraw is not None:
 					withdraw()

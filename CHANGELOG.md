@@ -7,6 +7,27 @@ All notable changes to Flowgentic are recorded here. The format follows
 Tags `v0.1.0` (`3e43c13c`, 23 Sep 2025) and `0.2.0` (`72e972d4`, 2 Oct 2025)
 predate this changelog, so their changes are not listed here.
 
+## [Unreleased]
+
+### Added
+
+- **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
+  the model calls as `call_agent(agent_id, message)`. It runs on
+  `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent
+  loop and on LangGraph. A call is keyed as a task call is, and the key is the
+  message's id, so a resume or a retry never sends it twice. With
+  `suspend=True` the caller suspends once its call is sent, and its saved
+  state holds the callee's task id, by which a resume fetches the reply, and
+  the seconds the call has left. Each call carries a hop count (0 from an
+  agent that no call started), refused at the runtime's `max_hops`, and the
+  seconds left of its caller's deadline; a caller that gives up cancels its
+  call. Calls are admitted by the runtime's `TaskOrder`, end in an
+  `AgentCallRecord` for its listeners, and are `execute_tool` spans whose
+  trace context goes with the call. The transport is a protocol of three
+  calls (`send`, `fetch`, `cancel`); Flowgentic ships `InProcessAgents`, which
+  runs each call as an agent of a host in the same process, and a called run
+  reads the call that started it with `incoming()`.
+
 ## [0.7.1] - 2026-11-30
 
 Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra

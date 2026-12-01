@@ -11,8 +11,14 @@ tool again: the submission finds the task already there, ``interrupt`` returns,
 and the tool returns the task's result. The user's function runs once, in a
 RHAPSODY worker.
 
-A failed, refused or lost task or service call reaches the model as the
-tool's error, so the agent can read it and decide what to do. A runtime set
+An agent tool that suspends sends its call, waits until the callee has it,
+then calls ``interrupt`` with the call's key and the callee's task id, which
+the checkpoint keeps. On resume the runtime finds the call by its key, and
+the tool returns the reply: the message is sent once.
+
+A failed, refused or lost task or service call, and a call to another agent
+that ends with anything but an answer, reach the model as the tool's error,
+so the agent can read it and decide what to do. A runtime set
 up wrong, without the session or the started service client a tool needs,
 raises ``RuntimeError`` and fails the agent.
 """
@@ -39,22 +45,30 @@ from pydantic import create_model
 from flowgentic import _agents
 from flowgentic._agents import AgentState, ToolSetupError
 from flowgentic.langgraph.runner import PENDING_KEY, record_interrupt
-from flowgentic.tools import McpTool, TaskTool, ToolRuntime
+from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
 
-__all__ = ["bind_tools"]
+__all__ = ["TASK_ID_KEY", "bind_tools"]
 
 _CALL_ID = "tool_call_id"
 
+TASK_ID_KEY = "flowgentic_task_id"
+"""The key of the callee's task id in the interrupt value of an agent tool
+that suspends."""
+
 
 def bind_tools(runtime: ToolRuntime, tools: Iterable[Any]) -> list[BaseTool]:
-	"""LangChain tools for ``tools``: task and MCP tools run on ``runtime``;
-	LangChain tools are returned as they are. ``ValueError`` if ``runtime``
-	cannot run a task tool's tasks (``ToolRuntime.check``)."""
+	"""LangChain tools for ``tools``: task, MCP and agent tools run on
+	``runtime``; LangChain tools are returned as they are. ``ValueError`` if
+	``runtime`` cannot run a task tool's tasks, or has no transport for an
+	agent tool (``ToolRuntime.check``)."""
 	out: list[BaseTool] = []
 	for tool in tools:
 		if isinstance(tool, TaskTool):
 			runtime.check(tool)  # a runtime set up wrong fails here, not in an agent
 			out.append(_task_tool(runtime, tool))
+		elif isinstance(tool, AgentTool):
+			runtime.check(tool)
+			out.append(_agent_tool(runtime, tool))
 		elif isinstance(tool, McpTool):
 			out.append(_mcp_tool(runtime, tool))
 		elif isinstance(tool, BaseTool):
@@ -144,6 +158,51 @@ def _task_tool(runtime: ToolRuntime, tool: TaskTool) -> BaseTool:
 		name=tool.name,
 		description=tool.description,
 		args_schema=_with_call_id(schema),
+		coroutine=run,
+		handle_tool_error=True,
+	)
+
+
+def _agent_tool(runtime: ToolRuntime, tool: AgentTool) -> BaseTool:
+	async def run(**kwargs: Any) -> str:
+		call_id = kwargs.pop(_CALL_ID)
+		agent, scope = _agent_and_scope()
+		key = runtime.key(agent, call_id, scope)
+		try:
+			job = runtime.call_agent(tool, agent, call_id, kwargs, scope=scope)
+		except ToolSetupError:
+			raise  # no transport: the agent fails
+		except ValueError as exc:  # the model reads it
+			raise ToolException(f"{tool.name} failed: {exc}"[:500]) from exc
+		if tool.suspends(agent, kwargs):
+			sent = runtime.sent(key)
+			if not job.done():
+				with _agents.activity(AgentState.TOOL_WAIT):
+					await _agents.wait((job,), until=sent)
+			task_id = sent.result() if sent.done() else None
+			try:
+				interrupt({PENDING_KEY: key, TASK_ID_KEY: task_id})
+			except GraphInterrupt as exc:
+				record_interrupt(exc)  # freed when the run stops
+				raise
+		with _agents.activity(AgentState.TOOL_WAIT):
+			await _settled(job)  # cancels the call if the agent is stopped
+		if job.cancelled():
+			raise ToolException(f"{tool.name} failed: its call was cancelled")
+		error = job.exception()
+		if isinstance(error, ToolSetupError):  # the transport set up wrong
+			raise ToolSetupError(str(error)) from error
+		if error is not None:  # pragma: no cover - a call ends with a reply
+			raise ToolException(f"{tool.name} failed: {type(error).__name__}: {error}")
+		ok, value = tool.reads(job.result())
+		if not ok:
+			raise ToolException(value)
+		return _output(value)
+
+	return StructuredTool(
+		name=tool.name,
+		description=tool.description,
+		args_schema=_with_call_id(tool.args_schema),
 		coroutine=run,
 		handle_tool_error=True,
 	)

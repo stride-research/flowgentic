@@ -27,6 +27,7 @@ tools = bind_tools(runtime, [
 | Inline | the framework's own, such as LangChain's `@tool` | in the agent's process, on its event loop | short Python |
 | Task | `task_tool(fn)` | as a function task: in the process's RHAPSODY session, or on a backend of the application's AsyncFlow engine | compute the agent waits for |
 | Service | `mcp_tool(name, ...)` | in the tool service, through its MCP pool | tools on MCP servers |
+| Agent | `agent_tool()` | wherever the called agent runs, through the runtime's transport | asking another agent |
 
 A task tool's function must be importable by the workers: a top-level
 function. It may be `async def`; the worker then runs it on an event loop of
@@ -430,13 +431,118 @@ before. The time an agent takes to decide again, once a task's result has
 reached it, is the record of its next call's `t_commit` minus the `t_end` of
 this call's last run, less the host's resume when the agent suspended.
 
+## Calls to other agents
+
+An agent tool sends a message to another agent and returns its reply. The
+model calls it as `call_agent(agent_id, message)`. It runs on a runtime given
+a transport, beside task and MCP tools:
+
+```python
+from flowgentic.host import AgentHost
+from flowgentic.loop import LoopRunner
+from flowgentic.tools import InProcessAgents, ToolRuntime, agent_tool, task_tool
+
+serving = AgentHost(None)                 # runs the called agents; its runner below
+runtime = ToolRuntime(session, agents=InProcessAgents(serving), max_hops=8)
+runner = LoopRunner(fleet, [task_tool(simulate), agent_tool(suspend=True, deadline_s=600)],
+                    runtime=runtime, store=store)
+serving.runner = runner                   # called agents run the same way
+async with serving:                       # serves calls while the batch runs
+    report = await AgentHost(runner).run(agents)
+```
+
+- **Keyed.** A call is keyed as a task call is, and the key is the message's
+  id. A resume or a retry finds the call by its key and sends nothing: LangGraph
+  runs a suspending tool again when it resumes an agent, and the message goes
+  once. A transport answers a key it has seen with the task it already has.
+- **Suspended or held.** With `suspend=True` (or a function of the agent's id
+  and the arguments), the caller suspends once its call is sent, so that its
+  saved state holds the callee's task id: the [agent loop](agent-loop.md)
+  saves it under `agent_tasks`, and LangGraph's checkpoint in the interrupt's
+  value. On resume the caller reads the reply. A resume that finds no reply in
+  the runtime, as in another process, fetches it by that task id and sends
+  nothing. The saved state also holds the seconds the call has left, since a
+  deadline on one process's clock means nothing on another's. Held, the
+  default, the agent waits in memory and reads the reply at once: fine for
+  calls of seconds.
+- **A hop limit.** A call carries its hop count, the calls before it in its
+  chain: 0 from an agent that no call started, and a called run's own plus
+  one. A call with the runtime's `max_hops` calls before it (8 by default) is
+  not sent, and the model reads why.
+- **Deadlines.** A tool's `deadline_s` bounds each of its calls, from when the
+  runtime gets it to the reply. A called run's calls get no more than what is
+  left of its own deadline. Each call carries the seconds it has left when it
+  is sent, not a time, so clocks on different nodes do not matter. A caller
+  that gives up, at its deadline or because its agent was cancelled, cancels
+  its call, which cancels the called run.
+- **Admission.** The runtime's [order](#order-of-tasks) admits calls as it
+  admits tasks, with a `TaskInfo` whose `tool` is the agent tool's name and
+  whose `kwargs` hold the `agent_id` and the `message`, so an application can
+  bound the calls in flight.
+- **Records.** Each call ends in an `AgentCallRecord`, which
+  `runtime.add_listener` hands to the same listeners as task records.
+
+The model reads a completed reply's text, or what the tool's `output(reply)`
+makes of it. Any other reply reaches it as the call's failure, with the
+reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
+`lost` (the callee's side is gone, or no longer keeps the task), `timeout`, or
+`input_required`, a question the callee asked. A call never sent says why: past
+the hop limit, refused by its order, or with no time left. A runtime with no
+transport fails when the tool is bound, as one set up wrong for a task tool
+does.
+
+### The transport
+
+A transport implements three calls, each with the `AgentCall` it is about:
+`send(call)` returns once the callee has the call, with its task id;
+`fetch(call, task_id)` waits for the task's reply, from any process; and
+`cancel(call, task_id)` cancels it. The call carries the callee's id, the
+message, the key, the caller's run id, the hop count, the seconds it has left
+and the trace context of its `execute_tool` span. Flowgentic's core imports no
+transport's package.
+
+`InProcessAgents(host)` is the one Flowgentic ships: each call runs as an
+agent of `host`, a started `AgentHost` in the same process, and needs no
+network. A host's agents that call other agents of the same host can wait
+for a slot behind each other, so called runs get a host of their own, as
+above. `accepts(agent_id)` says which agents may be called, and the
+transport keeps the replies of its last `retained` ended tasks.
+
+A transport across processes serves its calls the same way: it submits each
+called run to its host in `Incoming(caller, hops, deadline, trace).context()`,
+with the deadline on the run's event loop's clock, so the run's own calls find
+it (`incoming()`), and the run's spans join the caller's trace. A transport's
+`fetch` that is cancelled stops waiting, and leaves the task running: the
+runtime calls `cancel` itself when the caller gives up, at the call's deadline
+or when every wait for the call was cancelled, never when the caller
+suspends.
+
+### The call record
+
+| Field | What |
+| --- | --- |
+| `info` | The caller (`info.agent_id`, also `caller`), its tool call (`info.call_id`) and the call's key (`info.key`), as for a task |
+| `callee`, `hops`, `deadline_s` | What the call carried |
+| `task_id` | The callee's task, once it had one |
+| `t_commit`, `t_submit`, `t_admit` | As for a task |
+| `t_send` | When the callee had the call; `None` if it was never sent, or was resumed by its task id |
+| `t_end` | When the runtime had the reply, or gave the call up |
+| `outcome` | The reply's status, or `refused` for a call never sent |
+| `reply` | The reply; `None` for a call its caller gave up |
+
 ## What it reports
 
 - `runtime.add_listener(listener)` receives each task's
   [decision record](#the-decision-record).
 - `runtime.stats()` counts the tasks submitted, asked for again, failed and
   refused, the runs whose worker was lost (`lost`), and the runs again after
-  one (`retries`).
+  one (`retries`). With a transport, it also counts the calls to other agents
+  made, made again, answered, refused, timed out, and cancelled by callers
+  that gave up.
+- Each call to another agent is an `execute_tool` span too, with
+  `flowgentic.tool.kind` `agent`, the callee in `flowgentic.tool.callee` and
+  the hop count in `flowgentic.tool.hops`. Its trace context goes with the
+  call, so the called run's `invoke_agent` span is its child.
 - Each task or service call is an `execute_tool` span, inside its agent's
   trace, with `gen_ai.tool.name`, `gen_ai.tool.call.id`,
   `flowgentic.tool.kind` (`task` or `service`, and `inline` for an inline
