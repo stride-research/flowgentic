@@ -70,9 +70,10 @@ class Agents:
         order=None,
         script=chain,
         latency_s=0.0,
+        model=None,
     ):
         self.tool = agent_tool(suspend=suspend, deadline_s=deadline_s)
-        self.model = ScriptedTransport(script, latency_s=latency_s)
+        self.model = model or ScriptedTransport(script, latency_s=latency_s)
         self.store = Recording()
         self.serving = AgentHost(None, stagger=SERVE)
         self.transport = InProcessAgents(self.serving)
@@ -356,6 +357,35 @@ async def test_a_caller_that_is_cancelled_cancels_its_call():
     assert agents.transport.stats()["cancelled"] == 1
     [record] = agents.records
     assert record.outcome == "canceled" and record.reply is None
+
+
+class SlowEnd(ScriptedTransport):
+    """The chain's model, slow for the agent at the chain's end."""
+
+    async def complete(self, messages, tools=None, **kwargs):
+        if messages[0]["content"] == "chain:":
+            await asyncio.sleep(30)
+        return await super().complete(messages, tools, **kwargs)
+
+
+async def test_a_cancel_passes_down_a_chain_of_calls():
+    """a calls b, which calls c. When a is cancelled, its call is cancelled,
+    so b's run is; b's wait for its own call is cancelled with it, so b's
+    call, and c's run, are cancelled too."""
+    agents = Agents(model=SlowEnd(chain))
+    host = agents.host()
+    async with agents.serving:
+        await host.start()
+        host.submit(Agent("a", "chain:b,c"))
+        await until(lambda: agents.transport.stats()["sent"] == 2)
+        await host.stop(drain=False)
+        await until(lambda: len(agents.called) == 2)
+    assert sorted((r.id.split(":")[0], r.status) for r, _ in agents.called.values()) == [
+        ("b", "cancelled"),
+        ("c", "cancelled"),
+    ]
+    assert agents.transport.stats()["cancelled"] == 2
+    assert sorted((r.callee, r.outcome) for r in agents.records) == [("b", "canceled"), ("c", "canceled")]
 
 
 # --- records and admission ------------------------------------------------------
