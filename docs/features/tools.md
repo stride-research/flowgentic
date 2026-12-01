@@ -468,7 +468,12 @@ async with serving:                       # serves calls while the batch runs
   nothing. The saved state also holds the seconds the call has left, since a
   deadline on one process's clock means nothing on another's. Held, the
   default, the agent waits in memory and reads the reply at once: fine for
-  calls of seconds.
+  calls of seconds, one level deep.
+- **Chains of calls suspend.** When called runs call in turn, use
+  `suspend=True`. A held caller keeps its slot in its host while its call is
+  out, so in a chain the called runs that call again can fill their host and
+  wait on one another. A suspended caller can give its slot back, in a host
+  that does not count suspended agents against its cap.
 - **A hop limit.** A call carries its hop count, the calls before it in its
   chain: 0 from an agent that no call started, and a called run's own plus
   one. A call with the runtime's `max_hops` calls before it (8 by default) is
