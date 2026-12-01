@@ -318,6 +318,55 @@ async def test_max_suspended_bounds_the_agents_that_hold_no_slot():
     assert report.outcomes == {"done": 9}
 
 
+@pytest.mark.parametrize(("bound", "ends"), [(3, False), (24, True)], ids=["under", "over"])
+async def test_calls_deadlock_again_once_max_suspended_is_reached(bound, ends, caplog):
+    """Past ``max_suspended``, an agent that suspends keeps its slot, as with
+    the defaults: once callers fill a group's slots that way, their calls wait
+    for good, and the host warns, once. A bound above the agents that can
+    wait on calls at once, here the 8 batch agents and their 16 calls that
+    call in turn, never makes one keep its slot."""
+    runner = Caller(depth=2, calls=2, group="called")
+    host = host_for(runner, groups={"called": 2}, count_suspended=False,
+                    max_suspended=bound)
+    await host.start()
+    futures = [host.submit(a) for a in batch(8)]
+    with caplog.at_level("WARNING", logger="flowgentic.host"):
+        assert await ends_or_sticks(host, futures) is ends
+    warned = [r for r in caplog.records if "max_suspended" in r.getMessage()]
+    if ends:
+        assert not warned
+        await host.stop()
+    else:
+        assert len(warned) == 1
+        called = host.slots("called")
+        assert called.live == 2 and called.waiting  # held by callers past the bound
+        await host.stop(drain=False)
+
+
+async def test_a_resumed_agent_given_a_slot_counts_as_live_only():
+    """The slot an ending agent frees passes to the agent waiting to resume:
+    it counts as live from then on, and no longer as resuming, before it runs
+    again."""
+    runner = Gated(work_s={"long": 0.05})
+    host = AgentHost(runner, max_live_agents=1, stagger=None, collector=None,
+                     count_suspended=False)
+    seen = []
+    async with host:
+        s = host.submit(Agent("s", "suspend"))
+        await asyncio.sleep(0.01)
+        long = host.submit(Agent("long", None))
+        await asyncio.sleep(0.01)
+        runner.gates["s"].set_result(1)
+        await asyncio.sleep(0.01)
+        assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=1, waiting=0)
+        tasks = {held.result.id: task for task, held in host._session.tasks.items()}
+        # Runs right after the host's own callback has passed long's slot to
+        # s, and before s runs again.
+        tasks["long"].add_done_callback(lambda _task: seen.append(host.slots()))
+        await asyncio.gather(s, long)
+    assert seen == [Slots(cap=1, live=1, suspended=0, resuming=0, waiting=0)]
+
+
 async def test_run_gives_back_slots_too():
     """A fixed set of agents that all wait on one another's suspension: with
     the defaults, the cap stops them; giving back slots lets them all start."""
@@ -369,15 +418,16 @@ async def test_a_staggered_batch_does_not_hold_back_called_runs():
             raise AssertionError
 
     host = AgentHost(Timed(), max_live_agents=5, collector=None,
-                     stagger=Stagger(batch=1, interval_s=0.1), groups={"called": 2})
+                     stagger=Stagger(batch=1, interval_s=0.25), groups={"called": 2})
     await host.start()
-    futures = [host.submit(Agent(f"b{i}", 0.3)) for i in range(5)]
+    futures = [host.submit(Agent(f"b{i}", 0.0)) for i in range(5)]
     await asyncio.sleep(0.01)
     futures.append(host.submit(Agent("call", 0.0), group="called"))
     await asyncio.gather(*futures)
     await host.stop()
+    # The call comes about 0.01 s after b0, and b1 about 0.25 s after it.
     assert starts["b0"] < starts["call"] < starts["b1"]
-    assert starts["b4"] - starts["b0"] > 0.35  # still four intervals apart
+    assert starts["b4"] - starts["b0"] > 0.75  # four intervals apart, 1 s
 
 
 async def test_without_a_group_a_called_run_waits_for_the_staggered_batch():
@@ -459,6 +509,21 @@ async def test_each_result_names_its_group():
     assert AgentResult("x").group is None
 
 
+async def test_an_agent_withdrawn_before_it_starts_names_its_group():
+    """``stop(drain=False)`` withdraws the agents waiting in each group: their
+    results name the group too."""
+    runner = Gated()
+    host = AgentHost(runner, stagger=None, collector=None, groups={"called": 1})
+    await host.start()
+    held = host.submit(Agent("h", "suspend"), group="called")  # keeps the one slot
+    waiting = host.submit(Agent("w", None), group="called")
+    await asyncio.sleep(0.01)
+    await host.stop(drain=False)
+    result, _ = await waiting
+    assert (result.status, result.group, result.t_start) == ("cancelled", "called", 0.0)
+    assert (await held)[0].group == "called"
+
+
 def test_groups_and_the_bound_on_suspended_agents_are_checked():
     runner = Gated()
     with pytest.raises(ValueError, match="at least 1"):
@@ -467,12 +532,44 @@ def test_groups_and_the_bound_on_suspended_agents_are_checked():
         AgentHost(runner, groups={None: 2})
     with pytest.raises(ValueError, match="name"):
         AgentHost(runner, groups={"": 2})
+    with pytest.raises(TypeError, match="whole number"):
+        AgentHost(runner, groups={"called": 2.0})
+    with pytest.raises(TypeError, match="whole number"):
+        AgentHost(runner, groups={"called": True})
+    with pytest.raises(TypeError, match="maps"):
+        AgentHost(runner, groups=[("called", 2)])
     with pytest.raises(ValueError, match="count_suspended=False"):
         AgentHost(runner, max_suspended=10)
     with pytest.raises(ValueError, match="max_suspended"):
         AgentHost(runner, count_suspended=False, max_suspended=-1)
+    with pytest.raises(TypeError, match="whole number"):
+        AgentHost(runner, count_suspended=False, max_suspended=True)
+    with pytest.raises(TypeError, match="whole number"):
+        AgentHost(runner, count_suspended=False, max_suspended=2.5)
     with pytest.raises(ValueError, match="no group"):
         AgentHost(runner).slots("called")
+
+
+def test_caps_and_the_bound_may_be_any_integer_type():
+    np = pytest.importorskip("numpy")
+    host = AgentHost(Gated(), groups={"called": np.int64(2)}, count_suspended=False,
+                     max_suspended=np.int32(3))
+    assert host.groups == {"called": 2} and type(host.groups["called"]) is int
+    assert host.max_suspended == 3
+
+
+async def test_the_bound_on_suspended_agents_is_checked_as_the_host_starts():
+    """``max_suspended`` is read as each agent suspends: one set after the
+    host was made is checked as a run, or ``start``, begins."""
+    host = AgentHost(Gated(), stagger=None, collector=None)
+    host.max_suspended = 5
+    with pytest.raises(ValueError, match="count_suspended=False"):
+        await host.start()
+    with pytest.raises(ValueError, match="count_suspended=False"):
+        await host.run([Agent("a", None)])
+    host.max_suspended = None
+    async with host:
+        assert (await host.submit(Agent("a", None)))[0].status == "done"
 
 
 async def test_submit_to_a_group_the_host_does_not_have_is_refused():
