@@ -480,3 +480,31 @@ async def test_the_callee_runs_in_the_callers_trace(span_exporter):
     )
     assert callee.parent.span_id == call.context.span_id
     assert callee.context.trace_id == call.context.trace_id
+
+
+async def test_a_transport_that_raises_fails_the_call_and_one_set_up_wrong_fails_the_agent():
+    class Broken:
+        def __init__(self, error):
+            self.error = error
+
+        async def send(self, call):
+            raise self.error
+
+        async def fetch(self, call, task_id):
+            raise AssertionError("never sent")
+
+        async def cancel(self, call, task_id):
+            raise AssertionError("never sent")
+
+    args = {"agent_id": "b", "message": "hi"}
+    runtime = ToolRuntime(agents=Broken(ConnectionError("refused by peer")))
+    out = await runtime.call_agent(agent_tool(), "a", "c1", args)
+    assert out == AgentReply("failed", "ConnectionError: refused by peer")
+
+    tool = agent_tool()
+    runtime = ToolRuntime(agents=Broken(ToolSetupError("no client started")))
+    runner = LoopRunner(ScriptedTransport(chain), [tool], runtime=runtime)
+    host = AgentHost(runner, stagger=FAST)
+    report = await host.run([Agent("a", "chain:b")])
+    assert report.agents[0].status == "failed"
+    assert "ToolSetupError: no client started" in report.agents[0].error

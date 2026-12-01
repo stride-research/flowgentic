@@ -1452,7 +1452,7 @@ class ToolRuntime:
 					# Never sent: a call made again sends afresh.
 					self._forget(info.key, asyncio.current_task())
 				raise
-			except Exception as exc:  # the transport set up wrong (ToolSetupError)
+			except Exception as exc:  # a transport set up wrong, or an order's done
 				kept = _Failed(exc)
 				span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
 				raise
@@ -1468,7 +1468,9 @@ class ToolRuntime:
 				elif outcome == "timeout":
 					self.agent_timeouts += 1
 				span.set_attribute(_telemetry.TOOL_OUTCOME, outcome)
-				if outcome not in ("completed", "input_required"):
+				if outcome not in ("completed", "input_required") and not isinstance(
+					kept, _Failed
+				):
 					span.set_attribute(_telemetry.ERROR_TYPE, outcome)
 				self._end(info.key, asyncio.current_task(), kept)
 				self._tell(
