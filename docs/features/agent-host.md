@@ -51,7 +51,9 @@ host can also take agents one at a time, as they arrive, between `start` and
   starts as soon as a live one ends. The cap bounds how late the event loop
   runs and how long the collector pauses. Measure both for your own agents
   with `HostReport.loop_lag` and `HostReport.collector`, and set the cap from
-  them.
+  them. Agents that call one another can have slots of their own, and
+  suspended agents can give back theirs: see [Agents that call
+  agents](#agents-that-call-agents).
 - **It staggers a run's first wave.** In `run` and `run_indexed`, the first
   `max_live_agents` agents start `Stagger(batch=100, interval_s=0.5)` at a
   time, so they do not all reach their first model call, or their first
@@ -60,6 +62,8 @@ host can also take agents one at a time, as they arrive, between `start` and
   it comes ([The first wave](#agents-on-demand), below). `stagger=` takes a
   `Stagger` for every mode, or `None` for none in any; its default,
   `"by_mode"`, is what this says, and `host.stagger` holds what was given.
+  The stagger is the default group's: the agents of the other [groups of
+  slots](#groups-of-slots) start as they come.
 - **It resumes agents that wait on tasks.** A runner reports a suspended agent
   with the keys of the tasks it waits on. The host holds only the agent's id
   and those tasks' futures, awaits the tasks, and resumes the agent; the
@@ -356,7 +360,8 @@ async with host:  # start(); on an error, stop(drain=False)
   with `QueueFull`, and cancel the future when the caller gives up.
 - **Suspended agents keep their slots.** A suspended agent is live, as in
   `run`: while all slots hold agents, live or suspended, new agents wait, and
-  each starts when an agent ends.
+  each starts when an agent ends. With `count_suspended=False`, they give
+  them back ([Agents that call agents](#agents-that-call-agents)).
 - **The first wave.** A started host starts each agent as soon as a slot is
   free, with no stagger. A stagger would hold back only the first
   `max_live_agents` agents since `start()`: with `run`'s
@@ -420,9 +425,12 @@ async with host:  # start(); on an error, stop(drain=False)
   started as `cancelled`. While the host runs, `host.states` counts the
   waiting agents as `PENDING`, and keeps no state of an agent that has ended.
 - **Agents that call agents.** An agent may submit another to its own host
-  and await it, as an agent that calls another in the process. Keep
-  `max_live_agents` above the number of agents that can wait on others at
-  once: an agent waiting on one that cannot start holds its slot. While
+  and await it, as an agent that calls another in the process. With the
+  defaults, keep `max_live_agents` above the number of agents that can wait
+  on others at once: an agent waiting on one that cannot start holds its
+  slot. Otherwise, give the called agents a group of their own, and let
+  suspended agents give back their slots ([Agents that call
+  agents](#agents-that-call-agents)). While
   `stop()` drains, the host still takes the agents its own agents submit,
   from their tasks, the tasks they start and `on_done`, so a chain of agents
   ends as it would have; `stop(drain=False)` cancels the whole chain. An agent
@@ -442,3 +450,124 @@ of the event loop and the collector keep running values and a histogram of
 fixed size, about 33 KB, however long it serves. With `GraphRunner`, the
 checkpointer keeps each finished agent's last checkpoint, past `stop` too,
 unless `delete_finished=True`.
+
+## Agents that call agents
+
+A host's agents may call other agents of the same host and wait for their
+replies: a server whose batch calls agents over A2A, and whose called runs
+come back into the same process, is one. With the defaults, such calls can
+deadlock. Suspended agents keep their slots, and agents start in the order
+they came. Once the batch's agents fill every slot, each waiting for a call,
+the called runs wait behind batch agents that cannot start, and nothing ends.
+
+Two options fix it, for different calls:
+
+| | A group of slots for called runs | Suspended agents give back their slots |
+| --- | --- | --- |
+| Set with | `groups={"called": 64}` and `submit(agent, group="called")` | `count_suspended=False` and `max_suspended` |
+| Calls one level deep | Fixed | Fixed, if the callers suspend |
+| Calls that call in turn | Not fixed: callers fill the group | Fixed, if the callers suspend |
+| Calls an agent waits for in place | Fixed, one level deep | Not fixed: the agent keeps its slot |
+
+A server whose agents call one another sets both. Its called runs then never
+wait behind the batch's queue or its stagger, and callers at every level free
+their slots while their calls are out:
+
+```python
+from flowgentic.host import Agent, AgentHost, Stagger
+
+host = AgentHost(
+    runner,
+    max_live_agents=100,  # the default group: the batch
+    stagger=Stagger(batch=100, interval_s=0.5),  # the batch's first wave only
+    groups={"called": 64},  # called runs: 64 slots and a queue of their own
+    count_suspended=False,  # a suspended agent holds no slot
+    max_suspended=10_000,  # at most this many at once
+)
+
+async with host:
+    batch = [host.submit(agent) for agent in agents]
+
+
+async def handle(message):  # a call from another agent, on the host's event loop
+    future = host.submit(Agent(message.run_id, message.input), group="called")
+    result, output = await future
+    ...
+```
+
+The batch runs as agents submitted to the started host, not with `run`: a
+started host takes the calls too, and keeps serving once its batch has ended.
+
+### Groups of slots
+
+- **Slots and a queue of their own.** `groups` maps each group's name to its
+  cap. `submit(agent, group=name)` gives an agent to a group: it starts as
+  soon as one of the group's slots is free, after the agents submitted to the
+  group before it. It never waits for another group's slots, or behind
+  another group's queue. `max_live_agents` is the cap of the default group,
+  `None`, where `submit(agent)` puts an agent, and where `run` and
+  `run_indexed` run theirs.
+- **The stagger is the default group's.** The other groups' agents start as
+  they come, during the stagger's pauses too, so a call never waits for the
+  batch's first wave.
+- **`max_queued` bounds each group on its own.** `submit` raises `QueueFull`
+  when the group holds its cap plus `max_queued` agents, live or waiting.
+- **Ids are unique across groups.** An agent's id must not be live or waiting
+  in any group of the host.
+- **Each result names its group.** `AgentResult.group` is the group's name,
+  or `None` for the default group, so `on_done` can tell a server's called
+  runs from its batch.
+- `host.groups` holds the groups given. Each run, or each `start`, reads it
+  as it begins. `submit` raises `ValueError` for a group the host does not
+  have. With the defaults, a host holds at most `max_live_agents` plus its
+  groups' caps live agents, suspended ones included.
+
+### Suspended agents give back their slots
+
+- **No slot while suspended.** With `count_suspended=False`, an agent that
+  suspends holds no slot while its tasks run, and the next agent of its group
+  starts in its place.
+- **Resumed before new starts.** Once its tasks have ended, the agent needs a
+  slot again. It takes a free slot of its group at once, or else the next
+  one that frees, before any new agent of the group starts. Agents waiting to
+  resume take slots in the order their tasks ended. Meanwhile they count as
+  `TOOL_WAIT`.
+- **A bound on agents with no slot.** `max_suspended` bounds the agents of
+  every group that hold no slot at once, those waiting to resume included.
+  Past it, an agent that suspends keeps its slot, as with the defaults.
+  `None`, the default, sets no bound. Each suspended agent still costs
+  memory: its framework's checkpoint and the host's record of its tasks. So
+  set the bound from the memory a process can give them. `max_suspended`
+  needs `count_suspended=False`.
+- **Only agents that suspend.** An agent that waits for its call in place,
+  as an inline tool that awaits a call does, stays live and keeps its slot.
+  So does one whose tasks had all ended when it suspended: it resumes at
+  once.
+- **What the cap bounds then.** `max_live_agents` bounds the agents that
+  hold a slot: those working, and those suspended past `max_suspended`. The
+  agents in the process are at most the groups' caps plus `max_suspended`.
+  Suspended agents add to the objects the collector scans, not to the work of
+  the event loop.
+- `stop(drain=False)` cancels suspended agents and agents waiting to resume,
+  as it does live ones. `count_suspended` and `max_suspended` are read as
+  each agent suspends.
+
+### Counts
+
+`host.slots(group)` returns a group's `Slots`, read now: its `cap`; its agents
+`live` (holding a slot), `suspended` (with no slot, their tasks running),
+`resuming` (their tasks ended, waiting for a slot), and `waiting` (not started
+yet, those of `run` and `run_indexed` included). `None` is the default
+group. While the host does not run, all but `cap` are 0. A server can refuse
+calls with "busy, retry later" once `host.slots("called").waiting` passes a
+bound of its own.
+
+### The defaults
+
+With no groups and `count_suspended=True`, the defaults, a host runs its
+agents as Flowgentic 0.7.1 did: at most `max_live_agents` agents are live,
+suspended ones included. `tests/unit/scale/test_host_defaults.py` runs the
+defaults through runs, indexed runs and started hosts, and compares every
+start, resume and end, and the event-loop pass it happened in, with a trace
+recorded from 0.7.1. `tests/unit/scale/test_host_calls.py` reproduces the
+deadlock with the defaults, and shows each option fixing its calls.
