@@ -545,7 +545,8 @@ started host takes the calls too, and keeps serving once its batch has ended.
   once.
 - **What the cap bounds then.** `max_live_agents` bounds the agents that
   hold a slot: those working, and those suspended past `max_suspended`. The
-  agents in the process are at most the groups' caps plus `max_suspended`.
+  agents started and not ended are at most `max_live_agents`, the other
+  groups' caps and `max_suspended` together.
   Suspended agents add to the objects the collector scans, not to the work of
   the event loop.
 - `stop(drain=False)` cancels suspended agents and agents waiting to resume,
