@@ -294,8 +294,10 @@ class LoopRunner:
 		# In each task's turn, with the number of the agent's run, so that two
 		# runners in one process, whose agents may share ids and call ids, never
 		# share a task, through a runtime or the host's registrations; nor two
-		# runs of one agent id, as a server's for two messages.
-		self._token = uuid.uuid4().hex[:8]
+		# runs of one agent id, as a server's for two messages. In full: an agent
+		# call's key is its message's id at a callee that many processes reach,
+		# whose agents may share ids too.
+		self._token = uuid.uuid4().hex
 		self._runs = itertools.count()
 		self._system = (
 			None

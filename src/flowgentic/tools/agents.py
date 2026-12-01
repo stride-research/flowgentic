@@ -18,7 +18,8 @@ runs, and returns its reply. It runs on a ``ToolRuntime`` given a transport,
 - **A hop limit.** Each call carries a hop count, the calls before it in its
   chain: 0 from an agent that no call started, and a called run's calls carry
   its own plus one. A call with ``max_hops`` calls before it is not sent, and
-  the model reads a failed reply.
+  the model reads a failed reply. It bounds a chain's depth, not its breadth:
+  the runtime's ``TaskOrder`` bounds the calls an agent makes at once.
 - **The caller's deadline.** A called run's calls get at most what is left of
   its own deadline, and a tool's ``deadline_s`` bounds each call. A call
   carries the seconds it has left when sent, not a time, so clocks on different
@@ -103,15 +104,17 @@ class AgentReply:
 
 	- ``working``: the callee has the task, which has not ended yet;
 	- ``completed``: the callee answered, with ``text``;
-	- ``input_required``: the callee asks a question, in ``text``, or asks
-	  for authorization: A2A's input-required and auth-required;
-	- ``failed``: the callee failed, or the transport did, or the caller never
-	sent the call (past its hop limit, or refused by its order);
+	- ``input_required``: the callee asks for input or authorization, in ``text``;
+	- ``failed``: the callee failed, or the transport did, or it was never sent;
 	- ``rejected``: the callee refused the call;
 	- ``canceled``: the call's task was cancelled;
 	- ``busy``: the callee's side refused the call for now, so nothing ran;
 	- ``lost``: the callee's side is gone, or no longer keeps the task;
 	- ``timeout``: the caller's deadline passed.
+
+	``input_required`` stands for A2A's input-required and auth-required. A
+	call never sent, past its hop limit or refused by its order, is
+	``failed``; one with no time left to send it, ``timeout``.
 
 	``task_id``: the callee's task, once it has one. ``data``: the transport's
 	own parts of the reply, if any."""
@@ -179,7 +182,12 @@ class AgentTransport(Protocol):
 		after the callee's side restarts, the same key runs the call again: a
 		call is delivered at least once, so a callee with side effects must
 		allow for a second run. That is why a resume fetches by task id, and
-		never sends again."""
+		never sends again.
+
+		A ``send`` cancelled before it returns, at the call's deadline or when
+		its caller's run is given up, must undo itself: the runtime has no task
+		id to cancel, so if the callee may already have the message, the
+		transport cancels that task itself, by the call's key."""
 		...
 
 	async def fetch(self, call: AgentCall, task_id: str) -> AgentReply:
@@ -196,8 +204,10 @@ class AgentTransport(Protocol):
 		"""Cancel the call's task; nothing if it has ended or is not kept.
 		The runtime calls it when the caller gives the call up: at the call's
 		deadline, or when the caller's own run is given up by its caller
-		(``Incoming.give_up``). Never when the caller suspends or stops
-		waiting."""
+		(``Incoming.give_up``), or when the transport fails the call after it
+		was sent. Never when the caller suspends or stops waiting. The runtime
+		runs it in the background, so a cancel that hangs holds no caller; a
+		transport bounds its own."""
 		...
 
 
@@ -480,7 +490,10 @@ class InProcessAgents:
 	process. It needs no network.
 
 	A called run's id is the callee's id and the task's, ``<agent>:<task>``,
-	and its input the message. It runs in ``Incoming.context()``, so its own
+	and its input the message, or what ``input(call)`` makes of the call: a
+	LangGraph callee takes a state, such as
+	``{"messages": [HumanMessage(call.message)]}``. It runs in
+	``Incoming.context()``, so its own
 	calls carry its hop count and what is left of its deadline, and its
 	``invoke_agent`` span is a child of the caller's ``execute_tool`` span.
 
@@ -502,6 +515,7 @@ class InProcessAgents:
 		host: Any,
 		*,
 		accepts: Callable[[str], bool] | None = None,
+		input: Callable[[AgentCall], Any] | None = None,
 		text: Callable[[Any], str] | None = None,
 		retained: int = 10_000,
 	) -> None:
@@ -512,6 +526,7 @@ class InProcessAgents:
 		self._agent, self._queue_full = Agent, QueueFull
 		self.host = host
 		self.accepts = accepts
+		self.input = input
 		self.text = text or output_text
 		self.retained = retained
 		self._tasks: dict[str, _Task] = {}
@@ -531,7 +546,8 @@ class InProcessAgents:
 				"rejected", f"agent {call.agent_id!r} cannot be called here"
 			)
 		task_id = uuid.uuid4().hex
-		agent = self._agent(f"{call.agent_id}:{task_id}", call.message)
+		message = call.message if self.input is None else self.input(call)
+		agent = self._agent(f"{call.agent_id}:{task_id}", message)
 		came = Incoming.of(call)
 		try:
 			future = came.context().run(self.host.submit, agent)

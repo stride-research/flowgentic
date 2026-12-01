@@ -13,7 +13,7 @@ from _basics import FAST, RUNS, ScriptedTransport, broken, inputs, reply, simula
 from flowgentic.host import AgentHost
 from flowgentic.loop import LoopRunner
 from flowgentic.store import MemoryStore
-from flowgentic.tools import Immediate, TaskCancelled, TaskInfo, TaskRecord, ToolRuntime, ToolSetupError, task_tool
+from flowgentic.tools import AgentCallRecord, Immediate, TaskCancelled, TaskInfo, TaskRecord, ToolRuntime, ToolSetupError, task_tool
 
 
 @pytest.fixture(autouse=True)
@@ -207,8 +207,10 @@ class LeastLoaded:
         self.on[info.key] = where
         return self.places[where]
 
-    def ended(self, record: TaskRecord) -> None:
-        if record.info.key in self.on:  # not a refused task: those are never placed
+    def ended(self, record: TaskRecord | AgentCallRecord) -> None:
+        # Only placed tasks count: not a refused task, nor a call to another
+        # agent, whose records the runtime's listeners get too.
+        if isinstance(record, TaskRecord) and record.info.key in self.on:
             self.running[self.on.pop(record.info.key)] -= 1
 
 
