@@ -1229,7 +1229,7 @@ def test_task_uids_are_one_to_one_and_readable():
 async def test_an_agent_tool_suspends_and_sends_its_message_once():
     """LangGraph runs a suspending tool again on resume: the call is keyed, so
     the message goes once, and the interrupt holds the callee's task id."""
-    from _basics import ScriptedTransport, reply
+    from _basics import ScriptedTransport, reply, until
 
     from flowgentic.langgraph.tools import TASK_ID_KEY
     from flowgentic.loop import LoopRunner
@@ -1271,6 +1271,7 @@ async def test_an_agent_tool_suspends_and_sends_its_message_once():
         key = interrupt.value["flowgentic_pending"]
         assert interrupt.value[TASK_ID_KEY] == transport._by_key[key]
 
+    await until(lambda: len(records) == 4)  # the solo call's reply came in
     assert report.finished == 3
     assert all(a.suspensions == 1 for a in report.agents)
     assert transport.stats()["sent"] == 4  # one message per call, the solo one too

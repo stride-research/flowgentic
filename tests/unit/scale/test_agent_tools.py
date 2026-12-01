@@ -187,7 +187,7 @@ async def test_a_resume_in_another_process_fetches_the_reply_by_task_id():
     async with agents.serving:
         step = await agents.runner.start(Agent("a", "chain:b"))
         assert isinstance(step, Suspended)
-        await until(lambda: len(agents.called) == 1)
+        await until(lambda: agents.transport.stats()["retained"] == 1)  # its reply is in
 
         runtime = ToolRuntime(agents=agents.transport)
         records = []
@@ -401,7 +401,7 @@ async def test_a_cancel_passes_down_a_chain_of_calls():
         await until(lambda: agents.transport.stats()["sent"] == 2)
         [(key, task_id)] = [(k, t) for k, t in agents.transport._by_key.items() if k.startswith("a/")]
         await agents.transport.cancel(AgentCall("b", "chain:c", key=key), task_id)
-        await until(lambda: len(agents.called) == 2 and "a" in agents.outputs)
+        await until(lambda: len(agents.called) == 2 and "a" in agents.outputs and len(agents.records) == 2)
         await host.stop()
     assert sorted((r.id.split(":")[0], r.status) for r, _ in agents.called.values()) == [
         ("b", "cancelled"),
