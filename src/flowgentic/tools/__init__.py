@@ -460,7 +460,13 @@ class TaskOrder(Protocol):
 	A call to another agent is admitted as a task is, with a ``TaskInfo``
 	whose ``tool`` is the agent tool's name and whose ``args`` and ``kwargs``
 	are the call's ``agent_id`` and ``message``, so an order can bound the
-	calls in flight. It is never run again, so ``again`` is not asked.
+	calls in flight. It is never run again, so ``again`` is not asked. A call
+	holds its admission until it ends, so an order that bounds the calls in
+	flight on a runtime whose called runs call in turn can fill up with
+	callers that wait on calls it will not admit: in a chain ``a -> b -> c``
+	on one runtime, ``b``'s call needs a second admission while ``a``'s holds
+	the first. Give such an order room for the chain's depth, or bound the
+	calls of each caller (``info.agent_id``) instead.
 
 	An order may also have ``again(info) -> bool``, synchronous, asked before
 	each run again of a task whose worker was lost (``TaskTool.retries``), with
@@ -769,7 +775,8 @@ class ToolRuntime:
 	def check(self, tool: TaskTool | AgentTool) -> None:
 		"""Raise ``ValueError`` if this runtime cannot run ``tool``'s tasks: a
 		backend its session or engine lacks, or, on an engine, a field AsyncFlow
-		cannot take; or, for an agent tool, no transport. A framework's adapter
+		cannot take; or, for an agent tool, no transport, or arguments without
+		an ``agent_id`` and a ``message``. A framework's adapter
 		calls it when it binds the tool (``flowgentic.langgraph.bind_tools``
 		does), so that a runtime set up wrong fails before any agent runs."""
 		if isinstance(tool, AgentTool):
@@ -777,6 +784,13 @@ class ToolRuntime:
 				raise ValueError(
 					f"agent tool {tool.name} needs a ToolRuntime with a transport "
 					"(agents=...)"
+				)
+			fields = getattr(tool.args_schema, "model_fields", {})
+			missing = {"agent_id", "message"} - set(fields)
+			if missing:
+				raise ValueError(
+					f"agent tool {tool.name}: its args_schema needs the fields "
+					f"agent_id and message; it lacks {sorted(missing)}"
 				)
 			return
 		self._placed(tool)
@@ -1269,7 +1283,11 @@ class ToolRuntime:
 		job = self._jobs.get(key)
 		if job is None:
 			kept = self._ended.get(key, _NOTHING)
-			if kept is not _NOTHING:
+			if kept is _CANCELLED and task_id is not None:
+				# Stopped from outside, as by the end of an event loop, while
+				# its task ran on: a resume with that task's id fetches it.
+				del self._ended[key]
+			elif kept is not _NOTHING:
 				self.agent_repeats += 1
 				return _done(kept, self._loop_now())
 			job = _agents.registered(key)
@@ -1329,6 +1347,17 @@ class ToolRuntime:
 		job.add_done_callback(_read_outcome)
 		self.agent_calls += 1
 		return job
+
+	def knows(self, key: str) -> bool:
+		"""Whether the runtime has a task or an agent call under ``key``:
+		running, or ended with its outcome kept. A framework's adapter asks
+		before it looks up what a caller saved of a call (its task id), which
+		a resume in a fresh runtime needs."""
+		return (
+			key in self._jobs
+			or key in self._ended
+			or _agents.registered(key) is not None
+		)
 
 	def sent(self, key: str) -> asyncio.Future:
 		"""A future of the callee's task id for the agent call under ``key``,
@@ -1442,8 +1471,10 @@ class ToolRuntime:
 						reply = AgentReply(
 							"timeout", "the call's deadline passed", sent.task_id
 						)
-						if call is not None and sent.task_id is not None:
-							await self._cancel_remote(call, sent.task_id)
+						if call is not None:
+							# In the background: a cancel that hangs must not hold
+							# the call, and its caller, past the deadline.
+							self._cancel_later(call, sent.task_id)
 					if outcome != "refused":
 						outcome = reply.status
 				kept = reply
@@ -1514,7 +1545,9 @@ class ToolRuntime:
 		was sent goes in ``sent`` as it happens, for a call given up midway; a
 		call sent from a run that its own caller gives up is cancelled (``came``).
 		A transport that raises fails the call, but for ``ToolSetupError``,
-		which fails the agent."""
+		which fails the agent; once the call has a task, the runtime gives it
+		up and cancels the task in the background, so that the callee does not
+		run on for no one."""
 		try:
 			if sent.task_id is None:
 				reply = await self.agents.send(call)
@@ -1538,20 +1571,23 @@ class ToolRuntime:
 		except ToolSetupError:
 			raise
 		except TimeoutError as exc:
+			self._cancel_later(call, sent.task_id)
 			return AgentReply("timeout", str(exc) or "timed out", sent.task_id)
 		except Exception as exc:
 			log.debug("agent call %s failed in its transport", call.key, exc_info=True)
+			self._cancel_later(call, sent.task_id)
 			return AgentReply(
 				"failed", f"{type(exc).__name__}: {exc}"[:500], sent.task_id
 			)
 
 	async def _cancel_remote(self, call: AgentCall, task_id: str) -> None:
-		"""Cancel the callee's task of a call its caller gave up: at its
-		deadline, or when the caller's run was given up."""
+		"""Cancel the callee's task of a call its caller gave up. A cancel
+		that raises is logged at debug level: most often the task has just
+		ended, which a transport may report as an error."""
 		try:
 			await self.agents.cancel(call, task_id)
 		except Exception:
-			log.warning(
+			log.debug(
 				"could not cancel task %s of agent call %s",
 				task_id,
 				call.key,
@@ -1561,8 +1597,9 @@ class ToolRuntime:
 			self.agent_cancels += 1
 
 	def _cancel_later(self, call: AgentCall, task_id: str | None) -> None:
-		"""Cancel the callee's task in the background: its caller's run was
-		given up."""
+		"""Cancel the callee's task in the background, if the call has one:
+		at the call's deadline, when its transport fails it, or when the
+		caller's run was given up."""
 		if task_id is None:
 			return
 		task = asyncio.get_running_loop().create_task(

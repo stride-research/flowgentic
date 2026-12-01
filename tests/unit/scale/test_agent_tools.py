@@ -7,6 +7,7 @@ import time
 
 import pytest
 from _basics import FAST, ScriptedTransport, reply, until
+from pydantic import BaseModel
 
 from flowgentic.host import Agent, AgentHost, Stagger, Suspended
 from flowgentic.loop import LoopRunner
@@ -225,6 +226,42 @@ async def test_a_resumed_call_keeps_what_was_left_of_its_deadline():
     assert agents.transport.stats()["cancelled"] == 1
 
 
+async def test_a_loop_resume_bounds_its_call_by_the_saved_seconds_left():
+    """LoopRunner.resume gives the runtime the seconds the state saved: the
+    call resumed in a fresh runtime times out by them, not by the tool's own
+    deadline, and its callee's task is cancelled."""
+    agents = Agents(suspend=True, deadline_s=60.0)
+    slow_callees(agents, 30.0)
+    async with agents.serving:
+        step = await agents.runner.start(Agent("a", "chain:b"))
+        assert isinstance(step, Suspended)
+        state = agents.store.get("loop/a")
+        [call] = state["agent_tasks"].values()
+        call["deadline_s"] = 0.3
+        agents.store.put("loop/a", state)
+
+        runtime = ToolRuntime(agents=agents.transport)
+        records = []
+        runtime.add_listener(records.append)
+        runner = LoopRunner(agents.model, [agents.tool], runtime=runtime, store=agents.store)
+        t = time.monotonic()
+        done = {rid: {"flowgentic_done": key} for rid, key in step.waits}
+        again = await runner.resume(Agent("a", "chain:b"), done)
+        assert isinstance(again, Suspended)  # fetching by task id, it suspends again
+        await until(lambda: records)
+        assert time.monotonic() - t < 5.0
+        done = {rid: {"flowgentic_done": key} for rid, key in again.waits}
+        final = await runner.resume(Agent("a", "chain:b"), done)
+        await until(lambda: agents.called)
+
+    [record] = records
+    assert record.outcome == "timeout" and record.deadline_s <= 0.3
+    assert record.task_id == call["task_id"] and record.t_send is None
+    assert "call_agent failed: timeout" in final.output.messages[-1]["content"]
+    assert agents.transport.stats()["sent"] == 1
+    assert agents.transport.stats()["cancelled"] == 1
+
+
 async def test_a_task_no_longer_kept_is_lost():
     agents = Agents()
     reply_ = await agents.transport.fetch(AgentCall("b", "hi", key="k"), "no-such-task")
@@ -378,6 +415,13 @@ async def test_a_sent_call_stopped_from_outside_is_not_cancelled_at_the_callee()
     assert result.status == "done"
     assert agents.transport.stats()["cancelled"] == 0
     assert agents.records[0].outcome == "canceled"
+    # The same key again finds the call stopped; with its saved task id, the
+    # runtime fetches the reply instead.
+    assert agents.runtime.call_agent(agents.tool, "a", "c1", args).cancelled()
+    task_id = agents.records[0].task_id
+    again = await agents.runtime.call_agent(agents.tool, "a", "c1", args, task_id=task_id)
+    assert again.ok and again.text == "too late"
+    assert agents.transport.stats()["sent"] == 1
 
 
 class SlowEnd(ScriptedTransport):
@@ -507,6 +551,12 @@ async def test_an_agent_tool_needs_a_transport():
         )
     with pytest.raises(ValueError, match="deadline_s"):
         agent_tool(deadline_s=0)
+
+    class Ask(BaseModel):
+        question: str
+
+    with pytest.raises(ValueError, match=r"lacks \['agent_id', 'message'\]"):
+        ToolRuntime(agents=InProcessAgents(None)).check(agent_tool(args_schema=Ask))
     with pytest.raises(ValueError, match="status"):
         AgentReply("done")
 
@@ -615,3 +665,69 @@ async def test_the_runtime_keeps_the_latest_task_id_of_a_call():
     out = await runtime.call_agent(agent_tool(), "a", "c1", {"agent_id": "b", "message": "hi"})
     assert out.task_id == "t2" and records[0].task_id == "t2"
     assert (await runtime.sent("a/c1")) == "t2"
+
+
+async def test_a_transport_that_fails_after_the_send_cancels_the_task():
+    """A fetch that raises, as a status read that times out, ends the call;
+    the runtime gives it up and cancels the callee's task, so that it does
+    not run on for no one."""
+
+    class Flaky:
+        def __init__(self, error):
+            self.error = error
+            self.cancelled = []
+
+        async def send(self, call):
+            return AgentReply("working", task_id="t1")
+
+        async def fetch(self, call, task_id):
+            raise self.error
+
+        async def cancel(self, call, task_id):
+            self.cancelled.append(task_id)
+
+    args = {"agent_id": "b", "message": "hi"}
+    for error, status in (
+        (TimeoutError("endpoint slow"), "timeout"),
+        (ConnectionError("connection lost"), "failed"),
+    ):
+        transport = Flaky(error)
+        runtime = ToolRuntime(agents=transport)
+        out = await runtime.call_agent(agent_tool(), "a", "c1", args)
+        await until(lambda: runtime.stats()["agent_cancels"] == 1)
+        assert out.status == status and out.task_id == "t1"
+        assert transport.cancelled == ["t1"]
+
+
+async def test_a_cancel_that_hangs_holds_no_call_past_its_deadline():
+    """At the deadline, the runtime cancels the callee's task in the
+    background: the caller reads the timeout at once."""
+    release = asyncio.Event()
+
+    class HangingCancel:
+        cancels = 0
+
+        async def send(self, call):
+            return AgentReply("working", task_id="t1")
+
+        async def fetch(self, call, task_id):
+            await asyncio.sleep(3600)
+
+        async def cancel(self, call, task_id):
+            self.cancels += 1
+            await release.wait()
+
+    transport = HangingCancel()
+    runtime = ToolRuntime(agents=transport)
+    t = time.monotonic()
+    out = await asyncio.wait_for(
+        runtime.call_agent(
+            agent_tool(deadline_s=0.2), "a", "c1", {"agent_id": "b", "message": "hi"}
+        ),
+        5.0,
+    )
+    assert out.status == "timeout" and time.monotonic() - t < 2.0
+    await until(lambda: transport.cancels == 1)  # asked, and still out
+    assert runtime.stats()["agent_cancels"] == 0
+    release.set()
+    await until(lambda: runtime.stats()["agent_cancels"] == 1)
