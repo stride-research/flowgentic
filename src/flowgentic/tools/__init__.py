@@ -623,7 +623,7 @@ class ToolRuntime:
 		# sent, and its deadline on the loop's clock; dropped when it ends.
 		self._sent: dict[str, asyncio.Future] = {}
 		self._ends: dict[str, float] = {}
-		# Cancels of callees' tasks sent off as their callers gave up.
+		# Cancels of callees' tasks sent off as their callers' runs were given up.
 		self._cancelling: set[asyncio.Task] = set()
 		self.agent_calls = 0
 		self.agent_repeats = 0
@@ -1206,7 +1206,7 @@ class ToolRuntime:
 		worker was lost, and runs again after one; and how many ended tasks'
 		outcomes are kept, agent calls' included. With a transport, also
 		agent calls made, made again, answered, refused (never sent), timed out,
-		and their tasks cancelled by callers that gave up."""
+		and those whose tasks the runtime cancelled at the callee."""
 		out = {
 			"submitted": self.submitted,
 			"repeats": self.repeats,
@@ -1253,10 +1253,13 @@ class ToolRuntime:
 		of the tool's own.
 
 		The future ends with a reply, whatever the call's fate: a failure,
-		a refusal and a timeout are replies too. It is cancelled only when
-		every wait for it is cancelled, as when the caller's host stops; the
-		runtime then cancels the callee's task. ``ToolSetupError`` with no
-		transport; ``ValueError`` for arguments without an ``agent_id`` and a
+		a refusal and a timeout are replies too. A call whose every wait is
+		cancelled before its order admits it is withdrawn: never sent. Once
+		admitted, it runs on whoever waits, as a started task does; the
+		runtime cancels the callee's task only when the caller gives the call
+		up: at its deadline, or when the caller's run is given up
+		(``Incoming.give_up``). ``ToolSetupError`` with no transport;
+		``ValueError`` for arguments without an ``agent_id`` and a
 		``message``.
 
 		The call's hop count and deadline come from the call that started the
@@ -1310,7 +1313,7 @@ class ToolRuntime:
 			self._call_agent(
 				tool,
 				info,
-				hops,
+				(hops, came),
 				end,
 				task_id,
 				(t_submit, committed),
@@ -1320,8 +1323,8 @@ class ToolRuntime:
 		self._jobs[key] = job
 		if _agents.current_agent() is not None:
 			_agents.register_pending(key, job)  # released when the agent ends
-		# A caller that gives up, as when every wait for its call is cancelled,
-		# cancels the call, at any point until it ends.
+		# Until its order admits it, a call that no one waits for any more is
+		# withdrawn: it is never sent.
 		_agents.withdrawable(job, lambda: self._forget(key, job, cancel=True))
 		job.add_done_callback(_read_outcome)
 		self.agent_calls += 1
@@ -1358,13 +1361,15 @@ class ToolRuntime:
 		self,
 		tool: AgentTool,
 		info: TaskInfo,
-		hops: int,
+		chain: tuple[int, Incoming | None],
 		end: float | None,
 		task_id: str | None,
 		times: tuple[float, float | None],
 	) -> AgentReply:
 		"""One call to another agent, to its reply: hop limit, admission,
-		send, fetch, and the deadline over all three."""
+		send, fetch, and the deadline over all three. ``chain``: the call's hop
+		count, and the call that started the caller's run, if one did."""
+		hops, came = chain
 		t = time.monotonic()
 		loop = asyncio.get_running_loop()
 		t_submit, committed = times
@@ -1414,6 +1419,8 @@ class ToolRuntime:
 								)
 							else:
 								t_admit = time.time()
+								# Admitted: it runs on, whoever waits.
+								_agents.withdrawable(asyncio.current_task(), None)
 								try:
 									call = AgentCall(
 										agent_id=callee,
@@ -1428,7 +1435,7 @@ class ToolRuntime:
 										),
 										trace=_telemetry.inject_context(),
 									)
-									reply = await self._exchange(call, sent)
+									reply = await self._exchange(call, sent, came)
 								finally:
 									self.order.done(info)
 					except TimeoutError:
@@ -1443,10 +1450,10 @@ class ToolRuntime:
 				return reply
 			except asyncio.CancelledError:
 				outcome = "canceled"
-				if call is not None and sent.task_id is not None:
-					# Sent: the caller gave up, so its callee's task goes too, in
-					# the background, as this task ends cancelled now.
-					self._cancel_later(call, sent.task_id)
+				if sent.task_id is not None:
+					# Stopped from outside, as by the end of the event loop: the
+					# callee's task runs on, and a caller that resumes from its
+					# saved task id finds its reply.
 					kept = _CANCELLED
 				else:
 					# Never sent: a call made again sends afresh.
@@ -1458,6 +1465,8 @@ class ToolRuntime:
 				raise
 			finally:
 				_agents.withdrawable(asyncio.current_task(), None)
+				if came is not None:
+					came._unwatch(info.key)
 				self._note_sent(info.key, sent.task_id)
 				self._sent.pop(info.key, None)
 				self._ends.pop(info.key, None)
@@ -1498,11 +1507,14 @@ class ToolRuntime:
 					},
 				)
 
-	async def _exchange(self, call: AgentCall, sent: _Sent) -> AgentReply:
+	async def _exchange(
+		self, call: AgentCall, sent: _Sent, came: Incoming | None
+	) -> AgentReply:
 		"""Send the call, unless its task is known, then fetch its reply. What
-		was sent goes in ``sent`` as it happens, for a call given up midway. A
-		transport that raises fails the call, but for ``ToolSetupError``, which
-		fails the agent."""
+		was sent goes in ``sent`` as it happens, for a call given up midway; a
+		call sent from a run that its own caller gives up is cancelled (``came``).
+		A transport that raises fails the call, but for ``ToolSetupError``,
+		which fails the agent."""
 		try:
 			if sent.task_id is None:
 				reply = await self.agents.send(call)
@@ -1517,7 +1529,12 @@ class ToolRuntime:
 					)
 			else:
 				self._note_sent(call.key, sent.task_id)
-			return await self.agents.fetch(call, sent.task_id)
+			if came is not None:
+				came._watch(call.key, lambda: self._cancel_later(call, sent.task_id))
+			reply = await self.agents.fetch(call, sent.task_id)
+			if reply.task_id is not None:
+				sent.task_id = reply.task_id  # sent again to a restarted callee
+			return reply
 		except ToolSetupError:
 			raise
 		except TimeoutError as exc:
@@ -1529,7 +1546,8 @@ class ToolRuntime:
 			)
 
 	async def _cancel_remote(self, call: AgentCall, task_id: str) -> None:
-		"""Cancel the callee's task of a call its caller gave up."""
+		"""Cancel the callee's task of a call its caller gave up: at its
+		deadline, or when the caller's run was given up."""
 		try:
 			await self.agents.cancel(call, task_id)
 		except Exception:
@@ -1542,7 +1560,11 @@ class ToolRuntime:
 		else:
 			self.agent_cancels += 1
 
-	def _cancel_later(self, call: AgentCall, task_id: str) -> None:
+	def _cancel_later(self, call: AgentCall, task_id: str | None) -> None:
+		"""Cancel the callee's task in the background: its caller's run was
+		given up."""
+		if task_id is None:
+			return
 		task = asyncio.get_running_loop().create_task(
 			self._cancel_remote(call, task_id)
 		)

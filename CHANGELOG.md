@@ -20,8 +20,11 @@ predate this changelog, so their changes are not listed here.
   state holds the callee's task id, by which a resume fetches the reply, and
   the seconds the call has left. Each call carries a hop count (0 from an
   agent that no call started), refused at the runtime's `max_hops`, and the
-  seconds left of its caller's deadline; a caller that gives up cancels its
-  call. Calls are admitted by the runtime's `TaskOrder`, end in an
+  seconds left of its caller's deadline. A sent call is cancelled at the
+  callee only at its deadline, or when its caller's run is given up by its
+  own caller, so a cancel passes down a chain; a suspension, a host's stop
+  or the end of the event loop leave it running. A key is sent once while
+  the callee keeps its task: delivery is at least once. Calls are admitted by the runtime's `TaskOrder`, end in an
   `AgentCallRecord` for its listeners, and are `execute_tool` spans whose
   trace context goes with the call. The transport is a protocol of three
   calls (`send`, `fetch`, `cancel`); Flowgentic ships `InProcessAgents`, which

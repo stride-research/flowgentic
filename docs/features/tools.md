@@ -454,7 +454,11 @@ async with serving:                       # serves calls while the batch runs
 - **Keyed.** A call is keyed as a task call is, and the key is the message's
   id. A resume or a retry finds the call by its key and sends nothing: LangGraph
   runs a suspending tool again when it resumes an agent, and the message goes
-  once. A transport answers a key it has seen with the task it already has.
+  once. A transport answers a key it has seen with the task it already has,
+  but only while the callee's side keeps the task: an A2A endpoint keeps ended
+  tasks for a while, in memory. Past that, or after the callee's side
+  restarts, the same key runs the call again, so a call is delivered at least
+  once: a callee with side effects must allow for a second run.
 - **Suspended or held.** With `suspend=True` (or a function of the agent's id
   and the arguments), the caller suspends once its call is sent, so that its
   saved state holds the callee's task id: the [agent loop](agent-loop.md)
@@ -472,9 +476,15 @@ async with serving:                       # serves calls while the batch runs
 - **Deadlines.** A tool's `deadline_s` bounds each of its calls, from when the
   runtime gets it to the reply. A called run's calls get no more than what is
   left of its own deadline. Each call carries the seconds it has left when it
-  is sent, not a time, so clocks on different nodes do not matter. A caller
-  that gives up, at its deadline or because its agent was cancelled, cancels
-  its call, which cancels the called run.
+  is sent, not a time, so clocks on different nodes do not matter.
+- **Cancel on a give-up only.** At a call's deadline, the runtime cancels its
+  task at the callee. When a called run is given up by its own caller, as by
+  A2A's CancelTask, the calls it has out are cancelled too, so the cancel
+  passes down a chain of calls. Dropping a wait never cancels a call once it
+  is sent: not a suspension, not a host's stop, not the end of the event loop.
+  The call runs on, as a started task does, and a caller that resumes from its
+  saved task id finds its reply. A call that no one waits for before its
+  order admits it is withdrawn, never sent.
 - **Admission.** The runtime's [order](#order-of-tasks) admits calls as it
   admits tasks, with a `TaskInfo` whose `tool` is the agent tool's name and
   whose `kwargs` hold the `agent_id` and the `message`, so an application can
@@ -486,7 +496,8 @@ The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the
 reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
 `lost` (the callee's side is gone, or no longer keeps the task), `timeout`, or
-`input_required`, a question the callee asked. A call never sent says why: past
+`input_required`, a question the callee asked, or a request for
+authorization. A call never sent says why: past
 the hop limit, refused by its order, or with no time left. A runtime with no
 transport fails when the tool is bound, as one set up wrong for a task tool
 does.
@@ -511,11 +522,13 @@ transport keeps the replies of its last `retained` ended tasks.
 A transport across processes serves its calls the same way: it submits each
 called run to its host in `Incoming(caller, hops, deadline, trace).context()`,
 with the deadline on the run's event loop's clock, so the run's own calls find
-it (`incoming()`), and the run's spans join the caller's trace. A transport's
-`fetch` that is cancelled stops waiting, and leaves the task running: the
-runtime calls `cancel` itself when the caller gives up, at the call's deadline
-or when every wait for the call was cancelled, never when the caller
-suspends.
+it (`incoming()`), and the run's spans join the caller's trace. When the run's
+caller gives the call up, it calls `incoming.give_up()` before it cancels the
+run, as `InProcessAgents.cancel` does: the run's own calls are cancelled, and
+those it sends later. A transport's `fetch` that is cancelled stops waiting,
+and leaves the task running: the runtime calls `cancel` itself, only on a
+give-up. `fetch`'s reply carries the task's latest id, which changes when a
+transport sends a call again to a callee's side that restarted.
 
 ### The call record
 
@@ -528,7 +541,7 @@ suspends.
 | `t_send` | When the callee had the call; `None` if it was never sent, or was resumed by its task id |
 | `t_end` | When the runtime had the reply, or gave the call up |
 | `outcome` | The reply's status, or `refused` for a call never sent |
-| `reply` | The reply; `None` for a call its caller gave up |
+| `reply` | The reply; `None` for a call stopped from outside, as by the end of the event loop |
 
 ## What it reports
 
@@ -537,8 +550,8 @@ suspends.
 - `runtime.stats()` counts the tasks submitted, asked for again, failed and
   refused, the runs whose worker was lost (`lost`), and the runs again after
   one (`retries`). With a transport, it also counts the calls to other agents
-  made, made again, answered, refused, timed out, and cancelled by callers
-  that gave up.
+  made, made again, answered, refused, timed out, and whose tasks the
+  runtime cancelled at the callee.
 - Each call to another agent is an `execute_tool` span too, with
   `flowgentic.tool.kind` `agent`, the callee in `flowgentic.tool.callee` and
   the hop count in `flowgentic.tool.hops`. Its trace context goes with the

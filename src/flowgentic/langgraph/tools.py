@@ -186,7 +186,7 @@ def _agent_tool(runtime: ToolRuntime, tool: AgentTool) -> BaseTool:
 				record_interrupt(exc)  # freed when the run stops
 				raise
 		with _agents.activity(AgentState.TOOL_WAIT):
-			await _settled(job)  # cancels the call if the agent is stopped
+			await _settled(job)  # withdraws a call not admitted yet if stopped
 		if job.cancelled():
 			raise ToolException(f"{tool.name} failed: its call was cancelled")
 		error = job.exception()

@@ -883,7 +883,7 @@ class LoopRunner:
 						}
 						return _Result(wait=(call.id, key), call=out)
 				else:
-					# Cancels the call if the agent is stopped.
+					# Withdraws a call not admitted yet if the agent is stopped.
 					await _agents.wait((job,))
 		if job.cancelled():
 			return _error(call, f"{tool.name} failed: its call was cancelled")

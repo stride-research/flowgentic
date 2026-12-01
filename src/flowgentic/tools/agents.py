@@ -22,8 +22,13 @@ runs, and returns its reply. It runs on a ``ToolRuntime`` given a transport,
 - **The caller's deadline.** A called run's calls get at most what is left of
   its own deadline, and a tool's ``deadline_s`` bounds each call. A call
   carries the seconds it has left when sent, not a time, so clocks on different
-  nodes do not matter. A caller that gives up, at its deadline or because its
-  agent was cancelled, cancels its call.
+  nodes do not matter.
+- **Cancel on a give-up only.** The runtime cancels a sent call at its
+  deadline, and when the caller's own run is given up by its caller
+  (``Incoming.give_up``), so a cancel passes down a chain of calls. Dropping a
+  wait never cancels a sent call: not a suspension, not a host's stop, not
+  the end of the event loop. Such a call runs on, as a started task does, and
+  a caller that resumes from its saved task id finds its reply.
 - **A record per call** (``AgentCallRecord``), through the runtime's
   ``add_listener``; **admission** by the runtime's ``TaskOrder``; and an
   ``execute_tool`` span, whose trace context goes with the call.
@@ -98,7 +103,8 @@ class AgentReply:
 
 	- ``working``: the callee has the task, which has not ended yet;
 	- ``completed``: the callee answered, with ``text``;
-	- ``input_required``: the callee asks a question, in ``text``;
+	- ``input_required``: the callee asks a question, in ``text``, or asks
+	  for authorization: A2A's input-required and auth-required;
 	- ``failed``: the callee failed, or the transport did, or the caller never
 	sent the call (past its hop limit, or refused by its order);
 	- ``rejected``: the callee refused the call;
@@ -164,24 +170,34 @@ class AgentTransport(Protocol):
 
 	async def send(self, call: AgentCall) -> AgentReply:
 		"""Send the call, and return once the callee has it: a reply with its
-		``task_id``, ``working`` or already ended. A call whose ``key`` was sent
-		before gets that call's task, and nothing runs again, for as long as
-		the callee's side keeps the task. Refused or unreachable: ``busy``,
-		``rejected`` or ``lost``, with no task id."""
+		``task_id``, ``working`` or already ended. Refused or unreachable:
+		``busy``, ``rejected`` or ``lost``, with no task id.
+
+		A call whose ``key`` was sent before gets that call's task, and nothing
+		runs again, but only while the callee's side keeps the task, as an
+		A2A endpoint keeps ended tasks for a while, in memory. Past that, or
+		after the callee's side restarts, the same key runs the call again: a
+		call is delivered at least once, so a callee with side effects must
+		allow for a second run. That is why a resume fetches by task id, and
+		never sends again."""
 		...
 
 	async def fetch(self, call: AgentCall, task_id: str) -> AgentReply:
 		"""The reply of the call's task, once the task has ended or asks for
 		input: wait for it. From any process that can reach the callee; a task
-		the callee's side no longer keeps is ``lost``. Cancelling ``fetch`` only
-		stops the wait: the task runs on, until ``cancel``."""
+		the callee's side no longer keeps is ``lost``, and is never sent again.
+		The reply's ``task_id`` is the task's latest: a transport that sends a
+		call again to a callee's side that restarted may give it a new one.
+		Cancelling ``fetch`` only stops the wait: the task runs on, until
+		``cancel``."""
 		...
 
 	async def cancel(self, call: AgentCall, task_id: str) -> None:
 		"""Cancel the call's task; nothing if it has ended or is not kept.
-		The runtime calls it when the caller gives up: at the call's deadline,
-		or when every wait for the call was cancelled, as when the caller's
-		agent was. Never when the caller suspends."""
+		The runtime calls it when the caller gives the call up: at the call's
+		deadline, or when the caller's own run is given up by its caller
+		(``Incoming.give_up``). Never when the caller suspends or stops
+		waiting."""
 		...
 
 
@@ -283,7 +299,8 @@ class AgentCallRecord:
 
 	``outcome`` is the reply's status, or ``refused`` for a call never sent:
 	past the hop limit, or refused by the runtime's order. ``reply`` is the
-	reply, ``None`` for a call whose agent gave it up (``canceled``).
+	reply, ``None`` for a call stopped from outside (``canceled``), as by the
+	end of the event loop.
 
 	Times are ``time.time()`` in the caller's process. ``t_commit``: when the
 	caller committed to the call, as for a task (``TaskRecord``).
@@ -333,12 +350,21 @@ class Incoming:
 	``context()``, as ``incoming.context().run(host.submit, agent)``:
 	``AgentHost.submit`` runs the agent in a copy of the caller's context, so
 	its own calls find this one there (``incoming()``), and its spans join the
-	caller's trace."""
+	caller's trace. When the run's caller gives the call up, as with A2A's
+	CancelTask, the serving code calls ``give_up()`` before it cancels the run."""
 
 	caller: str | None = None
 	hops: int = 0
 	deadline: float | None = None
 	trace: Mapping[str, str] = field(default_factory=dict)
+	# The run's calls that are out, by key: how to cancel each; and whether
+	# the run was given up.
+	_out: dict[str, Callable[[], None]] = field(
+		default_factory=dict, init=False, repr=False, compare=False
+	)
+	_gave_up: list[bool] = field(
+		default_factory=lambda: [False], init=False, repr=False, compare=False
+	)
 
 	@classmethod
 	def of(cls, call: AgentCall) -> Incoming:
@@ -362,6 +388,32 @@ class Incoming:
 		ctx = contextvars.copy_context()
 		ctx.run(_enter, self)
 		return ctx
+
+	def give_up(self) -> None:
+		"""The run's caller gave the call up: cancel the calls the run has
+		out, and those it sends from now on, so the cancel passes down the
+		chain. Call it when cancelling a run for its caller, not when its host
+		stops: a stopped run's calls run on."""
+		self._gave_up[0] = True
+		out = list(self._out.values())
+		self._out.clear()
+		for cancel in out:
+			cancel()
+
+	@property
+	def given_up(self) -> bool:
+		"""Whether the run's caller gave the call up."""
+		return self._gave_up[0]
+
+	def _watch(self, key: str, cancel: Callable[[], None]) -> None:
+		"""Note a call the run has out: ``cancel()`` cancels it."""
+		if self._gave_up[0]:
+			cancel()
+		else:
+			self._out[key] = cancel
+
+	def _unwatch(self, key: str) -> None:
+		self._out.pop(key, None)
 
 
 _incoming: contextvars.ContextVar[Incoming | None] = contextvars.ContextVar(
@@ -412,11 +464,12 @@ def output_text(output: Any) -> str:
 
 
 class _Task:
-	__slots__ = ("future", "key", "reply")
+	__slots__ = ("came", "future", "key", "reply")
 
-	def __init__(self, key: str, future: asyncio.Future) -> None:
+	def __init__(self, key: str, future: asyncio.Future, came: Incoming) -> None:
 		self.key = key
 		self.future: asyncio.Future | None = future
+		self.came: Incoming | None = came
 		self.reply: AgentReply | None = None
 
 
@@ -436,11 +489,13 @@ class InProcessAgents:
 	(``output_text`` by default). A run that fails, is interrupted or is
 	cancelled replies ``failed``, ``input_required`` (the interrupts' values,
 	as text) or ``canceled``. A host that refuses the run with ``QueueFull``
-	makes the reply ``busy``; one not running, ``lost``.
+	makes the reply ``busy``; one not running, ``lost``. ``cancel`` gives the
+	run up (``Incoming.give_up``), then cancels it.
 
 	The transport keeps the replies of the last ``retained`` ended tasks, as
 	an endpoint keeps finished tasks; an older one is ``lost``. A run is not
-	cancelled at its deadline here: its caller cancels it when it gives up."""
+	cancelled at its deadline here: its caller cancels it when it gives the
+	call up."""
 
 	def __init__(
 		self,
@@ -477,14 +532,15 @@ class InProcessAgents:
 			)
 		task_id = uuid.uuid4().hex
 		agent = self._agent(f"{call.agent_id}:{task_id}", call.message)
+		came = Incoming.of(call)
 		try:
-			future = Incoming.of(call).context().run(self.host.submit, agent)
+			future = came.context().run(self.host.submit, agent)
 		except self._queue_full as exc:
 			return AgentReply("busy", str(exc))
 		except RuntimeError as exc:  # not running, or stopping
 			return AgentReply("lost", str(exc))
 		self.sent += 1
-		self._tasks[task_id] = _Task(call.key, future)
+		self._tasks[task_id] = _Task(call.key, future, came)
 		self._by_key[call.key] = task_id
 		future.add_done_callback(partial(self._ended_run, task_id))
 		return AgentReply("working", task_id=task_id)
@@ -494,7 +550,8 @@ class InProcessAgents:
 		if task is None:
 			return self._lost(task_id)
 		if task.reply is None:
-			# Never cancels the run: a caller that gives up says so with cancel.
+			# Never cancels the run: a caller that gives the call up says so
+			# with cancel.
 			await asyncio.wait({task.future})
 		return self._now(task_id)
 
@@ -502,6 +559,7 @@ class InProcessAgents:
 		task = self._tasks.get(task_id)
 		if task is not None and task.reply is None and not task.future.done():
 			self.cancelled += 1
+			task.came.give_up()  # the run's own calls go first
 			task.future.cancel()  # the host cancels the run
 
 	def _now(self, task_id: str) -> AgentReply:
@@ -523,7 +581,7 @@ class InProcessAgents:
 		if task is None:
 			return
 		task.reply = self._reply(task_id, future)
-		task.future = None  # keeps the reply, not the run's output
+		task.future = task.came = None  # keeps the reply, not the run's output
 		self._ended[task_id] = None
 		while len(self._ended) > self.retained:
 			old, _ = self._ended.popitem(last=False)

@@ -342,21 +342,42 @@ async def test_a_caller_past_its_deadline_cancels_its_call():
     assert result.status == "cancelled"  # the callee's run stopped
 
 
-async def test_a_caller_that_is_cancelled_cancels_its_call():
+async def test_a_caller_whose_host_stops_leaves_its_call_running():
+    """A host's stop is no give-up: the caller may resume from its saved task
+    id, so its call runs on, and its reply is kept."""
     agents = Agents()
-    slow_callees(agents, 30.0)
+    slow_callees(agents, 0.3)
     host = agents.host()
     async with agents.serving:
         await host.start()
         host.submit(Agent("a", "chain:b"))
         await until(lambda: agents.transport.stats()["sent"] == 1)
         await host.stop(drain=False)
-        await until(lambda: agents.called)
+        await until(lambda: agents.records)
     [(result, _)] = agents.called.values()
-    assert result.status == "cancelled"
-    assert agents.transport.stats()["cancelled"] == 1
+    assert result.status == "done"
+    assert agents.transport.stats()["cancelled"] == 0
     [record] = agents.records
-    assert record.outcome == "canceled" and record.reply is None
+    assert record.outcome == "completed" and record.reply.text == "too late"
+
+
+async def test_a_sent_call_stopped_from_outside_is_not_cancelled_at_the_callee():
+    """As when the event loop ends with calls out: the call's task is
+    cancelled, but the callee's task runs on."""
+    agents = Agents()
+    slow_callees(agents, 0.3)
+    args = {"agent_id": "b", "message": "hi"}
+    async with agents.serving:
+        job = agents.runtime.call_agent(agents.tool, "a", "c1", args)
+        await agents.runtime.sent("a/c1")
+        job.cancel()
+        await asyncio.wait({job})
+        await until(lambda: agents.called)
+    assert job.cancelled()
+    [(result, _)] = agents.called.values()
+    assert result.status == "done"
+    assert agents.transport.stats()["cancelled"] == 0
+    assert agents.records[0].outcome == "canceled"
 
 
 class SlowEnd(ScriptedTransport):
@@ -369,23 +390,40 @@ class SlowEnd(ScriptedTransport):
 
 
 async def test_a_cancel_passes_down_a_chain_of_calls():
-    """a calls b, which calls c. When a is cancelled, its call is cancelled,
-    so b's run is; b's wait for its own call is cancelled with it, so b's
-    call, and c's run, are cancelled too."""
+    """a calls b, which calls c. a's call is cancelled, as A2A's CancelTask
+    does: the transport gives b's run up, which cancels b's own call, so c's
+    run is cancelled too, and each caller reads that its call was."""
     agents = Agents(model=SlowEnd(chain))
     host = agents.host()
     async with agents.serving:
         await host.start()
         host.submit(Agent("a", "chain:b,c"))
         await until(lambda: agents.transport.stats()["sent"] == 2)
-        await host.stop(drain=False)
-        await until(lambda: len(agents.called) == 2)
+        [(key, task_id)] = [(k, t) for k, t in agents.transport._by_key.items() if k.startswith("a/")]
+        await agents.transport.cancel(AgentCall("b", "chain:c", key=key), task_id)
+        await until(lambda: len(agents.called) == 2 and "a" in agents.outputs)
+        await host.stop()
     assert sorted((r.id.split(":")[0], r.status) for r, _ in agents.called.values()) == [
         ("b", "cancelled"),
         ("c", "cancelled"),
     ]
     assert agents.transport.stats()["cancelled"] == 2
     assert sorted((r.callee, r.outcome) for r in agents.records) == [("b", "canceled"), ("c", "canceled")]
+    assert agents.answer("a") == "via b: call_agent failed: canceled"
+
+
+async def test_a_run_given_up_cancels_the_calls_it_sends_after():
+    agents = Agents()
+    slow_callees(agents, 30.0)
+    came = Incoming(caller="z:t1")
+    came.give_up()
+    assert came.given_up
+    async with agents.serving:
+        out = await came.context().run(
+            agents.runtime.call_agent, agents.tool, "b:t1", "c1", {"agent_id": "c", "message": "hi"}
+        )
+    assert out.status == "canceled"
+    assert agents.transport.stats()["cancelled"] == 1
 
 
 # --- records and admission ------------------------------------------------------
@@ -538,3 +576,42 @@ async def test_a_transport_that_raises_fails_the_call_and_one_set_up_wrong_fails
     report = await host.run([Agent("a", "chain:b")])
     assert report.agents[0].status == "failed"
     assert "ToolSetupError: no client started" in report.agents[0].error
+
+
+async def test_a_task_past_retention_is_lost_and_never_sent_again():
+    agents = Agents()
+    agents.transport.retained = 1
+    args = {"agent_id": "b", "message": "chain:"}
+    async with agents.serving:
+        first = await agents.runtime.call_agent(agents.tool, "a", "c1", args)
+        await agents.runtime.call_agent(agents.tool, "a", "c2", args)
+        runtime = ToolRuntime(agents=agents.transport)
+        resumed = await runtime.call_agent(agents.tool, "a", "c1", args, task_id=first.task_id)
+        # an ended task is cancelled: nothing happens
+        await agents.transport.cancel(AgentCall("b", "chain:", key="a/c2"), agents.records[1].task_id)
+    assert first.ok and resumed.status == "lost"
+    assert agents.transport.stats()["sent"] == 2
+    assert agents.transport.stats()["cancelled"] == 0
+
+
+async def test_the_runtime_keeps_the_latest_task_id_of_a_call():
+    """A transport that sends a call again to a callee that restarted gives it
+    a new task id; the record and the call's reply hold the latest."""
+
+    class Restarting:
+        async def send(self, call):
+            return AgentReply("working", task_id="t1")
+
+        async def fetch(self, call, task_id):
+            assert task_id == "t1"
+            return AgentReply("completed", "done", "t2")
+
+        async def cancel(self, call, task_id):
+            raise AssertionError("not given up")
+
+    runtime = ToolRuntime(agents=Restarting())
+    records = []
+    runtime.add_listener(records.append)
+    out = await runtime.call_agent(agent_tool(), "a", "c1", {"agent_id": "b", "message": "hi"})
+    assert out.task_id == "t2" and records[0].task_id == "t2"
+    assert (await runtime.sent("a/c1")) == "t2"
