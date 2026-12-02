@@ -393,11 +393,10 @@ def _portable(error: BaseException) -> BaseException:
 	try:
 		# Our own bytes, back at once.
 		back = pickle.loads(pickle.dumps(error))  # nosec B301
-		if type(back) is type(error) and str(back) == str(error):
-			return error
-	except Exception:  # noqa: S110  # any failure: the fallback below
-		pass
-	return RuntimeError(f"{type(error).__name__}: {error}")
+		same = type(back) is type(error) and str(back) == str(error)
+	except Exception:  # any failure: the fallback below
+		same = False
+	return error if same else RuntimeError(f"{type(error).__name__}: {error}")
 
 
 def _escape(part: str) -> str:
