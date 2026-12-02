@@ -41,6 +41,20 @@ predate this changelog, so their changes are not listed here.
   callee's task id from it when its runtime does not know the call.
 - **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
   call under a key.
+- **The lineage of called runs.** A run that an agent tool's call started
+  carries its caller's run id, the agent id the call named (its logical
+  agent, as distinct from its run id), its conversation and the call's hop
+  count into its `AgentResult` (`caller`, `agent_id`, `conversation`,
+  `hops`), which its future and `on_done` receive, and onto its
+  `invoke_agent` span (`flowgentic.agent.caller`, `gen_ai.agent.name`,
+  `gen_ai.conversation.id`, `flowgentic.agent.hops`), which joins the
+  caller's trace. A run that no call started has `None` and 0, and its span
+  none of them; so has an agent that a called run submits to a host itself.
+  `Incoming` gains `agent_id` and `conversation`, which `Incoming.of(call)`
+  copies from the call, so a transport across processes sets them from its
+  message, as A2A's agent id and context id. `write_trace()` and
+  `read_trace(carrier)` in `flowgentic.tools` write the current trace
+  context into the dict a transport carries and read it back.
 - **Agents that call agents in one host.** When a host's agents call
   other agents of the same host and wait for them, as a server's batch and
   its A2A called runs do, two new `AgentHost` options keep callers from
