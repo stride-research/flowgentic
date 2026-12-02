@@ -51,7 +51,10 @@ host can also take agents one at a time, as they arrive, between `start` and
   starts as soon as a live one ends. The cap bounds how late the event loop
   runs and how long the collector pauses. Measure both for your own agents
   with `HostReport.loop_lag` and `HostReport.collector`, and set the cap from
-  them. Agents that call one another can have slots of their own, and
+  them. The cap may change while the host runs, on its event loop
+  (`host.max_live_agents = 8`): raised, it gives its new slots to agents
+  waiting to resume, then to those waiting to start; lowered, it ends no live
+  agent, and the next starts once fewer are live. Agents that call one another can have slots of their own, and
   suspended agents can give back theirs: see [Agents that call
   agents](#agents-that-call-agents).
 - **It staggers a run's first wave.** In `run` and `run_indexed`, the first

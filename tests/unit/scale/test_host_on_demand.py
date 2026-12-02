@@ -24,6 +24,7 @@ from flowgentic.host import (
     Finished,
     Interrupted,
     QueueFull,
+    Slots,
     Stagger,
     Suspended,
     current_agent,
@@ -120,6 +121,71 @@ async def test_agents_submitted_over_time_stay_under_the_cap():
     assert report.agents == []  # each result went to its future and to on_done
     assert host.states.counts()[AgentState.DONE] == 50
     assert not host.states._state  # nothing is kept of an agent that ended
+
+
+async def test_the_cap_changes_while_the_host_runs():
+    """Raised, the cap starts waiting agents at once; lowered, it ends no live
+    agent, and the next starts once fewer are live than the new cap."""
+    runner = Runner(sleep=0.01, release_after=None)
+    host = make_host(runner, max_live_agents=1)
+    await host.start()
+    futures = [host.submit(Agent(f"s{i}", 0)) for i in range(4)]
+    await asyncio.sleep(0.05)
+    assert runner.started == ["s0"]
+
+    host.max_live_agents = 3  # the dispatcher wakes and fills the new slots
+    await asyncio.sleep(0.05)
+    assert runner.started == ["s0", "s1", "s2"] and runner.live() == 3
+
+    host.max_live_agents = 1  # no live agent ends
+    for i in (0, 1):
+        runner.tasks[f"s{i}"].set_result(i)
+    await asyncio.sleep(0.05)
+    assert runner.started == ["s0", "s1", "s2"]  # 1 live, s3 waits for the cap
+    runner.tasks["s2"].set_result(2)
+    await asyncio.sleep(0.05)
+    assert runner.started == ["s0", "s1", "s2", "s3"]
+    runner.tasks["s3"].set_result(3)
+    results = await asyncio.gather(*futures)
+    await host.stop()
+    assert [r.status for r, _ in results] == ["done"] * 4
+    assert runner.most <= 3
+
+    with pytest.raises(ValueError, match="at least 1"):
+        host.max_live_agents = 0
+    with pytest.raises(ValueError, match="at least 1"):
+        make_host(Runner(), max_live_agents=0)
+
+
+async def test_a_raised_cap_gives_its_new_slots_to_resuming_agents_first():
+    """With suspended agents giving back their slots, a raised cap hands its
+    new slots to the agents waiting to resume, before any agent starts."""
+    runner = Runner(sleep=0.01, release_after=None)
+    host = make_host(runner, max_live_agents=1, count_suspended=False)
+    await host.start()
+    suspending = [host.submit(Agent(f"s{i}", 0)) for i in range(2)]
+    for _ in range(100):
+        if len(runner.tasks) == 2:
+            break
+        await asyncio.sleep(0.01)
+    holder = host.submit(Agent("a", 0.3))  # takes the one slot
+    later = host.submit(Agent("b", 0))  # waits behind it
+    await asyncio.sleep(0.05)
+    for i in range(2):
+        runner.tasks[f"s{i}"].set_result(i)
+    await asyncio.sleep(0.05)
+    assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=2, waiting=1)
+
+    host.max_live_agents = 2  # at once: the new slot goes to a resuming agent
+    assert host.slots() == Slots(cap=2, live=2, suspended=0, resuming=1, waiting=1)
+    results = await asyncio.gather(*suspending)
+    assert [out for _, out in results] == [
+        {"agent": "s0", "resumed": True}, {"agent": "s1", "resumed": True}
+    ]
+    assert not holder.done()  # both resumed while the holder kept its slot
+    await asyncio.gather(holder, later)
+    await host.stop()
+    assert runner.started == ["s0", "s1", "a", "b"]
 
 
 async def test_waiting_agents_start_in_the_order_they_came():
