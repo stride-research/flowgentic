@@ -33,8 +33,9 @@ predate this changelog, so their changes are not listed here.
   agent of a host in the same process, in a group of its slots if given
   (`group="called"`), and a called run reads the call that started it with
   `incoming()`. Chains of calls among one host's agents end when the callers
-  suspend, on a host with a group for called runs and `count_suspended=False`;
-  chains of callers that wait for their calls in place are not covered.
+  suspend, on a host with a group for called runs and `count_suspended=False`,
+  under its `max_suspended`; called runs that wait for their own calls in
+  place are not covered.
 - **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
   saved interrupt value, read from its checkpoint. An agent tool reads its
   callee's task id from it when its runtime does not know the call.

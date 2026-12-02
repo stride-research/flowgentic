@@ -442,7 +442,7 @@ from flowgentic.host import AgentHost
 from flowgentic.loop import LoopRunner
 from flowgentic.tools import InProcessAgents, ToolRuntime, agent_tool, task_tool
 
-serving = AgentHost(None)                 # runs the called agents; its runner below
+serving = AgentHost(None, count_suspended=False)  # runs the called agents; runner below
 runtime = ToolRuntime(session, agents=InProcessAgents(serving), max_hops=8)
 runner = LoopRunner(fleet, [task_tool(simulate), agent_tool(suspend=True, deadline_s=600)],
                     runtime=runtime, store=store)
@@ -473,16 +473,20 @@ async with serving:                       # serves calls while the batch runs
   same host, callers can fill its slots while their calls wait to start. Give
   the called runs a group of slots of their own,
   `AgentHost(..., groups={"called": N})` with
-  `InProcessAgents(host, group="called")`: callers one level deep, held or
-  suspended, then get their replies. When called runs call in turn, a called
-  run that waits for its call holds its group's slot, so chains of calls
-  need `suspend=True` on a host that does not count suspended agents against
-  their caps (`count_suspended=False`): each caller gives its slot back while
-  its call is out, and the chains end, as long as the agents with no slot
-  stay under the host's `max_suspended`. A held caller keeps its slot while
-  its call is out, and so does a suspended one on a host that counts it, so
-  chains of such callers can fill their group and wait on one another until
-  their deadlines: they are not covered.
+  `InProcessAgents(host, group="called")`, and submit the batch to the
+  started host (`submit`, not `run`: a host that runs a fixed set of agents
+  takes no calls, which reply `lost`). Callers one level deep, held or
+  suspended, then get their replies. When called runs call in turn, a
+  called run that waits for its call holds its group's slot, so chains of
+  calls need `suspend=True` on a host that does not count suspended agents
+  against their caps (`count_suspended=False`): each caller gives its slot
+  back while its call is out, and the chains end, as long as the agents with
+  no slot stay under the host's `max_suspended`. The same holds for a
+  serving host of the called runs' own, as in the example above. Called runs
+  that wait for their own calls in place keep their slots, and so do
+  suspended ones on a host that counts them, so they can fill their group
+  and wait on one another until their deadlines: they are not covered. A
+  batch agent may wait in place for called runs that suspend.
   [Agents that call agents](agent-host.md#agents-that-call-agents) sets out
   both settings.
 - **A hop limit.** A call carries its hop count, the calls before it in its
@@ -551,14 +555,22 @@ network. A host's agents that call other agents of the same host can wait
 for a slot behind each other, so called runs get a host of their own, as in
 the example above, or a group of slots of their own:
 `InProcessAgents(host, group="called")` submits each called run to that
-group, which the host must have. `accepts(agent_id)` says which agents may be called; `input(call)`
-makes a called run's input of the call, the message by default, as a
-LangGraph state for a `GraphRunner`:
-`InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})`.
+group. Either fixes calls one level deep; chains of calls also need
+`count_suspended=False` on the host that serves them. The host must have the
+group when the transport is made, and one that started without it rejects
+the calls. `accepts(agent_id)` says which agents may be called;
+`input(call)` makes a called run's input of the call, the message by
+default, as a LangGraph state for a `GraphRunner`:
+
+```python
+InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})
+```
+
 The transport keeps the replies of its last `retained` ended tasks.
 
 A transport across processes serves its calls the same way: it submits each
-called run to its host in `Incoming(caller, hops, deadline, trace).context()`,
+called run to its host, in a group for called runs if the host has one, in
+`Incoming(caller, hops, deadline, trace).context()`,
 with the deadline on the run's event loop's clock, so the run's own calls find
 it (`incoming()`), and the run's spans join the caller's trace. When the run's
 caller gives the call up, it calls `incoming.give_up()` before it cancels the

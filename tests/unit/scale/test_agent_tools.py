@@ -474,14 +474,20 @@ async def test_a_run_given_up_cancels_the_calls_it_sends_after():
 
 
 class Watching(ScriptedTransport):
-    """The chain's model, which notes at each turn the most agents live in
-    each of ``host``'s groups, and any moment a group held more than its cap."""
+    """The chain's model. At each turn it notes the most agents live in each of
+    ``host``'s groups, as the host counts them, and any moment a group held
+    more than its cap. On a count of its own, apart from the host's, it keeps
+    the most agents of each group in a model call at once: the batch's, whose
+    input is ``top``, and the called runs."""
 
-    def __init__(self, host):
+    def __init__(self, host, top):
         super().__init__(chain, latency_s=0.01)
         self.host = host
+        self.top = top
         self.most = {}
         self.over = []
+        self.now = {None: 0, "called": 0}
+        self.most_in_calls = {None: 0, "called": 0}
 
     async def complete(self, messages, tools=None, **kwargs):
         for name in (None, *self.host.groups):
@@ -489,15 +495,23 @@ class Watching(ScriptedTransport):
             self.most[name] = max(self.most.get(name, 0), slots.live)
             if slots.live > slots.cap:
                 self.over.append((name, slots))
-        return await super().complete(messages, tools, **kwargs)
+        group = None if messages[0]["content"] == self.top else "called"
+        self.now[group] += 1
+        self.most_in_calls[group] = max(self.most_in_calls[group], self.now[group])
+        try:
+            return await super().complete(messages, tools, **kwargs)
+        finally:
+            self.now[group] -= 1
 
 
 class OneHost:
     """One host whose agents call one another, as a server's batch and its
-    A2A called runs do: the batch has 2 slots (the default group), and the
-    called runs, sent to ``group``, 2 more ("called")."""
+    A2A called runs do: the batch, submitted with input ``top``, has 2 slots
+    (the default group), and the called runs, sent to ``group``, 2 more
+    ("called")."""
 
-    def __init__(self, *, suspend, count_suspended, group="called"):
+    def __init__(self, top, *, suspend, count_suspended, group="called"):
+        self.top = top
         self.host = AgentHost(
             None,
             max_live_agents=2,
@@ -507,7 +521,7 @@ class OneHost:
             collector=None,
             on_done=lambda r, out: self.ended.append(r),
         )
-        self.model = Watching(self.host)
+        self.model = Watching(self.host, top)
         self.transport = InProcessAgents(self.host, group=group)
         self.runtime = ToolRuntime(agents=self.transport)
         self.records = []
@@ -520,13 +534,30 @@ class OneHost:
         )
         self.ended = []
 
-    async def sticks(self, futures, calls):
-        """Whether the agents wait for good, as the host's slots show; then
-        stop the host, and wait for its ``calls`` calls to end."""
-        _, pending = await asyncio.wait(futures, timeout=0.5)
-        await self.host.stop(drain=False)
+    def batch(self, n=6):
+        return [self.host.submit(Agent(f"a{i}", self.top)) for i in range(n)]
+
+    async def ends(self, futures):
+        """The batch's results; a test that would wait for good fails."""
+        return await asyncio.wait_for(asyncio.gather(*futures), timeout=10)
+
+    async def stop_stuck(self, futures, calls):
+        """Stop a host whose agents wait for good, and wait for its ``calls``
+        calls to end: the batch never ended before."""
+        assert not any(f.done() for f in futures)
+        await self.close()
         await until(lambda: len(self.records) == calls)
-        return bool(pending)
+
+    async def close(self):
+        """Stop the host, unless it has stopped: a test's cleanup."""
+        if self.host._session is not None:
+            await self.host.stop(drain=False)
+
+    def ends_within_the_caps(self):
+        """Every group held its cap at some point and never more, as the host
+        counts its agents and on the model's own count."""
+        assert self.model.most == {None: 2, "called": 2} and not self.model.over
+        assert self.model.most_in_calls == {None: 2, "called": 2}
 
 
 async def test_chains_of_calls_end_when_suspended_callers_give_back_their_slots():
@@ -534,11 +565,9 @@ async def test_chains_of_calls_end_when_suspended_callers_give_back_their_slots(
     suspends once its call is sent and gives its slot back, so the chains
     end, and no group ever holds more than its cap. The calls fill the
     "called" group, apart from the batch."""
-    one = OneHost(suspend=True, count_suspended=False)
+    one = OneHost("chain:b,c", suspend=True, count_suspended=False)
     async with one.host:
-        results = await asyncio.gather(
-            *(one.host.submit(Agent(f"a{i}", "chain:b,c")) for i in range(6))
-        )
+        results = await one.ends(one.batch())
 
     assert [out.messages[-1]["content"] for _, out in results] == ["via b: via c: end"] * 6
     assert all(r.suspensions == 1 for r, _ in results)
@@ -548,43 +577,61 @@ async def test_chains_of_calls_end_when_suspended_callers_give_back_their_slots(
         ("b", "called"),
         ("c", "called"),
     ]
-    assert one.model.most == {None: 2, "called": 2} and not one.model.over
+    one.ends_within_the_caps()
     assert [r.outcome for r in one.records] == ["completed"] * 12
 
 
 async def test_chains_of_calls_stick_when_suspended_callers_keep_their_slots():
     """The same chains on a host whose suspended agents keep their slots: the
-    b's fill the "called" group while they wait, and the c's wait for good."""
-    one = OneHost(suspend=True, count_suspended=True)
+    a's fill the batch's slots and the b's the "called" group while they
+    wait, so the c's wait for good."""
+    one = OneHost("chain:b,c", suspend=True, count_suspended=True)
     await one.host.start()
-    futures = [one.host.submit(Agent(f"a{i}", "chain:b,c")) for i in range(6)]
-    await until(lambda: one.transport.stats()["sent"] == 4)
-    assert one.host.slots("called") == Slots(cap=2, live=2, suspended=0, resuming=0, waiting=2)
-    assert await one.sticks(futures, calls=4)
+    try:
+        futures = one.batch()
+        await until(lambda: one.transport.stats()["sent"] == 4)
+        assert one.host.slots() == Slots(cap=2, live=2, suspended=0, resuming=0, waiting=4)
+        assert one.host.slots("called") == Slots(cap=2, live=2, suspended=0, resuming=0, waiting=2)
+        await one.stop_stuck(futures, calls=4)
+    finally:
+        await one.close()
 
 
 @pytest.mark.parametrize("group", ["called", None], ids=["called-group", "batch-group"])
 async def test_held_calls_one_level_deep_need_a_group_for_called_runs(group):
     """Callers that wait for their calls in place fill the batch's slots.
     Their calls end in a group of their own, and wait for good behind the
-    batch otherwise. Callers that wait in place and are called in turn are
-    not covered: they hold their group's slots, given back or not."""
-    one = OneHost(suspend=False, count_suspended=False, group=group)
+    batch otherwise. Called runs that wait in place for calls of their own
+    are not covered: they hold their group's slots, given back or not."""
+    one = OneHost("chain:b", suspend=False, count_suspended=False, group=group)
     await one.host.start()
-    futures = [one.host.submit(Agent(f"a{i}", "chain:b")) for i in range(6)]
-    if group is None:
-        assert await one.sticks(futures, calls=2)
-        return
-    results = await asyncio.gather(*futures)
-    await one.host.stop()
+    try:
+        futures = one.batch()
+        if group is None:
+            await until(lambda: one.transport.stats()["sent"] == 2)
+            assert one.host.slots() == Slots(cap=2, live=2, suspended=0, resuming=0, waiting=6)
+            await one.stop_stuck(futures, calls=2)
+            return
+        results = await one.ends(futures)
+    finally:
+        await one.close()
     assert [out.messages[-1]["content"] for _, out in results] == ["via b: end"] * 6
     assert all(r.suspensions == 0 for r, _ in results)
-    assert one.model.most == {None: 2, "called": 2} and not one.model.over
+    one.ends_within_the_caps()
 
 
 async def test_a_transport_to_a_group_the_host_does_not_have_is_refused():
+    """A group the host lacks is refused when the transport is made, and a
+    call sent once the host has dropped it is rejected."""
     with pytest.raises(ValueError, match="no group 'called'"):
         InProcessAgents(AgentHost(None), group="called")
+    one = OneHost("chain:b", suspend=False, count_suspended=False)
+    one.host.groups = {}  # read as the host starts
+    async with one.host:
+        [(result, out)] = await one.ends(one.batch(1))
+    assert out.messages[-1]["content"].startswith("via b: call_agent failed: rejected")
+    assert [r.outcome for r in one.records] == ["rejected"]
+    assert one.transport.stats()["sent"] == 0
 
 
 # --- records and admission ------------------------------------------------------

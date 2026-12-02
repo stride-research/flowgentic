@@ -357,7 +357,8 @@ class Incoming:
 	``trace``: the caller's trace context, a W3C carrier.
 
 	The code that serves calls submits the called run to its host in
-	``context()``, as ``incoming.context().run(host.submit, agent)``:
+	``context()``, as ``incoming.context().run(host.submit, agent)``, with
+	``group="called"`` for a host that gives called runs a group of their own:
 	``AgentHost.submit`` runs the agent in a copy of the caller's context, so
 	its own calls find this one there (``incoming()``), and its spans join the
 	caller's trace. When the run's caller gives the call up, as with A2A's
@@ -498,21 +499,23 @@ class InProcessAgents:
 	``invoke_agent`` span is a child of the caller's ``execute_tool`` span.
 
 	``group``: the host's group of slots that called runs go to (``None``,
-	the default group); the host must have it. A host whose agents call one
-	another gives its called runs a group of their own
+	the default group). The host must have it when the transport is made,
+	and as it runs: one that started without it rejects the calls. A host
+	whose agents call one another gives its called runs a group of their own
 	(``AgentHost(groups={"called": n})``), so callers cannot hold every slot
 	their calls need. A called run that calls in turn holds its group's
 	slot while it waits, so chains of calls also need callers that suspend
-	(``agent_tool(suspend=True)``) on a host with ``count_suspended=False``;
-	callers that wait for their calls in place keep their slots, and a chain
-	of them can still fill a group and wait for good.
+	(``agent_tool(suspend=True)``) on a host with ``count_suspended=False``,
+	under its ``max_suspended``. Called runs that wait for their own calls in
+	place keep their slots, and can still fill their group and wait for good.
 
 	``accepts(agent_id)``: whether an agent id can be called; one it refuses
 	gets ``rejected``. ``text(output)``: a finished run's answer, as text
 	(``output_text`` by default). A run that fails, is interrupted or is
 	cancelled replies ``failed``, ``input_required`` (the interrupts' values,
 	as text) or ``canceled``. A host that refuses the run with ``QueueFull``
-	makes the reply ``busy``; one not running, ``lost``. ``cancel`` gives the
+	makes the reply ``busy``; one not running, ``lost``; one without
+	``group``, ``rejected``. ``cancel`` gives the
 	run up (``Incoming.give_up``), then cancels it.
 
 	The transport keeps the replies of the last ``retained`` ended tasks, as
@@ -571,6 +574,8 @@ class InProcessAgents:
 			return AgentReply("busy", str(exc))
 		except RuntimeError as exc:  # not running, or stopping
 			return AgentReply("lost", str(exc))
+		except ValueError as exc:  # the host has no such group
+			return AgentReply("rejected", str(exc))
 		self.sent += 1
 		self._tasks[task_id] = _Task(call.key, future, came)
 		self._by_key[call.key] = task_id
