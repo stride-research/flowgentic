@@ -286,10 +286,14 @@ class GraphRunner:
 		return saver if isinstance(saver, BaseCheckpointSaver) else None
 
 	async def forget(self, agent_id: str, conversation: str) -> None:
-		"""Delete a conversation's thread from the graph's checkpointer."""
+		"""Delete a conversation's thread from the graph's checkpointer, once its
+		last turn's run has ended: a run cancelled a moment ago may still save
+		its checkpoint."""
+		thread = self.conversation_thread(agent_id, conversation)
+		await self._turns.ended(thread)
 		saver = self._saver()
 		if saver is not None:
-			await saver.adelete_thread(self.conversation_thread(agent_id, conversation))
+			await saver.adelete_thread(thread)
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		config = self._config(agent)

@@ -173,7 +173,10 @@ message is the run's input: the `Turn`'s `input`, or the text as a user
 message in `messages`. A turn that failed or was cancelled leaves the thread
 as LangGraph saved it, its message included; the next message goes on from
 there, after a result for each tool call left without one, saying it was not
-run. The graph needs a checkpointer.
+run. The graph needs a checkpointer. Flowgentic's tools key a turn's tasks and
+calls by its thread, so that the answer's run finds those of the turn that
+asked: their records, and what a tool's `suspend`, `prepare` and `place` see,
+name the thread as the agent, not the run.
 
 Each resume is a new LangGraph run, which counts its steps against
 `recursion_limit` afresh. So `GraphRunner` also lets one agent resume at most

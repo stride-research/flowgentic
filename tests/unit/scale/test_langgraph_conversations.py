@@ -79,9 +79,19 @@ def slow_simulation(x: float) -> float:
     return 2 * x
 
 
+class Slow(Scripted):
+    """A scripted model that takes ``latency_s`` for each answer."""
+
+    latency_s: float = 0.0
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        await asyncio.sleep(self.latency_s)
+        return await super()._agenerate(messages, stop, run_manager, **kwargs)
+
+
 class Served:
-    def __init__(self, *, idle_s=60.0, max_saved=100, delete_finished=False, tools=()):
-        self.model = Scripted(script=echo)
+    def __init__(self, *, idle_s=60.0, max_saved=100, delete_finished=False, tools=(), model_latency_s=0.0):
+        self.model = Slow(script=echo, latency_s=model_latency_s)
         self.store = MemoryStore()
         self.runner = GraphRunner(
             react_graph(self.model, [ask, stuck, *tools], KeyValueSaver(self.store)),
@@ -212,3 +222,36 @@ async def test_an_answer_waits_for_a_task_of_the_reply_that_asked():
     assert answered.status == "completed", answered.text
     assert answered.text == "3.0 + large"
     assert runtime.stats()["submitted"] == 1
+
+
+async def test_an_answer_after_the_reply_task_has_ended():
+    """The task of the reply that asked has ended before the answer comes:
+    the answer's run takes its result and goes on."""
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    served = Served(tools=bind_tools(runtime, [task_tool(slow_simulation, suspend=True)]))
+    async with served.host:
+        asked = await served.say("two things")
+        await asyncio.sleep(0.6)  # the task has ended by now
+        answered = await served.say("large", asked.conversation)
+    assert asked.status == "input_required" and asked.text == "which size?"
+    assert answered.status == "completed", answered.text
+    assert answered.text == "3.0 + large"
+    assert runtime.stats()["submitted"] == 1
+
+
+async def test_a_first_turn_cancelled_mid_way_leaves_no_thread():
+    served = Served(model_latency_s=0.3)
+    async with served.host:
+        call = AgentCall("b", "hello", key="slow")
+        sent = await served.transport.send(call)
+        await asyncio.sleep(0.05)
+        await served.transport.cancel(call, sent.task_id)
+        out = await served.transport.fetch(call, sent.task_id)
+        for _ in range(100):
+            if not served.store.keys():
+                break
+            await asyncio.sleep(0.02)
+    assert out.status == "canceled"
+    assert served.store.keys() == []
+    assert len(served.conversations) == 0

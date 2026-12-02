@@ -4,6 +4,7 @@ answers that resume the step, expiry, the bound, and one message at a time."""
 
 import asyncio
 import math
+import time
 
 import pytest
 from _basics import ScriptedTransport, reply, until
@@ -185,7 +186,7 @@ async def test_an_answer_resumes_the_step_as_the_tool_calls_result():
         again = await served.say("thanks", asked.conversation)
 
     assert asked.status == "input_required" and asked.text == "which size?"
-    assert saved["asking"] == ["q1"] and saved["model_calls"] == 1
+    assert saved["asking"] == ["q1"]
     assert answered == AgentReply("completed", "made it large", answered.task_id, conversation=asked.conversation)
     # The answer went to the model as the result of the call that asked, not
     # as a user message.
@@ -516,3 +517,79 @@ async def test_a_turn_input_keeps_the_transports_input():
         out = await transport.fetch(call, sent.task_id)
     assert seen == [Turn("b", sent.conversation, "hi", [("user", "HI")])]
     assert out.text == "seen: HI"
+
+
+# --- edges found in review ---------------------------------------------------------
+
+
+async def test_an_answer_has_its_own_model_call_budget():
+    """An answer runs with a fresh budget, so an agent at its limit when it
+    asked still gets to use the answer, and later messages go on."""
+    served = Served(asks_first, tools=[ask])
+    served.runner.max_model_calls = 1
+    async with served.host:
+        asked = await served.say("make me a shirt")
+        answered = await served.say("large", asked.conversation)
+        later = await served.say("thanks", asked.conversation)
+    assert asked.status == "input_required"
+    assert answered.status == "completed" and answered.text == "made it large"
+    assert later.status == "input_required"  # it asks again, as before
+
+
+async def test_a_conversation_released_after_aclose_is_deleted():
+    """A transport that took a message, then never ran it, after the
+    campaign's end: the conversation goes, it does not stay kept."""
+    runner = LoopRunner(ScriptedTransport(echo), store=MemoryStore())
+    conversations = Conversations(runner, idle_s=60, max_saved=10)
+    c = await conversations.begin("b", None)
+    conversations.end("b", c, kept=True)
+    runner.store.put(runner.conversation_key("b", c), {"messages": []})
+    again = await conversations.begin("b", c)
+    await conversations.aclose()
+    conversations.release("b", again)
+    await until(lambda: runner.store.keys() == [])
+    assert len(conversations) == 0
+
+
+async def test_a_released_conversation_keeps_its_idle_time():
+    """A message taken and never run does not make its conversation younger."""
+    runner = LoopRunner(ScriptedTransport(echo), store=MemoryStore())
+    conversations = Conversations(runner, idle_s=0.2, max_saved=10)
+    c = await conversations.begin("b", None)
+    conversations.end("b", c, kept=True)
+    await asyncio.sleep(0.12)
+    conversations.release("b", await conversations.begin("b", c))
+    await asyncio.sleep(0.12)  # 0.24 s since its last turn
+    with pytest.raises(ConversationRefused) as lost:
+        await conversations.begin("b", c)
+    assert lost.value.status == "lost"
+
+
+async def test_a_repeat_while_a_new_conversation_waits_is_the_same_call():
+    """Two sends of one key while the first waits for room: one run."""
+    served = Served(max_saved=1, idle_s=0.05)
+    async with served.host:
+        await served.say("one")
+        # Expired, and not yet swept: the loop is held past its time, and the
+        # sends below run before the sweep's timer.
+        time.sleep(0.1)
+        call = AgentCall("b", "two", key="same")
+        a, b = await asyncio.gather(served.transport.send(call), served.transport.send(call))
+        out = await served.transport.fetch(call, a.task_id)
+    assert a.task_id is not None and b.task_id == a.task_id
+    assert out.text == "seen: two"
+    assert served.transport.sent == 2 and served.transport.repeats == 1
+
+
+async def test_forget_waits_for_a_running_turn():
+    """Deleting a conversation while its turn runs: the delete comes after the
+    turn's save, so nothing is left behind."""
+    served = Served(latency_s=0.2, idle_s=math.inf)
+    async with served.host:
+        first = await served.say("hello")
+        call = AgentCall("b", "slow", key="slow", conversation=first.conversation)
+        sent = await served.transport.send(call)
+        await asyncio.sleep(0.05)
+        await served.runner.forget("b", first.conversation)
+        await served.transport.fetch(call, sent.task_id)
+    assert served.store.conversations() == []

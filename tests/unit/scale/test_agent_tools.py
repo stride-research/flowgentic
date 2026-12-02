@@ -721,6 +721,16 @@ async def test_an_agent_tool_needs_a_transport():
 
     with pytest.raises(ValueError, match=r"lacks \['agent_id', 'message'\]"):
         ToolRuntime(agents=InProcessAgents(None)).check(agent_tool(args_schema=Ask))
+
+    class Send(BaseModel):
+        agent_id: str
+        message: str
+
+    ToolRuntime(agents=InProcessAgents(None)).check(agent_tool(args_schema=Send))
+    with pytest.raises(ValueError, match=r"lacks \['conversation'\]"):
+        ToolRuntime(agents=InProcessAgents(None)).check(
+            agent_tool(args_schema=Send, conversations=True)
+        )
     with pytest.raises(ValueError, match="status"):
         AgentReply("done")
 

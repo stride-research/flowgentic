@@ -121,9 +121,10 @@ on a laptop.
   under `key_prefix` and its id, so two runners on one store whose agents can
   have the same ids, as two populations numbered from `agent-0`, must each
   have their own `key_prefix`: otherwise one's suspension overwrites the
-  other's state. The runner cannot tell this from a hand-over, in which a
-  second runner resumes the first's agents on purpose, so it does not check
-  it.
+  other's state. The same holds for conversations, under
+  `conversation_prefix` and the agent's id. The runner cannot tell this from a
+  hand-over, in which a second runner resumes the first's agents on purpose,
+  so it does not check it.
 - **It returns tool errors to the model.** A tool that raises, arguments its
   schema refuses, a tool that does not exist, arguments that are not valid
   JSON, a task tool's `prepare` or `suspend` that raises, a failed task or MCP
@@ -153,7 +154,8 @@ on a laptop.
   [conversation](#conversations), whose next message is the answer. When the
   same reply's task tools suspend, the agent suspends on them first; once
   they have ended, the tool that interrupts is called again, and stops the
-  agent then, with the tasks' results in its history.
+  agent then, with the tasks' results in its history. Such a tool runs twice:
+  keep what it changes after the `Interrupt`, or make it safe to repeat.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
 `messages`, `structured_response` (or `None`) and `model_calls`. An agent's
@@ -231,17 +233,21 @@ under its run's id, as any agent does.
 
 - **An answer resumes the step.** If the last turn ended on an `Interrupt`,
   the message is the answer: it becomes the result of the tool call that
-  raised it, and the turn goes on from there, with that turn's count of model
-  calls. The reply's other calls have their results by then: when a reply's
-  task tools or calls to other agents suspend beside an `Interrupt`, the agent
-  suspends on them first, and the tool that interrupts runs again, and asks,
-  once they have ended. Another call that asked asks again.
+  raised it, and the turn goes on from there. The reply's other calls have
+  their results by then: when a reply's task tools or calls to other agents
+  suspend beside an `Interrupt`, the agent suspends on them first, and the
+  tool that interrupts runs again, and asks, once they have ended. A reply
+  with several questions takes one answer a message: the answer is the first
+  question's result, and each other tool that asked runs again and asks again.
 - **A failed or cancelled turn saves nothing.** The next message goes on from
-  the last turn that ended, without the failed message. A next turn waits for
-  a cancelled turn's run to end, and for a put it left on its way.
+  the last turn that ended, without the failed message. A turn cancelled while
+  its put is under way is saved: the put lands. A next turn waits for a
+  cancelled turn's run to end, and for a put it left on its way; so does
+  `forget`.
 - **The limit counts per message.** `max_model_calls` counts the calls of one
-  message's turn, an answer's included, not of the whole conversation. `trim`
-  bounds what a conversation saves.
+  message's turn, not of the whole conversation; an answer's turn has a count
+  of its own, so an agent that asked at its limit can still use the answer.
+  `trim` bounds what a conversation saves.
 - `forget(agent, conversation)` deletes a conversation's state; the
   transport's registry calls it when a conversation expires.
 

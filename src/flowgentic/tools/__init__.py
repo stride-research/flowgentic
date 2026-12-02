@@ -234,15 +234,12 @@ def _over(fields: dict[str, Any], placed: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _adopt(key: str, job: asyncio.Future) -> None:
-	"""A running task or call found by its key, made by another run of the
-	agent, as the run of a conversation's answer finds those of the run that
-	asked: register it for the current agent too, so that it can suspend on
-	it (``register_pending``)."""
-	if (
-		not job.done()
-		and _agents.current_agent() is not None
-		and _agents.registered(key) is None
-	):
+	"""A task or call found by its key, running or ended, that another run of
+	the agent made, as the run of a conversation's answer finds those of the
+	run that asked: register it for the current agent too, so that it can
+	suspend on it (``register_pending``), as a LangGraph tool does again on a
+	resume, ended or not."""
+	if _agents.current_agent() is not None and _agents.registered(key) is None:
 		_agents.register_pending(key, job)
 
 
@@ -728,7 +725,9 @@ class ToolRuntime:
 			kept = self._ended.get(key, _NOTHING)
 			if kept is not _NOTHING:
 				self.repeats += 1
-				return _done(kept, self._loop_now())
+				job = _done(kept, self._loop_now())
+				_adopt(key, job)
+				return job
 			# Dropped from the runtime's ended tasks, but still registered by the
 			# agent asking: an agent resuming after other tasks ended finds it.
 			job = _agents.registered(key)
@@ -802,7 +801,8 @@ class ToolRuntime:
 		"""Raise ``ValueError`` if this runtime cannot run ``tool``'s tasks: a
 		backend its session or engine lacks, or, on an engine, a field AsyncFlow
 		cannot take; or, for an agent tool, no transport, or arguments without
-		an ``agent_id`` and a ``message``. A framework's adapter
+		an ``agent_id`` and a ``message``, and a ``conversation`` for one made
+		with ``conversations=True``. A framework's adapter
 		calls it when it binds the tool (``flowgentic.langgraph.bind_tools``
 		does), so that a runtime set up wrong fails before any agent runs."""
 		if isinstance(tool, AgentTool):
@@ -812,11 +812,14 @@ class ToolRuntime:
 					"(agents=...)"
 				)
 			fields = getattr(tool.args_schema, "model_fields", {})
-			missing = {"agent_id", "message"} - set(fields)
+			needed = {"agent_id", "message"} | (
+				{"conversation"} if tool.conversations else set()
+			)
+			missing = needed - set(fields)
 			if missing:
 				raise ValueError(
 					f"agent tool {tool.name}: its args_schema needs the fields "
-					f"agent_id and message; it lacks {sorted(missing)}"
+					f"{', '.join(sorted(needed))}; it lacks {sorted(missing)}"
 				)
 			return
 		self._placed(tool)
@@ -1316,7 +1319,9 @@ class ToolRuntime:
 				del self._ended[key]
 			elif kept is not _NOTHING:
 				self.agent_repeats += 1
-				return _done(kept, self._loop_now())
+				job = _done(kept, self._loop_now())
+				_adopt(key, job)
+				return job
 			job = _agents.registered(key)
 		if job is not None:
 			self.agent_repeats += 1

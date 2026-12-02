@@ -95,12 +95,12 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   the last turn left it. A turn that suspends saves its own state, as any
   agent does, between. If the last turn was interrupted, the message is the
   answer: it becomes the result of the tool call that raised ``Interrupt``,
-  and the turn goes on from there, with that turn's count of model calls,
-  rather than a new user message, which a server would refuse while a call
-  has no result. The reply's other calls all have their results by then, as
-  an agent suspends on its tasks before an interrupt stops it; another call
-  that raised ``Interrupt`` runs again, and asks again. ``max_model_calls``
-  counts over each message, its answers included.
+  and the agent goes on from there, rather than from a new user message,
+  which a server would refuse while a call has no result. The reply's other
+  calls all have their results by then, as an agent suspends on its tasks
+  before an interrupt stops it; another call that raised ``Interrupt`` runs
+  again, and asks again. ``max_model_calls`` counts the calls of each
+  message, an answer included, on its own.
   ``forget(agent, conversation)`` deletes the state.
 - **Accounting and telemetry.** The agent's states are counted as the host's
   other parts count them: model calls (through the fleet, or around a
@@ -438,22 +438,22 @@ class LoopRunner:
 		if not asking:
 			messages.extend(_answer_skipped(_messages(said)))
 			return await self._run(agent_id, messages, 0, token, turn=turn)
-		# The answer: the result of the call that asked, and the turn goes on
-		# with its count of model calls. The reply's other calls have their
-		# results, but those that asked too, which run again and ask.
+		# The answer: the result of the call that asked, and the agent goes on
+		# from there, with the model calls of a message of its own. The reply's
+		# other calls have their results, but those that asked too, which run
+		# again and ask.
 		messages.append(
 			{"role": "tool", "tool_call_id": asking[0], "content": _text(turn.message)}
 		)
 		i, made, _ = _pending(messages)
 		_order(messages, i, made)
-		return await self._run(
-			agent_id, messages, state["model_calls"], token, turn=turn
-		)
+		return await self._run(agent_id, messages, 0, token, turn=turn)
 
 	async def forget(self, agent_id: str, conversation: str) -> None:
-		"""Delete a conversation's state, once a put a cancelled turn left on
-		its way has ended; nothing if it has none."""
+		"""Delete a conversation's state, once its last turn's run has ended,
+		and a put a cancelled turn left on its way; nothing if it has none."""
 		key = self.conversation_key(agent_id, conversation)
+		await self._turns.ended(key)
 		await self._settled(_conversation(key))
 		await self._stored("delete", key)
 		self.store_deletes += 1
@@ -1037,19 +1037,17 @@ class LoopRunner:
 
 	async def _keep(self, turn: Turn, step: Step) -> None:
 		"""Put a conversation's state as its turn ended: its messages, and, for
-		a turn interrupted, the calls that asked and the turn's model calls,
-		which the answer goes on with. A put left on its way by a cancel lands:
-		a later turn, and ``forget``, wait for it."""
+		a turn interrupted, the calls that asked, which the next message
+		answers. A put left on its way by a cancel lands: a later turn, and
+		``forget``, wait for it."""
 		if isinstance(step, Interrupted):
 			stops = step.interrupts
 			state = {
 				"messages": stops[0].messages,
-				"model_calls": stops[0].model_calls,
 				"asking": [stop.tool_call.get("id") for stop in stops],
 			}
 		else:
-			out = step.output
-			state = {"messages": out.messages, "model_calls": out.model_calls}
+			state = {"messages": step.output.messages}
 		key = self.conversation_key(turn.agent_id, turn.conversation)
 		if not self._store_waits("put"):
 			self.store.put(key, state)

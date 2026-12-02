@@ -556,7 +556,9 @@ await conversations.aclose()  # the campaign's end: every conversation's state g
   `agent_tool(conversations=True)`, the model's arguments take an optional
   `conversation`, and what it reads of a reply ends with the reply's
   conversation. Without, the tool is as before: each call is a new
-  conversation.
+  conversation. With a registry, every call is one: a call that names none
+  starts a conversation, kept for `idle_s` after its turn and counted against
+  `max_saved`, so size both for every caller, not only those that go on.
 - **State per conversation, through the store.** Each message runs as a
   called run of its own, whose input is a `Turn`: the agent, the
   conversation and the message. The runner reads the conversation's state,
@@ -592,7 +594,11 @@ await conversations.aclose()  # the campaign's end: every conversation's state g
   expired ones first; if there is still no room, it gets `busy`, nothing runs,
   and the conversations kept go on. A store of fixed size, as a Dragon
   dictionary is, then needs room for each serving process's `max_saved` times
-  the largest state; the agent loop's `trim` bounds a state's size.
+  the largest state; on the agent loop, a turn that suspends also keeps its
+  own state under its run's id until it ends, so up to twice that. The
+  agent loop's `trim` bounds a state's size. A state whose delete failed
+  (`stats()["delete_failures"]`) is no longer counted, and stays past the
+  bound.
 
 A turn that fails, or is cancelled, leaves the conversation as its last turn
 left it on the agent loop, and as LangGraph saved it on `GraphRunner` (see

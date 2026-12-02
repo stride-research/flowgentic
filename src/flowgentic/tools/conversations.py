@@ -37,10 +37,13 @@ id the serving side makes.
 - **A bound.** At most ``max_saved`` conversations are kept at once, those in
   their first turn included. A new conversation past the bound is refused with
   ``busy``, once the expired ones have been deleted: nothing runs, and the
-  conversations kept go on. A store of fixed size, such as a Dragon
-  dictionary, holds the conversations of each serving process: the
-  processes' ``max_saved`` times the largest state. A runner's ``trim`` bounds
-  a state's size.
+  conversations kept go on. With a registry, every message is a turn of a
+  conversation: a call that names none starts one. A store of fixed size,
+  such as a Dragon dictionary, holds the conversations of each serving
+  process: the processes' ``max_saved`` times the largest state, and on the
+  agent loop up to twice that, as a turn that suspends keeps its own state
+  until it ends. A runner's ``trim`` bounds a state's size. A state whose
+  delete failed is no longer counted.
 
 ``InProcessAgents(host, conversations=Conversations(runner, ...))`` serves
 conversations in one process; a transport across processes uses the same
@@ -138,6 +141,13 @@ class TurnOrder:
 		if not _agents.at_agent_end(agent_id, ended):
 			ended()
 
+	async def ended(self, key: str) -> None:
+		"""Wait until the run of the conversation ``key``'s last turn has ended:
+		a runner deletes a conversation's state only then, so that a run
+		cancelled a moment ago does not write it again after the delete."""
+		while (last := self._runs.get(key)) is not None and not last.done():
+			await asyncio.wait({last})
+
 
 class ConversationRefused(Exception):  # noqa: N818  # as QueueFull
 	"""``Conversations.begin`` refused a message: ``status`` is ``busy`` (a
@@ -191,6 +201,9 @@ class Conversations:
 		self._idle: OrderedDict[Key, float] = OrderedDict()
 		# With a turn running, or being deleted: whether a state is saved.
 		self._busy: dict[Key, bool] = {}
+		# When a conversation with a message running was last used, for
+		# ``release``.
+		self._used: dict[Key, float] = {}
 		self._deleting: set[Key] = set()
 		self._loop: asyncio.AbstractEventLoop | None = None
 		self._timer: asyncio.TimerHandle | None = None
@@ -257,8 +270,9 @@ class Conversations:
 				"never started here; leave the conversation out to start a new one",
 			)
 		if self._loop.time() - used >= self.idle_s:
-			# Expired, though not deleted yet: as if it had been.
-			await self._doomed(key, expired=True)
+			# Expired, though not deleted yet: as if it had been. The delete
+			# goes on if this caller is cancelled meanwhile.
+			await asyncio.shield(self._spawn(self._doomed(key, expired=True)))
 			self.lost += 1
 			raise ConversationRefused(
 				"lost",
@@ -266,6 +280,7 @@ class Conversations:
 				"with no message; leave the conversation out to start a new one",
 			)
 		self._busy[key] = True
+		self._used[key] = used
 		self.turns += 1
 		return conversation
 
@@ -301,6 +316,7 @@ class Conversations:
 		had = self._busy.get(key)
 		if had is None or key in self._deleting:
 			return
+		self._used.pop(key, None)
 		if self._closed or not (kept or had):
 			self._spawn(self._doomed(key))
 			return
@@ -310,21 +326,30 @@ class Conversations:
 
 	def release(self, agent_id: str, conversation: str) -> None:
 		"""Free the conversation's lock when its message never ran: the
-		conversation is as it was before ``begin``, and a new one is not
-		kept."""
+		conversation is as it was before ``begin``, last used when it was then,
+		and a new one is not kept. Once the registry is closed, a conversation
+		kept is deleted, as ``end`` deletes it."""
 		key = (agent_id, conversation)
 		had = self._busy.get(key)
 		if had is None or key in self._deleting:
 			return
-		del self._busy[key]
-		if had:
-			self.turns -= 1
-			self._idle[key] = self._now()
-			self._idle.move_to_end(key)
-			self._schedule()
-		else:
+		used = self._used.pop(key, None)
+		self.turns -= 1
+		if not had:
+			del self._busy[key]
 			self.started -= 1
-			self.turns -= 1
+			return
+		if self._closed:
+			self._spawn(self._doomed(key))
+			return
+		del self._busy[key]
+		self._idle[key] = self._now() if used is None else used
+		# Keep the idle ones oldest first.
+		self._idle = OrderedDict(sorted(self._idle.items(), key=lambda kv: kv[1]))
+		if self._timer is not None:
+			self._timer.cancel()
+			self._timer = None
+		self._schedule()
 
 	async def expire(self) -> int:
 		"""Delete the conversations idle for ``idle_s`` seconds or more, now;
@@ -340,7 +365,8 @@ class Conversations:
 			del self._idle[key]
 			out.append(self._doomed(key, expired=True))
 		if out:
-			await asyncio.gather(*out)
+			# The deletes go on if this caller is cancelled meanwhile.
+			await asyncio.shield(self._spawn(asyncio.gather(*out)))
 		return len(out)
 
 	async def aclose(self) -> int:
@@ -413,10 +439,11 @@ class Conversations:
 			self._deleting.discard(key)
 			self._busy.pop(key, None)
 
-	def _spawn(self, coro: Any) -> None:
+	def _spawn(self, coro: Any) -> asyncio.Future:
 		task = asyncio.ensure_future(coro)
 		self._tasks.add(task)
 		task.add_done_callback(self._tasks.discard)
+		return task
 
 	def _now(self) -> float:
 		loop = self._loop or asyncio.get_running_loop()

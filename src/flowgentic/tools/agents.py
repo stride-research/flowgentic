@@ -274,9 +274,12 @@ class AgentTool:
 	default. Any other reply reaches the model as the call's failure, with its
 	status and text. ``conversations``: whether the model may go on with a
 	conversation: its arguments then take an optional ``conversation``
-	(``ConversationArgs``), and what it reads of a reply names the reply's
-	conversation, after the text, so that it can answer a question the callee
-	asked (``input_required``) in the same conversation."""
+	(``ConversationArgs``; an ``args_schema`` of the application's own needs
+	the field), and what it reads of a reply names the reply's conversation,
+	after the text, so that it can answer a question the callee asked
+	(``input_required``) in the same conversation. With ``output``, a
+	completed reply is what ``output`` makes of it, and the reply has its
+	``conversation``."""
 
 	name: str = "call_agent"
 	description: str = DESCRIPTION
@@ -633,6 +636,7 @@ class InProcessAgents:
 		self.text = text or output_text
 		self.retained = retained
 		self.conversations = conversations
+		self._sending: dict[str, asyncio.Future] = {}  # keys taking a conversation
 		self._tasks: dict[str, _Task] = {}
 		self._by_key: dict[str, str] = {}
 		self._ended: OrderedDict[str, None] = OrderedDict()
@@ -650,7 +654,6 @@ class InProcessAgents:
 				"rejected", f"agent {call.agent_id!r} cannot be called here"
 			)
 		message = call.message if self.input is None else self.input(call)
-		conversation: tuple[str, str] | None = None
 		if self.conversations is None:
 			if call.conversation is not None:
 				return AgentReply(
@@ -658,52 +661,70 @@ class InProcessAgents:
 					"this side keeps no conversations: leave the conversation out",
 					conversation=call.conversation,
 				)
-		else:
-			if self.host.runner is not self.conversations.runner:
-				return AgentReply(
-					"rejected",
-					"the conversations' runner is not the host's",
-					conversation=call.conversation,
-				)
+			return self._submit(call, message, None)
+		if self.host.runner is not self.conversations.runner:
+			return AgentReply(
+				"rejected",
+				"the conversations' runner is not the host's",
+				conversation=call.conversation,
+			)
+		# A send of the same key that is taking its conversation: wait for it,
+		# and this is that call again.
+		while (first := self._sending.get(call.key)) is not None:
+			await asyncio.wait({first})
+			task_id = self._by_key.get(call.key)
+			if task_id is not None:
+				self.repeats += 1
+				return self._now(task_id)
+		sending = asyncio.get_running_loop().create_future()
+		self._sending[call.key] = sending
+		try:
 			try:
 				named = await self.conversations.begin(call.agent_id, call.conversation)
 			except ConversationRefused as exc:
-				# A send of the same key that got in first, meanwhile, holds
-				# the conversation: this is that call again.
-				task_id = self._by_key.get(call.key)
-				if task_id is not None:
-					self.repeats += 1
-					return self._now(task_id)
 				return AgentReply(exc.status, exc.text, conversation=call.conversation)
-			conversation = (call.agent_id, named)
-			task_id = self._by_key.get(call.key)
-			if task_id is not None:  # the same key got in while begin waited
-				self.conversations.release(*conversation)
-				self.repeats += 1
-				return self._now(task_id)
-			message = Turn(
+			turn = Turn(
 				call.agent_id,
 				named,
 				call.message,
 				None if self.input is None else message,
 			)
-		task_id = uuid.uuid4().hex
-		agent = self._agent(f"{call.agent_id}:{task_id}", message)
+			return self._submit(call, turn, (call.agent_id, named))
+		finally:
+			del self._sending[call.key]
+			sending.set_result(None)
+
+	def _submit(
+		self, call: AgentCall, message: Any, conversation: tuple[str, str] | None
+	) -> AgentReply:
+		"""Submit the call's run; with a conversation, whose lock this send
+		holds, free it if the run never starts."""
 		named = None if conversation is None else conversation[1]
-		# The run's call names its conversation, a new one's id included.
-		came = Incoming.of(call if named is None else replace(call, conversation=named))
-		kwargs = {} if self.group is None else {"group": self.group}
+		refused: AgentReply | None = None
 		try:
-			future = came.context().run(self.host.submit, agent, **kwargs)
-		except (self._queue_full, RuntimeError, ValueError) as exc:
+			task_id = uuid.uuid4().hex
+			agent = self._agent(f"{call.agent_id}:{task_id}", message)
+			# The run's call names its conversation, a new one's id included.
+			came = Incoming.of(
+				call if named is None else replace(call, conversation=named)
+			)
+			kwargs = {} if self.group is None else {"group": self.group}
+			try:
+				future = came.context().run(self.host.submit, agent, **kwargs)
+			except self._queue_full as exc:
+				refused = AgentReply("busy", str(exc), conversation=named)
+			except RuntimeError as exc:  # not running, or stopping
+				refused = AgentReply("lost", str(exc), conversation=named)
+			except ValueError as exc:  # the host has no such group
+				refused = AgentReply("rejected", str(exc), conversation=named)
+		except BaseException:
 			if conversation is not None:
 				self.conversations.release(*conversation)
-			if isinstance(exc, self._queue_full):
-				return AgentReply("busy", str(exc), conversation=named)
-			if isinstance(exc, RuntimeError):  # not running, or stopping
-				return AgentReply("lost", str(exc), conversation=named)
-			# the host has no such group
-			return AgentReply("rejected", str(exc), conversation=named)
+			raise
+		if refused is not None:
+			if conversation is not None:
+				self.conversations.release(*conversation)
+			return refused
 		self.sent += 1
 		self._tasks[task_id] = _Task(call.key, future, came, conversation)
 		self._by_key[call.key] = task_id

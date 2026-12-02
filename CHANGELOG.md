@@ -49,17 +49,17 @@ predate this changelog, so their changes are not listed here.
   - An agent that asks a question mid-tool-call (`Interrupt`, or
     LangGraph's `interrupt()`) ends its turn as `input_required`; the next
     message of the conversation is the answer, given to the tool call that
-    asked as its result, not as a new user message. On LangGraph, a task of
-    the reply that asked, still running, is found by its key and waited for,
-    not run again.
+    asked as its result, not as a new user message, with a count of model
+    calls of its own. On LangGraph, a task of the reply that asked is found
+    by its key, still running or ended, not run again.
   - One message at a time per conversation: a second one while a turn runs
     gets `busy`, and nothing runs. The next turn after a cancelled one waits
     for the cancelled run to end.
   - A conversation idle for `idle_s` seconds is deleted, and `aclose()`
     deletes them all at the campaign's end; a message that names a
     conversation not kept gets `lost`. At most `max_saved` conversations are
-    kept: past the bound, once the expired ones are deleted, a new
-    conversation gets `busy`.
+    kept, every call with a registry being one: past the bound, once the
+    expired ones are deleted, a new conversation gets `busy`.
   - `agent_tool(conversations=True)` lets the model name a conversation
     (`ConversationArgs`), and what it reads of a reply names the reply's.
   - A transport without a registry rejects a call that names a conversation;
@@ -71,6 +71,7 @@ predate this changelog, so their changes are not listed here.
   calls that suspend no longer ends the agent with them in flight. The agent
   suspends on them first; once they have ended, the interrupting tool is
   called again, and stops the agent then, with their results in its history.
+  That tool runs twice, so what it changes before it raises happens twice.
 - **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
   saved interrupt value, read from its checkpoint. An agent tool reads its
   callee's task id from it when its runtime does not know the call.
