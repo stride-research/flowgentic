@@ -1,0 +1,180 @@
+"""Conversations on LangGraph: a called graph agent goes on from one message to
+the next on a thread of its conversation, through Flowgentic's store; an
+answer resumes the tool that asked; a turn left mid-way is forked past."""
+
+import asyncio
+import math
+from typing import Annotated
+
+from _support import Scripted, react_graph
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.errors import GraphInterrupt
+from langgraph.types import interrupt
+
+from flowgentic.host import AgentHost, Stagger, register_pending
+from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, record_interrupt
+from flowgentic.store import MemoryStore
+from flowgentic.tools import AgentCall, Conversations, InProcessAgents
+
+SERVE = Stagger(batch=1_000, interval_s=0.0)
+NEVER: dict[str, asyncio.Future] = {}
+
+
+def humans(messages):
+    return [m.content for m in messages if m.type == "human"]
+
+
+def echo(messages):
+    said = humans(messages)
+    if said[-1] == "boom":
+        raise RuntimeError("the model is down")
+    if said[-1] == "wait" and messages[-1].type == "human":
+        return AIMessage("", tool_calls=[{"name": "stuck", "args": {}, "id": "w1"}])
+    if said[-1] == "a shirt" and messages[-1].type == "human":
+        return AIMessage("", tool_calls=[{"name": "ask", "args": {"question": "which size?"}, "id": "q1"}])
+    if messages[-1].type == "tool":
+        return AIMessage(f"made it {messages[-1].content}")
+    return AIMessage("seen: " + " | ".join(said))
+
+
+@tool
+def ask(question: str) -> str:
+    """Ask the caller a question."""
+    return interrupt(question)
+
+
+@tool
+async def stuck(config: RunnableConfig, call_id: Annotated[str, InjectedToolCallId]) -> str:
+    """A task that never ends: its agent suspends on it."""
+    key = f"{config['configurable']['thread_id']}/{call_id}"
+    future = NEVER.get(key)
+    if future is None:
+        future = NEVER[key] = asyncio.get_running_loop().create_future()
+        register_pending(key, future)
+    try:
+        interrupt({PENDING_KEY: key})
+    except GraphInterrupt as exc:
+        record_interrupt(exc)
+        raise
+    return str(await future)
+
+
+class Served:
+    def __init__(self, *, idle_s=60.0, max_saved=100, delete_finished=False):
+        self.model = Scripted(script=echo)
+        self.store = MemoryStore()
+        self.runner = GraphRunner(
+            react_graph(self.model, [ask, stuck], KeyValueSaver(self.store)),
+            delete_finished=delete_finished,
+        )
+        self.host = AgentHost(self.runner, stagger=SERVE)
+        self.conversations = Conversations(self.runner, idle_s=idle_s, max_saved=max_saved)
+        self.transport = InProcessAgents(self.host, conversations=self.conversations)
+        self.keys = iter(range(1_000_000))
+
+    async def say(self, message, conversation=None, agent="b"):
+        call = AgentCall(agent, message, key=f"k{next(self.keys)}", conversation=conversation)
+        sent = await self.transport.send(call)
+        if sent.ended:
+            return sent
+        return await self.transport.fetch(call, sent.task_id)
+
+    def threads(self):
+        """The threads in the store, as the saver names them in its keys."""
+        return {key.split("/")[1] for key in self.store.keys()}
+
+    def thread(self, conversation, agent="b"):
+        return self.runner.conversation_thread(agent, conversation).replace("/", "%2F")
+
+    async def messages(self, conversation, agent="b"):
+        thread = self.runner.conversation_thread(agent, conversation)
+        state = await self.runner.graph.aget_state({"configurable": {"thread_id": thread}})
+        return state.values["messages"]
+
+
+async def test_two_messages_in_one_conversation_share_its_thread():
+    served = Served()
+    async with served.host:
+        first = await served.say("hello")
+        second = await served.say("again", first.conversation)
+        other = await served.say("elsewhere")
+    assert first.text == "seen: hello"
+    assert second.text == "seen: hello | again"
+    assert other.text == "seen: elsewhere"
+    assert served.threads() == {served.thread(first.conversation), served.thread(other.conversation)}
+
+
+async def test_an_answer_resumes_the_tool_that_asked():
+    served = Served()
+    async with served.host:
+        asked = await served.say("a shirt")
+        answered = await served.say("large", asked.conversation)
+        messages = await served.messages(asked.conversation)
+    assert asked.status == "input_required" and asked.text == "which size?"
+    assert answered.text == "made it large"
+    # The answer is the tool's result, not a message of the user's.
+    assert [m.type for m in messages] == ["human", "ai", "tool", "ai"]
+    assert messages[2].content == "large" and messages[2].tool_call_id == "q1"
+
+
+async def test_a_failed_turn_leaves_the_thread_as_langgraph_saved_it():
+    served = Served()
+    async with served.host:
+        first = await served.say("hello")
+        failed = await served.say("boom", first.conversation)
+        after = await served.say("again", first.conversation)
+    assert failed.status == "failed"
+    assert after.text == "seen: hello | boom | again"
+
+
+async def test_a_turn_cancelled_while_suspended_leaves_its_call_closed():
+    """A turn cancelled while it waits on a task left its thread at the
+    suspension, with a tool call and no result: the next message goes on from
+    there, after a result that says the call was not run."""
+    served = Served()
+    async with served.host:
+        first = await served.say("hello")
+        call = AgentCall("b", "wait", key="w", conversation=first.conversation)
+        sent = await served.transport.send(call)
+        await asyncio.sleep(0.05)
+        await served.transport.cancel(call, sent.task_id)
+        cancelled = await served.transport.fetch(call, sent.task_id)
+        after = await served.say("again", first.conversation)
+        messages = await served.messages(first.conversation)
+    assert cancelled.status == "canceled"
+    assert after.text == "seen: hello | wait | again"
+    assert [m.type for m in messages] == ["human", "ai", "human", "ai", "tool", "human", "ai"]
+    assert messages[4].tool_call_id == "w1" and "was not run" in messages[4].content
+
+
+async def test_a_conversation_expires_and_its_thread_goes():
+    served = Served(idle_s=0.1, delete_finished=True)
+    async with served.host:
+        first = await served.say("hello")
+        assert served.threads() == {served.thread(first.conversation)}  # kept, though finished
+        for _ in range(100):
+            if not served.store.keys():
+                break
+            await asyncio.sleep(0.05)
+        late = await served.say("hi", first.conversation)
+    assert served.store.keys() == []
+    assert late.status == "lost"
+    assert served.conversations.stats()["expired"] == 1
+
+
+async def test_forget_deletes_the_conversations_thread():
+    served = Served(idle_s=math.inf)
+    async with served.host:
+        first = await served.say("hello")
+        await served.runner.forget("b", first.conversation)
+    assert served.store.keys() == []
+
+
+async def test_a_turn_input_is_the_graphs_input():
+    served = Served()
+    served.transport.input = lambda call: {"messages": [HumanMessage(call.message.upper())]}
+    async with served.host:
+        out = await served.say("hello")
+    assert out.text == "seen: HELLO"

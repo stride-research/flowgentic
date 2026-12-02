@@ -42,6 +42,12 @@ network. A transport across processes, such as A2A's, is an extra's.
 A called run learns of the call that started it from ``Incoming``: the code
 that serves calls submits the run to its host in ``Incoming.context()``, and
 the run's own calls read it with ``incoming()``.
+
+A call may go on with a conversation (``AgentCall.conversation``): its callee
+then goes on from where the conversation's last message left it, as its
+reply's ``conversation`` names it. An agent tool made with
+``conversations=True`` lets the model name one. See
+``flowgentic.tools.conversations``.
 """
 
 from __future__ import annotations
@@ -61,6 +67,12 @@ from opentelemetry import context as otel_context
 from opentelemetry import propagate
 from pydantic import BaseModel, Field
 
+from flowgentic.tools.conversations import (
+	ConversationRefused,
+	Conversations,
+	Turn,
+)
+
 if TYPE_CHECKING:
 	from flowgentic.tools import TaskInfo
 
@@ -71,6 +83,7 @@ __all__ = [
 	"AgentReply",
 	"AgentTool",
 	"AgentTransport",
+	"ConversationArgs",
 	"InProcessAgents",
 	"Incoming",
 	"agent_tool",
@@ -117,12 +130,15 @@ class AgentReply:
 	``failed``; one with no time left to send it, ``timeout``.
 
 	``task_id``: the callee's task, once it has one. ``data``: the transport's
-	own parts of the reply, if any."""
+	own parts of the reply, if any. ``conversation``: the conversation the
+	call went on with, or started, when the callee's side keeps
+	conversations: a caller sends it with its next message to go on."""
 
 	status: ReplyStatus
 	text: str = ""
 	task_id: str | None = None
 	data: Any = None
+	conversation: str | None = None
 
 	def __post_init__(self) -> None:
 		if self.status not in STATUSES:
@@ -152,8 +168,8 @@ class AgentCall:
 	an agent that no call started. ``deadline_s``: the
 	seconds the call had left when the runtime built it, or ``None`` for no
 	deadline. ``trace``: the trace context of the call's ``execute_tool`` span,
-	a W3C carrier. ``conversation``: the conversation the message continues,
-	or ``None`` for a new one."""
+	a W3C carrier. ``conversation``: the conversation the message goes on
+	with, as a reply named it, or ``None`` for a new one."""
 
 	agent_id: str
 	message: str
@@ -215,6 +231,12 @@ class AgentTransport(Protocol):
 
 
 DESCRIPTION = "Send a message to another agent by its id; returns its reply."
+CONVERSING = (
+	"Send a message to another agent by its id; returns its reply and the "
+	"conversation it belongs to. Leave conversation out to start a new "
+	"conversation; to go on with one, as to answer the agent's question, give "
+	"the conversation its reply named."
+)
 
 
 class AgentArgs(BaseModel):
@@ -222,6 +244,16 @@ class AgentArgs(BaseModel):
 
 	agent_id: str = Field(description="The id of the agent to send the message to.")
 	message: str = Field(description="The message to send.")
+
+
+class ConversationArgs(AgentArgs):
+	"""The arguments of a call that may go on with a conversation."""
+
+	conversation: str | None = Field(
+		default=None,
+		description="The conversation to go on with, as the agent's last reply "
+		"named it; leave it out to start a new one.",
+	)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +272,11 @@ class AgentTool:
 	application's own can narrow them, such as to the agents it may call.
 	``output(reply)``: what the model reads of a completed reply, its text by
 	default. Any other reply reaches the model as the call's failure, with its
-	status and text."""
+	status and text. ``conversations``: whether the model may go on with a
+	conversation: its arguments then take an optional ``conversation``
+	(``ConversationArgs``), and what it reads of a reply names the reply's
+	conversation, after the text, so that it can answer a question the callee
+	asked (``input_required``) in the same conversation."""
 
 	name: str = "call_agent"
 	description: str = DESCRIPTION
@@ -248,6 +284,7 @@ class AgentTool:
 	deadline_s: float | None = None
 	args_schema: Any = AgentArgs
 	output: Callable[[AgentReply], Any] | None = None
+	conversations: bool = False
 
 	def __post_init__(self) -> None:
 		if self.deadline_s is not None and not self.deadline_s > 0:
@@ -266,12 +303,26 @@ class AgentTool:
 		"""What the model reads of ``reply``, and whether it is the call's
 		result (``True``) or its failure. ``output`` may raise, as for a
 		task tool: the model then reads its error."""
+		note = ""
+		if self.conversations and reply.conversation is not None:
+			note = f"\n(conversation: {reply.conversation})"
 		if reply.ok:
-			return True, reply.text if self.output is None else self.output(reply)
+			if self.output is not None:
+				return True, self.output(reply)
+			return True, reply.text + note
 		said = f": {reply.text}" if reply.text else ""
 		if reply.status == "input_required":
-			return False, f"{self.name}: the agent asks for input{said}"[:500]
-		return False, f"{self.name} failed: {reply.status}{said}"[:500]
+			if note:
+				note = (
+					f"\n(conversation: {reply.conversation}; answer in this "
+					"conversation)"
+				)
+			return False, f"{self.name}: the agent asks for input{said}"[
+				: 500 - len(note)
+			] + note
+		return False, f"{self.name} failed: {reply.status}{said}"[
+			: 500 - len(note)
+		] + note
 
 
 def agent_tool(
@@ -282,16 +333,18 @@ def agent_tool(
 	deadline_s: float | None = None,
 	args_schema: Any = None,
 	output: Callable[[AgentReply], Any] | None = None,
+	conversations: bool = False,
 ) -> AgentTool:
 	"""Declare a tool that calls other agents. See ``AgentTool`` for the
 	options."""
 	return AgentTool(
 		name=name,
-		description=description or DESCRIPTION,
+		description=description or (CONVERSING if conversations else DESCRIPTION),
 		suspend=suspend,
 		deadline_s=deadline_s,
-		args_schema=args_schema or AgentArgs,
+		args_schema=args_schema or (ConversationArgs if conversations else AgentArgs),
 		output=output,
+		conversations=conversations,
 	)
 
 
@@ -475,13 +528,20 @@ def output_text(output: Any) -> str:
 
 
 class _Task:
-	__slots__ = ("came", "future", "key", "reply")
+	__slots__ = ("came", "conversation", "future", "key", "reply")
 
-	def __init__(self, key: str, future: asyncio.Future, came: Incoming) -> None:
+	def __init__(
+		self,
+		key: str,
+		future: asyncio.Future,
+		came: Incoming,
+		conversation: tuple[str, str] | None = None,
+	) -> None:
 		self.key = key
 		self.future: asyncio.Future | None = future
 		self.came: Incoming | None = came
 		self.reply: AgentReply | None = None
+		self.conversation = conversation  # the callee's id and the conversation's
 
 
 class InProcessAgents:
@@ -521,7 +581,17 @@ class InProcessAgents:
 	The transport keeps the replies of the last ``retained`` ended tasks, as
 	an endpoint keeps finished tasks; an older one is ``lost``. A run is not
 	cancelled at its deadline here: its caller cancels it when it gives the
-	call up."""
+	call up.
+
+	``conversations``: a ``Conversations`` registry, made with the host's
+	runner, to keep conversations (see ``flowgentic.tools.conversations``).
+	Each call is then a turn of its conversation: a new one when the call
+	names none. The run's input is a ``Turn``, which carries what ``input``
+	makes of the call; the reply names the conversation. A second message to
+	a conversation whose turn is running is ``busy``, as is a new
+	conversation past the registry's bound; one that names a conversation
+	the registry does not keep is ``lost``. Without a registry, a call that
+	names a conversation is ``rejected``."""
 
 	def __init__(
 		self,
@@ -532,12 +602,23 @@ class InProcessAgents:
 		input: Callable[[AgentCall], Any] | None = None,
 		text: Callable[[Any], str] | None = None,
 		retained: int = 10_000,
+		conversations: Conversations | None = None,
 	) -> None:
 		if retained < 1:
 			raise ValueError("retained must be at least 1")
 		groups = getattr(host, "groups", None)
 		if group is not None and groups is not None and group not in groups:
 			raise ValueError(f"the host has no group {group!r}")
+		runner = getattr(host, "runner", None)
+		if (
+			conversations is not None
+			and runner is not None
+			and runner is not conversations.runner
+		):
+			raise ValueError(
+				"the conversations' runner is not the host's: make the registry "
+				"with the runner that runs the called agents"
+			)
 		from flowgentic.host import Agent, QueueFull
 
 		self._agent, self._queue_full = Agent, QueueFull
@@ -547,6 +628,7 @@ class InProcessAgents:
 		self.input = input
 		self.text = text or output_text
 		self.retained = retained
+		self.conversations = conversations
 		self._tasks: dict[str, _Task] = {}
 		self._by_key: dict[str, str] = {}
 		self._ended: OrderedDict[str, None] = OrderedDict()
@@ -563,24 +645,65 @@ class InProcessAgents:
 			return AgentReply(
 				"rejected", f"agent {call.agent_id!r} cannot be called here"
 			)
-		task_id = uuid.uuid4().hex
 		message = call.message if self.input is None else self.input(call)
+		conversation: tuple[str, str] | None = None
+		if self.conversations is None:
+			if call.conversation is not None:
+				return AgentReply(
+					"rejected",
+					"this side keeps no conversations: leave the conversation out",
+					conversation=call.conversation,
+				)
+		else:
+			if self.host.runner is not self.conversations.runner:
+				return AgentReply(
+					"rejected",
+					"the conversations' runner is not the host's",
+					conversation=call.conversation,
+				)
+			try:
+				named = await self.conversations.begin(call.agent_id, call.conversation)
+			except ConversationRefused as exc:
+				# A send of the same key that got in first, meanwhile, holds
+				# the conversation: this is that call again.
+				task_id = self._by_key.get(call.key)
+				if task_id is not None:
+					self.repeats += 1
+					return self._now(task_id)
+				return AgentReply(exc.status, exc.text, conversation=call.conversation)
+			conversation = (call.agent_id, named)
+			task_id = self._by_key.get(call.key)
+			if task_id is not None:  # the same key got in while begin waited
+				self.conversations.release(*conversation)
+				self.repeats += 1
+				return self._now(task_id)
+			message = Turn(
+				call.agent_id,
+				named,
+				call.message,
+				None if self.input is None else message,
+			)
+		task_id = uuid.uuid4().hex
 		agent = self._agent(f"{call.agent_id}:{task_id}", message)
 		came = Incoming.of(call)
 		kwargs = {} if self.group is None else {"group": self.group}
+		named = None if conversation is None else conversation[1]
 		try:
 			future = came.context().run(self.host.submit, agent, **kwargs)
-		except self._queue_full as exc:
-			return AgentReply("busy", str(exc))
-		except RuntimeError as exc:  # not running, or stopping
-			return AgentReply("lost", str(exc))
-		except ValueError as exc:  # the host has no such group
-			return AgentReply("rejected", str(exc))
+		except (self._queue_full, RuntimeError, ValueError) as exc:
+			if conversation is not None:
+				self.conversations.release(*conversation)
+			if isinstance(exc, self._queue_full):
+				return AgentReply("busy", str(exc), conversation=named)
+			if isinstance(exc, RuntimeError):  # not running, or stopping
+				return AgentReply("lost", str(exc), conversation=named)
+			# the host has no such group
+			return AgentReply("rejected", str(exc), conversation=named)
 		self.sent += 1
-		self._tasks[task_id] = _Task(call.key, future, came)
+		self._tasks[task_id] = _Task(call.key, future, came, conversation)
 		self._by_key[call.key] = task_id
 		future.add_done_callback(partial(self._ended_run, task_id))
-		return AgentReply("working", task_id=task_id)
+		return AgentReply("working", task_id=task_id, conversation=named)
 
 	async def fetch(self, call: AgentCall, task_id: str) -> AgentReply:
 		task = self._tasks.get(task_id)
@@ -606,8 +729,12 @@ class InProcessAgents:
 		if task.reply is not None:
 			return task.reply
 		if task.future.done():
-			return self._reply(task_id, task.future)
-		return AgentReply("working", task_id=task_id)
+			return self._reply(task_id, task.future, task.conversation)
+		return AgentReply(
+			"working",
+			task_id=task_id,
+			conversation=None if task.conversation is None else task.conversation[1],
+		)
 
 	@staticmethod
 	def _lost(task_id: str) -> AgentReply:
@@ -617,8 +744,16 @@ class InProcessAgents:
 		task = self._tasks.get(task_id)
 		if task is None:
 			return
-		task.reply = self._reply(task_id, future)
+		task.reply = self._reply(task_id, future, task.conversation)
 		task.future = task.came = None  # keeps the reply, not the run's output
+		if task.conversation is not None and self.conversations is not None:
+			# The runner saved the turn's state if the run ended done or
+			# interrupted.
+			kept = not future.cancelled() and future.result()[0].status in (
+				"done",
+				"interrupted",
+			)
+			self.conversations.end(*task.conversation, kept=kept)
 		self._ended[task_id] = None
 		while len(self._ended) > self.retained:
 			old, _ = self._ended.popitem(last=False)
@@ -626,25 +761,30 @@ class InProcessAgents:
 			if gone is not None and self._by_key.get(gone.key) == old:
 				del self._by_key[gone.key]
 
-	def _reply(self, task_id: str, future: asyncio.Future) -> AgentReply:
+	def _reply(
+		self,
+		task_id: str,
+		future: asyncio.Future,
+		conversation: tuple[str, str] | None = None,
+	) -> AgentReply:
+		named = None if conversation is None else conversation[1]
+		reply = partial(AgentReply, task_id=task_id, conversation=named)
 		if future.cancelled():
-			return AgentReply("canceled", task_id=task_id)
+			return reply("canceled")
 		result, output = future.result()
 		if result.status == "done":
 			try:
 				text = self.text(output)
 			except Exception as exc:  # the callee's answer, unreadable
-				return AgentReply(
-					"failed", f"reply unreadable: {type(exc).__name__}: {exc}", task_id
-				)
-			return AgentReply("completed", text, task_id)
+				return reply("failed", f"reply unreadable: {type(exc).__name__}: {exc}")
+			return reply("completed", text)
 		if result.status == "interrupted":
 			values = [getattr(i, "value", i) for i in result.interrupts]
 			question = " | ".join(v if isinstance(v, str) else repr(v) for v in values)
-			return AgentReply("input_required", question, task_id)
+			return reply("input_required", question)
 		if result.status == "cancelled":
-			return AgentReply("canceled", task_id=task_id)
-		return AgentReply("failed", result.error or result.status, task_id)
+			return reply("canceled")
+		return reply("failed", result.error or result.status)
 
 	def stats(self) -> dict:
 		"""Runs submitted, calls sent again with a key already sent, runs

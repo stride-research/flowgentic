@@ -149,7 +149,8 @@ on a laptop.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
-  that call has no result. Nothing stays in the store.
+  that call has no result. Nothing stays in the store, but in a
+  [conversation](#conversations), whose next message is the answer.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
 `messages`, `structured_response` (or `None`) and `model_calls`. An agent's
@@ -212,6 +213,34 @@ the agent (`current_agent()`, or the run's `thread_id`), and passes them with
 the call, as `FleetChatModel`'s `ainvoke(messages, reserve=budget, **kwargs)`
 or the fleet's `ainvoke(agent, messages, **kwargs)`.
 
+## Conversations
+
+A called agent whose transport keeps [conversations](tools.md#conversations)
+runs each message as a turn of its conversation: its input is a `Turn`. The
+loop reads the conversation's messages from its store, under
+`conversation_key(agent, conversation)` (`conversation_prefix`,
+`conversation/` by default, then the agent's id and the conversation's), with
+one get. With none saved, it starts from the message, as from any input;
+otherwise the message follows the saved history as a user message. When the
+turn ends, finished or interrupted, the loop puts the history back with one
+put, before the run ends. A turn that suspends saves its own state between,
+under its run's id, as any agent does.
+
+- **An answer resumes the step.** If the last turn ended on an `Interrupt`,
+  the message is the answer: it becomes the result of the tool call that
+  raised it, and the turn goes on from there, with that turn's count of model
+  calls. The reply's other calls with no result are made again under the
+  keys of the run that made them, so a task or a call to another agent still
+  running is found, not run again. A call that asked too asks again.
+- **A failed or cancelled turn saves nothing.** The next message goes on from
+  the last turn that ended, without the failed message. A next turn waits for
+  a cancelled turn's run to end, and for a put it left on its way.
+- **The limit counts per message.** `max_model_calls` counts the calls of one
+  message's turn, an answer's included, not of the whole conversation. `trim`
+  bounds what a conversation saves.
+- `forget(agent, conversation)` deletes a conversation's state; the
+  transport's registry calls it when a conversation expires.
+
 ## LangChain, through its adapter
 
 The loop runs no LangChain code of its own. With the `langgraph` extra,
@@ -263,7 +292,8 @@ suspension is the host's `flowgentic.agent.suspend` event; see
 | Tool errors | always returned to the model | as the graph's `ToolNode` handles them |
 | Structured answers | `response_format` | the graph's own |
 | Each model call's arguments | `model_kwargs`, a dict or a function | the graph's model node |
-| Human in the loop | an interrupt ends the agent | an interrupted agent can resume |
+| Human in the loop | an interrupt ends the agent; in a conversation, the next message answers it | an interrupted agent can resume; in a conversation, the next message does |
+| A conversation's state | its messages, one get and one put a message | its thread in the checkpointer |
 | Streaming, middleware, subgraphs | no | LangGraph's |
 
 Two differences an application that moves from `GraphRunner` to the loop may

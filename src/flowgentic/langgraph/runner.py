@@ -37,6 +37,26 @@ that value back with ``saved_interrupt(key)``, from the checkpoint the run
 resumes, and fetches the reply by task id rather than send the message again.
 The checkpoint is read once per resumed run, and only if a tool asks.
 
+**Conversations.** An agent whose input is a ``Turn``
+(``flowgentic.tools.conversations``), as a transport that keeps conversations
+gives a called run, runs one message of a conversation on the thread
+``conversation_thread(agent, conversation)``, which the graph's checkpointer
+keeps between messages: LangGraph's own state for a thread is the
+conversation's. If the thread's last turn stopped on a foreign interrupt, as
+``interrupt()`` in a tool that asks a question, the message is the answer:
+the run resumes with ``Command(resume=...)``, so that ``interrupt()`` returns
+it in the tool that asked, as LangGraph's human-in-the-loop does. Any other
+message is the run's input: the turn's ``input``, or the text as a user
+message in ``messages``. A turn that failed, or was cancelled while
+suspended, leaves its thread as LangGraph saved it, its message included: the
+next message goes on from there, and each tool call in ``messages`` left
+with no result gets one that says it was not run, as the agent loop gives an
+input history, for a model server refuses a call with no result. (The agent
+loop, which saves a conversation only when a turn ends, drops a failed
+turn's message instead.) ``delete_finished`` leaves a conversation's thread,
+and ``forget(agent, conversation)`` deletes it. The graph needs a
+checkpointer.
+
 A run that stops at a task tool's interrupt is freed when it stops. The
 interrupt is an exception, and the frames it passed through in LangChain and
 LangGraph keep it, or its traceback, in their locals: reference cycles that
@@ -64,6 +84,7 @@ from langgraph.types import Command, Send
 
 from flowgentic import _agents
 from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
+from flowgentic.tools.conversations import Turn, TurnOrder, conversation_key
 
 try:  # LangGraph's limit for a run whose config sets none
 	from langgraph._internal._config import DEFAULT_RECURSION_LIMIT as _DEFAULT_LIMIT
@@ -163,7 +184,11 @@ class GraphRunner:
 	thread's state (``graph.get_state`` finds it empty), and an agent id run
 	again, as a conversation continued, starts a fresh thread. A thread that
 	cannot be deleted is logged, and the agent still finishes;
-	``delete_failures`` counts them.
+	``delete_failures`` counts them. A conversation's thread is never deleted
+	when its turn finishes: ``forget`` deletes it.
+
+	``conversation_prefix``: the start of conversations' thread ids
+	(``conversation_thread``).
 	"""
 
 	def __init__(
@@ -173,6 +198,7 @@ class GraphRunner:
 		config: dict | None = None,
 		durability: Durability = "exit",
 		delete_finished: bool = False,
+		conversation_prefix: str = "conversation/",
 	) -> None:
 		if getattr(graph, "interrupt_before_nodes", None) or getattr(
 			graph, "interrupt_after_nodes", None
@@ -187,18 +213,32 @@ class GraphRunner:
 		self.config = dict(config or {})
 		self.durability = durability
 		self.delete_finished = delete_finished
+		self.conversation_prefix = conversation_prefix
+		self._turns = TurnOrder()
 		self.delete_failures = 0
 		self._cannot_delete = False
 		# Resumes per suspended agent, each in a cell of its own, so that a
 		# count dropped and made again for the same id is not dropped twice.
 		self._resumes: dict[str, list[int]] = {}
 
+	def conversation_thread(self, agent_id: str, conversation: str) -> str:
+		"""The thread id of a conversation: ``conversation_prefix``, the agent's
+		id and the conversation's, with ``/`` between them, and each ``/`` or
+		``%`` in them written ``%2F`` or ``%25``."""
+		return conversation_key(self.conversation_prefix, agent_id, conversation)
+
 	def _config(self, agent: Agent) -> dict:
 		config = {**self.config, **(agent.config or {})}
+		turn = agent.input
+		thread = (
+			self.conversation_thread(turn.agent_id, turn.conversation)
+			if isinstance(turn, Turn)
+			else agent.id
+		)
 		configurable = {
 			**self.config.get("configurable", {}),
 			**((agent.config or {}).get("configurable", {})),
-			"thread_id": agent.id,
+			"thread_id": thread,
 		}
 		config["configurable"] = configurable
 		return config
@@ -211,7 +251,45 @@ class GraphRunner:
 
 	async def start(self, agent: Agent) -> Step:
 		self._resumes.pop(agent.id, None)
-		return await self._run(agent.input, agent, self._config(agent))
+		config = self._config(agent)
+		if isinstance(agent.input, Turn):
+			# A cancelled turn of the conversation ends its run first.
+			await self._turns.enter(config["configurable"]["thread_id"], agent.id)
+			value = await self._turn(agent.input, config)
+			return await self._run(value, agent, config)
+		return await self._run(agent.input, agent, config)
+
+	async def _turn(self, turn: Turn, config: dict) -> Any:
+		"""What a conversation's next message runs with: the answer to the
+		question its last turn asked, or the message as input, after results
+		for the calls a turn left mid-way did not answer."""
+		if self._saver() is None:
+			raise RuntimeError(
+				"a conversation keeps its state in the graph's checkpointer: compile "
+				"the graph with one"
+			)
+		state = await self.graph.aget_state(config)
+		asking = [i for i in state.interrupts if _foreign(i)]
+		if asking:
+			# The first question only: the tools that asked the others ask
+			# again.
+			return Command(resume={asking[0].id: turn.message})
+		value = turn.input
+		if value is None:
+			value = {"messages": [("user", turn.message)]}
+		if state.next:  # a turn left mid-way: it failed, or was cancelled
+			value = _closed(state.values, value)
+		return value
+
+	def _saver(self) -> BaseCheckpointSaver | None:
+		saver = getattr(self.graph, "checkpointer", None)
+		return saver if isinstance(saver, BaseCheckpointSaver) else None
+
+	async def forget(self, agent_id: str, conversation: str) -> None:
+		"""Delete a conversation's thread from the graph's checkpointer."""
+		saver = self._saver()
+		if saver is not None:
+			await saver.adelete_thread(self.conversation_thread(agent_id, conversation))
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		config = self._config(agent)
@@ -264,7 +342,11 @@ class GraphRunner:
 		step = _step(out)
 		if not isinstance(step, Suspended):
 			self._resumes.pop(agent.id, None)
-		if isinstance(step, Finished) and self.delete_finished:
+		if (
+			isinstance(step, Finished)
+			and self.delete_finished
+			and not isinstance(agent.input, Turn)
+		):
 			await self._delete(agent.id)
 		return step
 
@@ -294,6 +376,40 @@ class GraphRunner:
 				exc,
 				exc_info=self.delete_failures == 1,
 			)
+
+
+def _foreign(interrupt: Any) -> bool:
+	"""Whether an interrupt is not a Flowgentic task's: a question, as from
+	``interrupt()`` in a tool."""
+	value = getattr(interrupt, "value", None)
+	return not (isinstance(value, dict) and PENDING_KEY in value)
+
+
+# What the model reads of a call a turn left with no result, as the agent loop
+# words it.
+NOT_RUN = "Error: this call was not run: the conversation went on without its result."
+
+
+def _closed(values: Any, value: Any) -> Any:
+	"""``value``, a graph's input, with a result first for each tool call in
+	the thread's ``messages`` that has none, so that the conversation can go
+	on. An input without ``messages`` is left as it is."""
+	messages = values.get("messages") if isinstance(values, dict) else None
+	if not messages or not (isinstance(value, dict) and "messages" in value):
+		return value
+	answered = {getattr(m, "tool_call_id", None) for m in messages}
+	unanswered = [
+		c["id"]
+		for m in messages
+		for c in getattr(m, "tool_calls", None) or ()
+		if c.get("id") not in answered
+	]
+	if not unanswered:
+		return value
+	from langchain_core.messages import ToolMessage
+
+	results = [ToolMessage(NOT_RUN, tool_call_id=i, status="error") for i in unanswered]
+	return {**value, "messages": [*results, *value["messages"]]}
 
 
 def _step(out: Any) -> Step:

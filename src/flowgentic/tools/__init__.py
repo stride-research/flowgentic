@@ -69,11 +69,18 @@ from flowgentic.tools.agents import (
 	AgentReply,
 	AgentTool,
 	AgentTransport,
+	ConversationArgs,
 	Incoming,
 	InProcessAgents,
 	_incoming,
 	agent_tool,
 	incoming,
+)
+from flowgentic.tools.conversations import (
+	ConversationRefused,
+	ConversationRunner,
+	Conversations,
+	Turn,
 )
 
 __all__ = [
@@ -83,6 +90,10 @@ __all__ = [
 	"AgentReply",
 	"AgentTool",
 	"AgentTransport",
+	"ConversationArgs",
+	"ConversationRefused",
+	"ConversationRunner",
+	"Conversations",
 	"Immediate",
 	"InProcessAgents",
 	"Incoming",
@@ -94,6 +105,7 @@ __all__ = [
 	"TaskTool",
 	"ToolRuntime",
 	"ToolSetupError",
+	"Turn",
 	"agent_tool",
 	"incoming",
 	"mcp_tool",
@@ -219,6 +231,19 @@ def _over(fields: dict[str, Any], placed: Mapping[str, Any]) -> dict[str, Any]:
 			**specific,
 		}
 	return out
+
+
+def _adopt(key: str, job: asyncio.Future) -> None:
+	"""A running task or call found by its key, made by another run of the
+	agent, as the run of a conversation's answer finds those of the run that
+	asked: register it for the current agent too, so that it can suspend on
+	it (``register_pending``)."""
+	if (
+		not job.done()
+		and _agents.current_agent() is not None
+		and _agents.registered(key) is None
+	):
+		_agents.register_pending(key, job)
 
 
 def _key_part(value: str) -> str:
@@ -709,6 +734,7 @@ class ToolRuntime:
 			job = _agents.registered(key)
 		if job is not None:
 			self.repeats += 1
+			_adopt(key, job)
 			return job
 		t_submit = time.time()
 		if self.session is None and self.engine is None:
@@ -1278,7 +1304,8 @@ class ToolRuntime:
 
 		The call's hop count and deadline come from the call that started the
 		current run, if one did (``incoming()``), read here, in the caller's
-		context."""
+		context. With a tool made with ``conversations=True``, the arguments'
+		``conversation``, if any, is the conversation the call goes on with."""
 		key = self.key(agent_id, call_id, scope)
 		job = self._jobs.get(key)
 		if job is None:
@@ -1293,6 +1320,7 @@ class ToolRuntime:
 			job = _agents.registered(key)
 		if job is not None:
 			self.agent_repeats += 1
+			_adopt(key, job)
 			return job
 		if self.agents is None:
 			raise ToolSetupError(
@@ -1306,6 +1334,10 @@ class ToolRuntime:
 				f"agent tool {tool.name}: a call names an agent_id and a message, "
 				f"not {sorted(args)}"
 			) from exc
+		# A tool that lets the model go on with a conversation: the one named,
+		# or a new one.
+		conversation = args.get("conversation") if tool.conversations else None
+		conversation = str(conversation) if conversation else None
 		t_submit = time.time()
 		self._loop = asyncio.get_running_loop()
 		came = _incoming.get()
@@ -1321,7 +1353,11 @@ class ToolRuntime:
 			call_id=call_id,
 			tool=tool.name,
 			args=dict(args),
-			kwargs={"agent_id": callee, "message": message},
+			kwargs={
+				"agent_id": callee,
+				"message": message,
+				**({} if conversation is None else {"conversation": conversation}),
+			},
 		)
 		committed = _agents.reply_time(agent_id, call_id)
 		self._sent[key] = self._loop.create_future()
@@ -1463,6 +1499,7 @@ class ToolRuntime:
 											else max(0.0, end - loop.time())
 										),
 										trace=_telemetry.inject_context(),
+										conversation=info.kwargs.get("conversation"),
 									)
 									reply = await self._exchange(call, sent, came)
 								finally:

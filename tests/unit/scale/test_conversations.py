@@ -1,0 +1,517 @@
+"""Conversations: a called agent that goes on from one message to the next, on
+Flowgentic's loop, with the in-process transport: state per conversation,
+answers that resume the step, expiry, the bound, and one message at a time."""
+
+import asyncio
+import math
+
+import pytest
+from _basics import ScriptedTransport, reply, until
+
+from flowgentic.host import Agent, AgentHost, Stagger
+from flowgentic.loop import Interrupt, LoopRunner
+from flowgentic.store import MemoryStore
+from flowgentic.tools import (
+    AgentCall,
+    AgentReply,
+    ConversationRefused,
+    Conversations,
+    InProcessAgents,
+    ToolRuntime,
+    Turn,
+    agent_tool,
+)
+
+SERVE = Stagger(batch=1_000, interval_s=0.0)
+
+
+class Watched(MemoryStore):
+    """A store that records the most conversation states it held at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.most = 0
+
+    def put(self, key, value):
+        super().put(key, value)
+        self.most = max(self.most, len(self.conversations()))
+
+    def conversations(self):
+        return sorted(k for k in self.keys() if k.startswith("conversation/"))
+
+
+def users(messages):
+    return [m["content"] for m in messages if m["role"] == "user"]
+
+
+def echo(messages):
+    """Answers with every user message it has seen in its conversation."""
+    return reply("seen: " + " | ".join(users(messages)))
+
+
+def ask(question: str) -> str:
+    """Ask the caller a question."""
+    raise Interrupt(question)
+
+
+def asks_first(messages):
+    """Asks for a size, then answers with the tool's result."""
+    last = messages[-1]
+    if last["role"] == "tool":
+        return reply(f"made it {last['content']}")
+    return reply(calls=[("q1", "ask", {"question": "which size?"})])
+
+
+def failing(messages):
+    if users(messages)[-1] == "boom":
+        raise RuntimeError("the model is down")
+    return echo(messages)
+
+
+class Served:
+    """A serving host whose called agents keep conversations. With ``call``, an
+    agent tool, they call one another through the same transport."""
+
+    def __init__(self, script=echo, *, idle_s=60.0, max_saved=100, latency_s=0.0, tools=(), call=None, model=None):
+        self.model = model or ScriptedTransport(script, latency_s=latency_s)
+        self.store = Watched()
+        self.host = AgentHost(None, stagger=SERVE)
+        self.transport = InProcessAgents(self.host)
+        self.runtime = None if call is None else ToolRuntime(agents=self.transport)
+        tools = [*tools, *([] if call is None else [call])]
+        self.runner = LoopRunner(self.model, tools, runtime=self.runtime, store=self.store)
+        self.host.runner = self.runner
+        self.conversations = Conversations(self.runner, idle_s=idle_s, max_saved=max_saved)
+        self.transport.conversations = self.conversations
+        self.keys = iter(range(1_000_000))
+
+    async def say(self, message, conversation=None, agent="b"):
+        """One message to ``agent``, to its reply."""
+        call = AgentCall(agent, message, key=f"k{next(self.keys)}", conversation=conversation)
+        sent = await self.transport.send(call)
+        if sent.ended:
+            return sent
+        return await self.transport.fetch(call, sent.task_id)
+
+
+# --- state per conversation --------------------------------------------------------
+
+
+async def test_two_messages_in_one_conversation_share_state():
+    served = Served()
+    async with served.host:
+        first = await served.say("hello")
+        second = await served.say("again", first.conversation)
+
+    assert first.status == second.status == "completed"
+    assert first.text == "seen: hello"
+    assert second.text == "seen: hello | again"
+    assert first.conversation is not None and second.conversation == first.conversation
+    assert first.task_id != second.task_id  # a run per message
+    # The second message's model call saw the whole conversation.
+    sent = served.model.calls[1][0]
+    assert [m["role"] for m in sent] == ["user", "assistant", "user"]
+    assert served.store.conversations() == [f"conversation/b/{first.conversation}"]
+    assert sorted(served.store.keys()) == served.store.conversations()  # no suspension state left
+    stats = served.conversations.stats()
+    assert stats["started"] == 1 and stats["turns"] == 2 and stats["kept"] == 1
+
+
+async def test_two_conversations_are_kept_apart():
+    served = Served()
+    async with served.host:
+        a1 = await served.say("one")
+        b1 = await served.say("two")
+        other = await served.say("three", agent="c")
+        a2 = await served.say("four", a1.conversation)
+        b2 = await served.say("five", b1.conversation)
+
+    assert len({a1.conversation, b1.conversation, other.conversation}) == 3
+    assert a2.text == "seen: one | four"
+    assert b2.text == "seen: two | five"
+    assert other.text == "seen: three"
+    assert len(served.store.conversations()) == 3
+    assert f"conversation/c/{other.conversation}" in served.store.conversations()
+
+
+async def test_a_message_naming_a_conversation_not_kept_is_lost():
+    served = Served()
+    async with served.host:
+        out = await served.say("hello", "never-started")
+    assert out == AgentReply("lost", out.text, conversation="never-started")
+    assert "not kept here" in out.text
+    assert served.model.calls == [] and served.transport.stats()["sent"] == 0
+
+
+async def test_without_a_registry_a_conversation_is_rejected():
+    host = AgentHost(LoopRunner(ScriptedTransport(echo)), stagger=SERVE)
+    transport = InProcessAgents(host)
+    async with host:
+        sent = await transport.send(AgentCall("b", "hi", key="k", conversation="c1"))
+        fresh = await transport.send(AgentCall("b", "hi", key="k2"))
+        done = await transport.fetch(AgentCall("b", "hi", key="k2"), fresh.task_id)
+    assert sent.status == "rejected" and sent.conversation == "c1"
+    assert done.ok and done.conversation is None  # as before: no conversations
+
+
+async def test_a_failed_turn_leaves_the_conversation_as_it_was():
+    """A turn that fails saves nothing: the next message goes on from the last
+    turn that ended. A first turn that fails leaves no conversation."""
+    served = Served(failing)
+    async with served.host:
+        first = await served.say("hello")
+        failed = await served.say("boom", first.conversation)
+        after = await served.say("again", first.conversation)
+        lone = await served.say("boom")
+        gone = await served.say("hi", lone.conversation)
+        await until(lambda: served.conversations.stats()["kept"] == 1)
+
+    assert failed.status == "failed" and "model is down" in failed.text
+    assert failed.conversation == first.conversation
+    assert after.text == "seen: hello | again"  # "boom" was never kept
+    assert lone.status == "failed" and gone.status == "lost"
+    assert served.store.conversations() == [f"conversation/b/{first.conversation}"]
+
+
+# --- an answer resumes the step ----------------------------------------------------
+
+
+async def test_an_answer_resumes_the_step_as_the_tool_calls_result():
+    served = Served(asks_first, tools=[ask])
+    async with served.host:
+        asked = await served.say("make me a shirt")
+        saved = served.store.get(f"conversation/b/{asked.conversation}")
+        answered = await served.say("large", asked.conversation)
+        again = await served.say("thanks", asked.conversation)
+
+    assert asked.status == "input_required" and asked.text == "which size?"
+    assert saved["asking"] == ["q1"] and saved["model_calls"] == 1
+    assert answered == AgentReply("completed", "made it large", answered.task_id, conversation=asked.conversation)
+    # The answer went to the model as the result of the call that asked, not
+    # as a user message.
+    sent = served.model.calls[1][0]
+    assert [m["role"] for m in sent] == ["user", "assistant", "tool"]
+    assert sent[-1] == {"role": "tool", "tool_call_id": "q1", "content": "large"}
+    # The next message is a new user message again, and this agent asks again.
+    assert [m["role"] for m in served.model.calls[2][0]][-1] == "user"
+    assert again.status == "input_required"
+    assert served.runner.stats()["interrupts"] == 2
+
+
+async def test_a_caller_answers_a_question_in_the_same_conversation():
+    """A caller whose tool lets its model name a conversation reads the
+    question and the conversation, and answers in it."""
+    served = Served(asks_first, tools=[ask])
+    seen = []
+
+    def caller(messages):
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        seen.append(results)
+        if not results:
+            return reply(calls=[("c1", "call_agent", {"agent_id": "b", "message": "a shirt"})])
+        if len(results) == 1:
+            conversation = results[0].rsplit("conversation: ", 1)[1].split(";")[0]
+            return reply(calls=[("c2", "call_agent", {"agent_id": "b", "message": "large", "conversation": conversation})])
+        return reply(results[-1].split("\n")[0])
+
+    runtime = ToolRuntime(agents=served.transport)
+    runner = LoopRunner(ScriptedTransport(caller), [agent_tool(conversations=True)], runtime=runtime)
+    outputs = {}
+    async with served.host:
+        report = await AgentHost(runner, on_done=lambda r, out: outputs.__setitem__(r.id, out)).run([Agent("a", "go")])
+
+    assert report.finished == 1
+    question = seen[1][0]
+    assert question.startswith("call_agent: the agent asks for input: which size?")
+    assert "answer in this conversation" in question
+    assert outputs["a"].messages[-1]["content"] == "made it large"
+    assert served.conversations.stats()["started"] == 1  # one conversation, two messages
+
+
+async def test_a_turn_that_suspends_saves_its_conversation_when_it_ends():
+    """A called agent whose turn suspends, on a call of its own, goes on with its
+    conversation once resumed: the turn's state is saved when the turn ends."""
+
+    def relay(messages):
+        if messages[-1]["role"] == "tool":
+            return reply(f"relayed: {messages[-1]['content']}")
+        said = users(messages)[-1]
+        if said.startswith("to "):
+            return reply(calls=[("r1", "call_agent", {"agent_id": said[3:], "message": "hi"})])
+        return echo(messages)
+
+    served = Served(relay, call=agent_tool(suspend=True))
+    async with served.host:
+        first = await served.say("to c")
+        second = await served.say("and you?", first.conversation)
+
+    assert first.text == "relayed: seen: hi"
+    assert served.runner.suspensions == 1
+    assert second.text == "seen: to c | and you?"
+    assert sorted(served.store.keys()) == served.store.conversations()  # the suspension's state went
+
+
+class Slow(ScriptedTransport):
+    """A model that takes ``seconds`` to answer the message ``slow``, and notes
+    when each call came, on the loop's clock."""
+
+    def __init__(self, script, seconds=0.3):
+        super().__init__(script)
+        self.seconds = seconds
+        self.times = []
+
+    async def complete(self, messages, tools=None, **kwargs):
+        self.times.append(asyncio.get_running_loop().time())
+        if users(messages)[-1] == "slow":
+            await asyncio.sleep(self.seconds)
+        return await super().complete(messages, tools, **kwargs)
+
+
+async def test_an_answer_finds_the_other_calls_of_the_reply_that_asked():
+    """A reply that asks a question and calls another agent at once: the
+    answer's turn finds that call, still out, by the key the run that asked made
+    it under, waits for it, and sends nothing again."""
+
+    def both(messages):
+        said, last = users(messages)[-1], messages[-1]
+        if said == "slow":
+            return reply("slow done")
+        if last["role"] == "user":
+            return reply(
+                calls=[
+                    ("r1", "call_agent", {"agent_id": "c", "message": "slow"}),
+                    ("q1", "ask", {"question": "which?"}),
+                ]
+            )
+        return reply(" + ".join(m["content"] for m in messages if m["role"] == "tool"))
+
+    served = Served(model=Slow(both), tools=[ask], call=agent_tool(suspend=True))
+    async with served.host:
+        asked = await served.say("go")
+        answered = await served.say("big", asked.conversation)
+    assert asked.status == "input_required" and asked.text == "which?"
+    assert answered.text == "slow done + big"
+    assert served.runtime.stats()["agent_calls"] == 1  # c got one message
+    assert served.runtime.stats()["agent_repeats"] >= 1
+    assert served.runner.suspensions == 1  # the answer's run waited on the call
+    assert sorted(served.store.keys()) == served.store.conversations()
+
+
+async def test_the_next_turn_waits_for_a_cancelled_turns_run_to_end():
+    """A cancelled turn frees its conversation at once, but its run takes a
+    while to end: the next message's turn starts once it has."""
+    ended = []
+
+    async def linger(seconds: float) -> str:
+        """Takes its time, even to stop."""
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)
+            ended.append(asyncio.get_running_loop().time())
+            raise
+        return "done"
+
+    def script(messages):
+        if messages[-1]["role"] == "user" and users(messages)[-1] == "linger":
+            return reply(calls=[("l1", "linger", {"seconds": 5})])
+        return echo(messages)
+
+    served = Served(model=Slow(script), tools=[linger])
+    async with served.host:
+        first = await served.say("hello")
+        call = AgentCall("b", "linger", key="linger", conversation=first.conversation)
+        sent = await served.transport.send(call)
+        await asyncio.sleep(0.05)
+        await served.transport.cancel(call, sent.task_id)
+        await asyncio.sleep(0)  # the cancelled run's future frees the conversation
+        after = await served.say("after", first.conversation)  # accepted at once
+    assert ended and served.model.times[-1] > ended[0]
+    assert after.text == "seen: hello | after"
+
+
+# --- one message at a time ---------------------------------------------------------
+
+
+async def test_a_second_message_while_one_runs_is_busy():
+    served = Served(latency_s=0.2)
+    async with served.host:
+        first = await served.say("hello")
+        call = AgentCall("b", "slow", key="slow", conversation=first.conversation)
+        running = await served.transport.send(call)
+        busy = await served.say("meanwhile", first.conversation)
+        other = await served.say("elsewhere")  # another conversation goes on
+        again = await served.transport.send(call)  # the same key: the same task
+        done = await served.transport.fetch(call, running.task_id)
+        after = await served.say("now", first.conversation)
+
+    assert running.status == "working" and running.conversation == first.conversation
+    assert busy.status == "busy" and "has a message running" in busy.text
+    assert busy.conversation == first.conversation
+    assert other.ok
+    assert again.task_id == running.task_id
+    assert done.text == "seen: hello | slow"
+    assert after.text == "seen: hello | slow | now"  # "meanwhile" never ran
+    assert served.conversations.stats()["busy"] == 1
+
+
+async def test_a_cancelled_turn_frees_its_conversation():
+    served = Served(latency_s=5.0)
+    async with served.host:
+        call = AgentCall("b", "hello", key="k")
+        sent = await served.transport.send(call)
+        await asyncio.sleep(0.05)
+        await served.transport.cancel(call, sent.task_id)
+        out = await served.transport.fetch(call, sent.task_id)
+        await until(lambda: served.conversations.stats()["kept"] == 0)
+    assert out.status == "canceled" and out.conversation == sent.conversation
+    assert served.store.conversations() == []
+
+
+# --- expiry and the bound ----------------------------------------------------------
+
+
+async def test_a_conversation_expires_after_its_idle_time():
+    served = Served(idle_s=0.1)
+    async with served.host:
+        first = await served.say("hello")
+        kept = await served.say("again", first.conversation)  # used again in time
+        assert served.store.conversations() != []
+        await until(lambda: served.store.conversations() == [], seconds=5)
+        late = await served.say("still there?", first.conversation)
+
+    assert kept.text == "seen: hello | again"
+    assert late.status == "lost"
+    stats = served.conversations.stats()
+    assert stats["expired"] == 1 and stats["kept"] == 0 and stats["lost"] == 1
+
+
+async def test_a_conversation_past_its_idle_time_is_lost_before_any_sweep():
+    """A message that comes after the idle time finds the conversation expired,
+    whether or not its delete has run yet."""
+    served = Served(idle_s=0.1)
+    async with served.host:
+        first = await served.say("hello")
+        served.conversations._timer.cancel()  # no sweep: only the message sees it
+        await asyncio.sleep(0.15)
+        late = await served.say("hi", first.conversation)
+    assert late.status == "lost" and "expired" in late.text
+    assert served.store.conversations() == []
+
+
+async def test_at_the_bound_a_new_conversation_is_busy_and_nothing_runs():
+    served = Served(max_saved=2, idle_s=math.inf)
+    async with served.host:
+        one = await served.say("one")
+        two = await served.say("two")
+        calls = len(served.model.calls)
+        full = await served.say("three")
+        on = await served.say("more", one.conversation)  # kept ones go on
+    assert full.status == "busy" and "max_saved=2" in full.text and full.conversation is None
+    assert len(served.model.calls) == calls + 1  # "three" never ran
+    assert on.text == "seen: one | more" and two.ok
+    assert served.store.most == 2
+    assert served.conversations.stats()["full"] == 1
+
+
+async def test_at_the_bound_expired_conversations_make_room():
+    served = Served(max_saved=2, idle_s=0.2)
+    async with served.host:
+        old = await served.say("one")
+        await asyncio.sleep(0.1)
+        new = await served.say("two")
+        served.conversations._timer.cancel()  # no sweep: the bound expires them
+        await asyncio.sleep(0.12)  # "one" has expired, "two" has not
+        three = await served.say("three")
+        gone = await served.say("hi", old.conversation)
+        still = await served.say("hi", new.conversation)
+    assert three.ok
+    assert gone.status == "lost"
+    assert still.text == "seen: two | hi"
+    assert served.store.most == 2
+    assert served.conversations.stats()["expired"] == 1
+
+
+async def test_a_turn_running_counts_against_the_bound():
+    served = Served(max_saved=1, idle_s=math.inf, latency_s=0.2)
+    async with served.host:
+        call = AgentCall("b", "slow", key="slow")
+        running = await served.transport.send(call)
+        full = await served.say("other")
+        await served.transport.fetch(call, running.task_id)
+    assert full.status == "busy"
+
+
+async def test_aclose_deletes_every_conversation_and_takes_no_more():
+    served = Served(latency_s=0.2)
+    async with served.host:
+        idle = await served.say("one")
+        call = AgentCall("b", "slow", key="slow")
+        running = await served.transport.send(call)
+        assert await served.conversations.aclose() == 1  # the idle one, now
+        late = await served.say("hi", idle.conversation)
+        new = await served.say("hi")
+        done = await served.transport.fetch(call, running.task_id)
+        await until(lambda: served.store.conversations() == [])  # the running one, once it ends
+    assert late.status == new.status == "lost"
+    assert done.ok  # its turn ran to its end
+    assert served.conversations.stats()["kept"] == 0
+
+
+# --- the registry ------------------------------------------------------------------
+
+
+async def test_the_registry_checks_its_settings_and_its_runner():
+    runner = LoopRunner(ScriptedTransport(echo))
+    with pytest.raises(TypeError, match="keeps no conversations"):
+        Conversations(object(), idle_s=1, max_saved=1)
+    with pytest.raises(ValueError, match="idle_s"):
+        Conversations(runner, idle_s=0, max_saved=1)
+    with pytest.raises(ValueError, match="max_saved"):
+        Conversations(runner, idle_s=1, max_saved=0)
+    host = AgentHost(LoopRunner(ScriptedTransport(echo)))
+    with pytest.raises(ValueError, match="not the host's"):
+        InProcessAgents(host, conversations=Conversations(runner, idle_s=1, max_saved=1))
+
+
+async def test_the_registry_by_itself():
+    """What a transport across processes uses: begin, end and release."""
+    runner = LoopRunner(ScriptedTransport(echo))
+    conversations = Conversations(runner, idle_s=60, max_saved=1)
+    c = await conversations.begin("b", None)
+    with pytest.raises(ConversationRefused) as busy:
+        await conversations.begin("b", c)
+    assert busy.value.status == "busy"
+    conversations.release("b", c)  # never ran: not kept
+    assert len(conversations) == 0
+    with pytest.raises(ConversationRefused) as lost:
+        await conversations.begin("b", c)
+    assert lost.value.status == "lost"
+    c = await conversations.begin("b", None)
+    conversations.end("b", c, kept=True)
+    assert ("b", c) in conversations and await conversations.begin("b", c) == c
+    conversations.release("b", c)  # kept: idle again
+    assert conversations.stats()["idle"] == 1
+    assert await conversations.aclose() == 1
+
+
+async def test_a_turn_input_keeps_the_transports_input():
+    """With ``input``, a called run's turn carries what it makes of the call,
+    for any message but an answer."""
+    seen = []
+
+    class Seeing(LoopRunner):
+        async def start(self, agent):
+            seen.append(agent.input)
+            return await super().start(agent)
+
+    host = AgentHost(None, stagger=SERVE)
+    host.runner = Seeing(ScriptedTransport(echo))
+    conversations = Conversations(host.runner, idle_s=60, max_saved=10)
+    transport = InProcessAgents(host, input=lambda call: [("user", call.message.upper())], conversations=conversations)
+    async with host:
+        call = AgentCall("b", "hi", key="k")
+        sent = await transport.send(call)
+        out = await transport.fetch(call, sent.task_id)
+    assert seen == [Turn("b", sent.conversation, "hi", [("user", "HI")])]
+    assert out.text == "seen: HI"

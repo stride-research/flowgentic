@@ -532,6 +532,77 @@ the hop limit or refused by its order (`failed`), or with no time left
 `args_schema` lacks an `agent_id` or a `message`, fails when the tool is
 bound, as one set up wrong for a task tool does.
 
+### Conversations
+
+A called agent can go on from one message to the next, as one agent in a
+conversation, rather than start afresh for each. The side that serves calls
+keeps conversations when its transport has a registry of them:
+
+```python
+from flowgentic.tools import Conversations, InProcessAgents, agent_tool
+
+conversations = Conversations(runner, idle_s=600, max_saved=1_000)  # the serving host's runner
+agents = InProcessAgents(serving, group="called", conversations=conversations)
+call = agent_tool(suspend=True, conversations=True)  # the model may name a conversation
+...
+await serving.stop()
+await conversations.aclose()  # the campaign's end: every conversation's state goes
+```
+
+- **A message names its conversation.** A call that names none starts a new
+  one, whose id the serving side makes; its reply carries it
+  (`AgentReply.conversation`), and a call that names it goes on with it
+  (`AgentCall.conversation`, A2A's context id). With
+  `agent_tool(conversations=True)`, the model's arguments take an optional
+  `conversation`, and what it reads of a reply ends with the reply's
+  conversation. Without, the tool is as before: each call is a new
+  conversation.
+- **State per conversation, through the store.** Each message runs as a
+  called run of its own, whose input is a `Turn`: the agent, the
+  conversation and the message. The runner reads the conversation's state,
+  runs the turn, and saves the state before the run ends. The
+  [agent loop](agent-loop.md#conversations) keeps the messages under
+  `conversation/<agent>/<conversation>` in its store, one get and one put a
+  message; `GraphRunner` keeps a LangGraph thread of that name in its graph's
+  checkpointer. Neither keeps anything of a conversation in the process
+  between messages.
+- **An answer resumes the step.** An agent that asks a question mid-tool-call,
+  with an inline tool that raises `Interrupt` (or LangGraph's `interrupt()`),
+  ends its turn as interrupted, and the reply is `input_required`. The next
+  message of the conversation is the answer: it becomes the result of the tool
+  call that asked, and the turn goes on, rather than arriving as a new user
+  message, which a model server refuses while a call has no result. Other
+  calls of the reply that asked, still running, are found again by their
+  keys, not sent again.
+- **One message at a time.** A message to a conversation whose turn is
+  running gets `busy`: nothing runs, and the caller sends it again once it has
+  the first's reply. The lock is in the serving process, since a transport
+  such as a2a-hpc's sends an agent's messages to one process. A message the
+  transport has already, by its key, gets its task, as any call does. A turn
+  cancelled by its caller frees the conversation at once; the next turn waits
+  for the cancelled run to end before it reads the state.
+- **Conversations expire.** A conversation that no message has used for
+  `idle_s` seconds since its last turn ended is deleted, when its time comes;
+  `aclose()` deletes every one, at the campaign's end. A message that names a
+  conversation the serving side does not keep, expired or never started
+  there, gets `lost`: the caller starts a new one by naming none.
+- **A bound.** At most `max_saved` conversations are kept at once, those in
+  their first turn included. A new conversation past the bound deletes the
+  expired ones first; if there is still no room, it gets `busy`, nothing runs,
+  and the conversations kept go on. A store of fixed size, as a Dragon
+  dictionary is, then needs room for each serving process's `max_saved` times
+  the largest state; the agent loop's `trim` bounds a state's size.
+
+A turn that fails, or is cancelled, leaves the conversation as its last turn
+left it on the agent loop, and as LangGraph saved it on `GraphRunner` (see
+each). A first turn that fails leaves no conversation. The registry is in the
+serving process's memory: a process that ends without `aclose()` leaves its
+conversations' states in a store that outlives it. A transport across
+processes uses the same registry: `begin(agent, conversation)` before it
+submits a message's run, which returns the conversation's id or raises
+`ConversationRefused` (`busy` or `lost`); `end(agent, conversation, kept=...)`
+once the run has ended; and `release` if it never submitted it.
+
 ### The transport
 
 A transport implements three calls, each with the `AgentCall` it is about:
@@ -560,7 +631,8 @@ group. Either fixes calls one level deep; chains of calls also need
 group when the transport is made, and one that started without it rejects
 the calls. `accepts(agent_id)` says which agents may be called;
 `input(call)` makes a called run's input of the call, the message by
-default, as a LangGraph state for a `GraphRunner`:
+default, as a LangGraph state for a `GraphRunner` (with `conversations`, the
+`Turn`'s `input`, for any message but an answer):
 
 ```python
 InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})
