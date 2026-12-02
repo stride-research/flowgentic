@@ -544,18 +544,29 @@ class AgentHost:
 
 	@property
 	def max_live_agents(self) -> int:
-		"""The default group's cap on live agents. Set it on the host's event
-		loop, while the host runs or not: a running host applies it at once.
-		Raised, its new slots go to the agents waiting to resume, then to those
-		waiting to start; lowered, it ends no live agent."""
+		"""The default group's cap on live agents. A running host applies a
+		new one at once, and takes it only on its event loop (``RuntimeError``
+		from another thread). Raised, its new slots go to the agents waiting
+		to resume, then to those waiting to start; lowered, it ends no live
+		agent."""
 		return self._max_live_agents
 
 	@max_live_agents.setter
 	def max_live_agents(self, value: int) -> None:
 		if value < 1:
 			raise ValueError("max_live_agents must be at least 1")
+		# A subclass may set it before AgentHost.__init__ runs.
+		s = getattr(self, "_session", None)
+		if s is not None:
+			try:
+				loop = asyncio.get_running_loop()
+			except RuntimeError:
+				loop = None
+			if loop is not s.loop:
+				raise RuntimeError(
+					"set max_live_agents on the event loop the host runs on"
+				)
 		self._max_live_agents = value
-		s = self._session
 		if s is not None:
 			g = s.default
 			g.cap = value

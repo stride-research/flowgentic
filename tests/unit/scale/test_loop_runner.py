@@ -1300,6 +1300,29 @@ async def test_the_inbox_adds_messages_before_a_model_call_once(kind):
     assert boxes["agent-0"] == []
 
 
+async def test_an_inbox_that_returns_a_string_gives_one_message_and_one_that_raises_fails_the_run():
+    seen = []
+
+    def script(messages):
+        seen.append([m["content"] for m in messages if m["role"] == "user"])
+        return reply("ok")
+
+    boxes = {"a": "use x=2"}
+
+    def inbox(agent_id):
+        if agent_id == "b":
+            raise RuntimeError("no more for b")
+        return boxes.pop(agent_id, [])
+
+    outputs = {}
+    report = await AgentHost(
+        LoopRunner(ScriptedTransport(script), inbox=inbox), stagger=FAST, on_done=collect(outputs)
+    ).run([Agent("a", "go"), Agent("b", "go")])
+    assert seen == [["go", "use x=2"]]  # one message, not one for each character
+    [failed] = [r for r in report.agents if r.id == "b"]
+    assert failed.status == "failed" and "no more for b" in failed.error
+
+
 async def test_inputs_in_every_form_and_the_callers_list_unchanged():
     given = [{"role": "user", "content": "go"}]
     agents = [

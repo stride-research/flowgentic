@@ -215,6 +215,35 @@ async def test_a_lowered_cap_holds_back_resuming_agents_too():
     await host.stop()
 
 
+async def test_the_cap_of_a_running_host_is_set_on_its_event_loop_only():
+    """From another thread, a running host refuses a new cap, and changes
+    nothing: the dispatcher's wake-up belongs to its loop."""
+    runner = Runner(sleep=0.01)
+    host = make_host(runner, max_live_agents=1)
+    await host.start()
+
+    def set_cap():
+        host.max_live_agents = 4
+
+    with pytest.raises(RuntimeError, match="event loop the host runs on"):
+        await asyncio.to_thread(set_cap)
+    assert host.max_live_agents == 1 and host.slots().cap == 1
+    futures = [host.submit(Agent(f"a{i}", 0)) for i in range(2)]
+    await asyncio.gather(*futures)
+    await host.stop()  # its dispatcher still wakes
+    set_cap()  # a host that does not run takes it from anywhere
+    assert host.max_live_agents == 4
+
+
+def test_a_subclass_may_set_the_cap_before_the_host_s_init():
+    class MyHost(AgentHost):
+        def __init__(self, runner, cap):
+            self.max_live_agents = cap
+            super().__init__(runner, max_live_agents=cap, collector=None)
+
+    assert MyHost(Runner(), 3).max_live_agents == 3
+
+
 async def test_waiting_agents_start_in_the_order_they_came():
     runner = Runner(sleep=0.01)
     host = make_host(runner, max_live_agents=1)

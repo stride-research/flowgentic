@@ -80,7 +80,8 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
 - **An inbox.** ``inbox``, a function or a coroutine function of the agent's
   id, is called before each model call, before ``trim``. The messages it
   returns, strings as user messages, join the agent's history there: how a
-  person steers an agent while it runs. It returns each message once.
+  person steers an agent while it runs. It returns each message once; one
+  that raises fails the agent's run.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
   the value, the call and the history. The store keeps nothing of it. When
@@ -615,6 +616,8 @@ class LoopRunner:
 		out = self.inbox(agent_id)
 		if inspect.isawaitable(out):
 			out = await out
+		if isinstance(out, str):  # one message, not one for each character
+			out = [out]
 		return _messages(list(out)) if out else []
 
 	async def _trimmed(self, messages: list[dict]) -> list[dict]:
