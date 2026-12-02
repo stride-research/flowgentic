@@ -145,15 +145,19 @@ async def test_a_message_naming_a_conversation_not_kept_is_lost():
     assert served.model.calls == [] and served.transport.stats()["sent"] == 0
 
 
-async def test_without_a_registry_a_conversation_is_rejected():
+async def test_without_a_registry_a_conversation_only_labels_the_call():
+    """No registry: each call starts afresh, as before conversations; the
+    conversation it names reaches its run's lineage, and nothing is kept."""
     host = AgentHost(LoopRunner(ScriptedTransport(echo)), stagger=SERVE)
     transport = InProcessAgents(host)
+    outs = []
     async with host:
-        sent = await transport.send(AgentCall("b", "hi", key="k", conversation="c1"))
-        fresh = await transport.send(AgentCall("b", "hi", key="k2"))
-        done = await transport.fetch(AgentCall("b", "hi", key="k2"), fresh.task_id)
-    assert sent.status == "rejected" and sent.conversation == "c1"
-    assert done.ok and done.conversation is None  # as before: no conversations
+        for key, message in (("k1", "hi"), ("k2", "again")):
+            call = AgentCall("b", message, key=key, conversation="c1")
+            sent = await transport.send(call)
+            outs.append(await transport.fetch(call, sent.task_id))
+    assert [o.text for o in outs] == ["seen: hi", "seen: again"]
+    assert all(o.ok and o.conversation is None for o in outs)
 
 
 async def test_a_failed_turn_leaves_the_conversation_as_it_was():
@@ -605,12 +609,21 @@ async def test_a_turns_model_calls_name_the_conversation(span_exporter):
         first = await served.say("hello")
         await served.say("again", first.conversation)
         await served.host.submit(Agent("plain", "hi"))
+    spans = span_exporter.get_finished_spans()
     named = [
         s.attributes["gen_ai.conversation.id"]
-        for s in span_exporter.get_finished_spans()
+        for s in spans
         if s.attributes.get("flowgentic.fleet.name") == "turns"
     ]
     assert named == [first.conversation, first.conversation, "plain"]
+    # The called runs' own spans name it too, a new conversation's included.
+    invoked = [
+        s.attributes.get("gen_ai.conversation.id")
+        for s in spans
+        if s.attributes.get("gen_ai.operation.name") == "invoke_agent"
+        and s.attributes.get("gen_ai.agent.name") == "b"
+    ]
+    assert invoked == [first.conversation, first.conversation]
 
 
 class Gated(LoopRunner):

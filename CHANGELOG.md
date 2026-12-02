@@ -11,6 +11,24 @@ predate this changelog, so their changes are not listed here.
 
 ### Added
 
+- **The front door: a campaign as an MCP server** (`flowgentic.door`, the
+  `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
+  `LoopRunner` to a harness such as Claude Code: tools to start agents, read
+  their status and results, message them, change the cap on live agents
+  within a ceiling, decide their escalations, and wait for the campaign's
+  events; resources that publish updates when they change; and a prompt on
+  how to drive the campaign. An agent escalates with `request_approval`, or any
+  inline tool that raises `Interrupt`; it holds no slot while it waits, and
+  goes on with the decision as its tool's result. An agent's model calls are
+  bounded across all its runs (`Door(..., max_model_calls=...)`, the
+  runner's limit by default), and an agent that should go on when the host's
+  queue is full waits in the door for room. Every command is an event, with
+  its actor. `examples/campaign-door/campaign.py` is a demo that Claude Code
+  can drive.
+- `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
+  the agent's history before its next model call.
+- `AgentHost.max_live_agents` may change while the host runs, on its event
+  loop.
 - **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
   the model calls as `call_agent(agent_id, message)`. It runs on
   `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent
@@ -65,21 +83,36 @@ predate this changelog, so their changes are not listed here.
   - A turn's model calls through a fleet name the conversation as their
     `chat` spans' `gen_ai.conversation.id`, the same over its turns; other
     calls still name the agent.
-  - A transport without a registry rejects a call that names a conversation;
-    the defaults are unchanged otherwise.
-- `ToolRuntime.submit` and `call_agent`: a run that finds a running task or
-  call by its key, made by another run, registers it, so that it can suspend
-  on it.
-- The agent loop: an inline tool that raises `Interrupt` beside task tools or
-  calls that suspend no longer ends the agent with them in flight. The agent
-  suspends on them first; once they have ended, the interrupting tool is
-  called again, and stops the agent then, with their results in its history.
-  That tool runs twice, so what it changes before it raises happens twice.
+  - A transport without a registry runs every call afresh, as before: a
+    conversation the call names labels its lineage only, and the reply names
+    no conversation.
+- `ToolRuntime.submit` and `call_agent`: a run that finds a task or call by
+  its key, running or ended, made by another run, registers it, so that it
+  can suspend on it or take its result.
 - **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
   saved interrupt value, read from its checkpoint. An agent tool reads its
   callee's task id from it when its runtime does not know the call.
 - **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
   call under a key.
+- **The lineage of called runs.** A run that an agent tool's call started
+  carries its caller's run id, the agent id the call named (its logical
+  agent, as distinct from its run id), its conversation, the call's hop
+  count and the call's key into its `AgentResult` (`caller`, `callee`,
+  `conversation`, `hops`, `call_key`), which its future and `on_done`
+  receive, and onto its `invoke_agent` span (`flowgentic.agent.caller`,
+  `gen_ai.agent.name`, `gen_ai.conversation.id`, `flowgentic.agent.hops`,
+  `flowgentic.agent.call.key`), which joins the caller's trace. The result
+  joins the caller's `AgentCallRecord` on the key. A run that no call
+  started has `None` and 0, and its span none of them; so has an agent that
+  a called run submits to a host itself. `Incoming` gains `agent_id`,
+  `conversation` and `key`, which `Incoming.of(call)` copies from the call,
+  so a transport across processes sets them from its message, as A2A's
+  agent id, context id and message id. `Incoming` now checks its fields: a
+  hop count that is not an `int` of 0 or more is a `ValueError`, an id that
+  is not a string a `TypeError`, an empty id is `None`, and the trace is
+  kept as a dict. `write_trace()` and `read_trace(carrier)` in
+  `flowgentic.tools` write the current trace context into the dict a
+  transport carries and read it back.
 - **Agents that call agents in one host.** When a host's agents call
   other agents of the same host and wait for them, as a server's batch and
   its A2A called runs do, two new `AgentHost` options keep callers from
@@ -118,6 +151,16 @@ agent sooner than 0.7.1 did.
 - The agent loop's key token is a full UUID rather than 8 hex digits: an
   agent call's key is its message's id at a callee that many processes
   reach.
+
+### Fixed
+
+- `LoopRunner`: a reply whose task tools suspend and whose inline tool raises
+  `Interrupt` no longer ends the agent with its tasks, or its agent calls,
+  still running, unseen. The agent suspends on them first; once they have
+  ended, the interrupting tool is called again and stops it, with their
+  results in its history. A tool that raises `Interrupt` beside task tools
+  should be safe to call twice. `GraphRunner` still ends such an agent as
+  interrupted with its tasks running.
 
 ## [0.7.1] - 2026-11-30
 

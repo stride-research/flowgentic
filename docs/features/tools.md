@@ -520,6 +520,24 @@ async with serving:                       # serves calls while the batch runs
   each caller (`info.agent_id`).
 - **Records.** Each call ends in an `AgentCallRecord`, which
   `runtime.add_listener` hands to the same listeners as task records.
+- **Lineage.** A called run carries the call that started it: its caller's
+  run id, the agent id the call named (the run's logical agent, as distinct
+  from its own run id), the conversation the message continues, the call's
+  hop count and the call's key, the message's id. Its host records them in
+  the run's `AgentResult` (`caller`, `callee`, `conversation`, `hops` and
+  `call_key`), which its future and `on_done` receive, also when the run is
+  withdrawn or cancelled before it starts, and on its `invoke_agent` span, a
+  child of the caller's `execute_tool` span, in the caller's trace. The
+  result names them as the caller's call record does, and matches its
+  `caller`, `callee`, `hops` and `info.key`: calls made and calls served
+  join on the key, even two calls of one caller to one agent, whatever run
+  ids the transport gives. Each is `None` when the transport carried none: a
+  called run has a `callee` when its transport names the agent it called,
+  as `InProcessAgents` does. A run that no call started has `None` for each,
+  and 0 hops, as has a run that such a run called directly: only the second
+  has a `callee`. An agent that a called run submits to a host itself is not
+  a called run: it has no lineage, though its own calls carry the called
+  run's hop count and deadline.
 
 The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the
@@ -536,7 +554,9 @@ bound, as one set up wrong for a task tool does.
 
 A called agent can go on from one message to the next, as one agent in a
 conversation, rather than start afresh for each. The side that serves calls
-keeps conversations when its transport has a registry of them:
+keeps conversations when its transport has a registry of them. Without one,
+every call starts afresh: a conversation it names only labels its run's
+lineage, and the reply names no conversation.
 
 ```python
 from flowgentic.tools import Conversations, InProcessAgents, agent_tool
@@ -653,15 +673,41 @@ The transport keeps the replies of its last `retained` ended tasks.
 
 A transport across processes serves its calls the same way: it submits each
 called run to its host, in a group for called runs if the host has one, in
-`Incoming(caller, hops, deadline, trace).context()`,
+`Incoming(caller, hops, deadline, trace, agent_id, conversation, key).context()`,
 with the deadline on the run's event loop's clock, so the run's own calls find
-it (`incoming()`), and the run's spans join the caller's trace. When the run's
+it (`incoming()`), its host records its lineage, and the run's spans join the
+caller's trace. `Incoming`'s fields mirror the call's (`AgentCall`). Over A2A,
+`agent_id` is the agent the request names, `conversation` its context id and
+`key` its message's id. `Incoming` takes a hop count that is an `int` of 0 or
+more, and ids that are strings: an empty one, as a2a-hpc sends for no
+caller, is `None`. When the run's
 caller gives the call up, it calls `incoming.give_up()` before it cancels the
 run, as `InProcessAgents.cancel` does: the run's own calls are cancelled, and
 those it sends later. A transport's `fetch` that is cancelled stops waiting,
 and leaves the task running: the runtime calls `cancel` itself, only on a
 give-up. `fetch`'s reply carries the task's latest id, which changes when a
 transport sends a call again to a callee's side that restarted.
+
+A transport carries the trace context as a dict of strings, a W3C carrier
+(`traceparent`, and `tracestate` if any). `AgentCall.trace` holds the call's,
+from its `execute_tool` span. Two helpers write and read such a dict, for the
+transport's own messages and spans:
+
+```python
+from opentelemetry import trace
+
+from flowgentic.tools import read_trace, write_trace
+
+metadata["trace"] = write_trace()  # the current span's trace context; {} with none
+write_trace(headers)  # or into a dict of the transport's own, which it returns
+
+tracer = trace.get_tracer("my-transport")
+with tracer.start_as_current_span("serve", context=read_trace(metadata["trace"])):
+    ...  # a span in the caller's trace; one with no trace context starts its own
+```
+
+A called run needs neither: `Incoming.context()` makes the trace in
+`Incoming.trace` current for it.
 
 ### The call record
 
@@ -688,7 +734,8 @@ transport sends a call again to a callee's side that restarted.
 - Each call to another agent is an `execute_tool` span too, with
   `flowgentic.tool.kind` `agent`, the callee in `flowgentic.tool.callee` and
   the hop count in `flowgentic.tool.hops`. Its trace context goes with the
-  call, so the called run's `invoke_agent` span is its child.
+  call, so the called run's `invoke_agent` span is its child, and carries the
+  run's [lineage](telemetry.md#the-agent-hosts-spans).
 - Each task or service call is an `execute_tool` span, inside its agent's
   trace, with `gen_ai.tool.name`, `gen_ai.tool.call.id`,
   `flowgentic.tool.kind` (`task` or `service`, and `inline` for an inline

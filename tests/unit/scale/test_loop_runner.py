@@ -1245,6 +1245,84 @@ async def test_the_trim_hook_shapes_what_the_model_sees_and_what_is_saved(kind):
     assert outputs["agent-0"].model_calls == 4  # trimming keeps the count
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+async def test_the_inbox_adds_messages_before_a_model_call_once(kind):
+    """What the inbox returns for an agent joins its history before its next
+    model call, here the first after a suspension, before ``trim``, and stays
+    in it: strings as user messages, messages as given."""
+    session = await thread_session()
+    store = CountingStore()
+    seen = []
+    boxes = {"agent-0": []}
+    asked = []
+
+    def script(messages):
+        seen.append([(m["role"], m.get("content")) for m in messages])
+        if not tool_results(messages):
+            # the first call: after it, the agent gets a message while its task runs
+            boxes["agent-0"].append("use x=2")
+            boxes["agent-0"].append({"role": "user", "content": "and be brief"})
+            return reply(calls=[("c1", "simulate", {"x": 1.0})])
+        return reply("done")
+
+    def inbox(agent_id):
+        asked.append(agent_id)
+        out, boxes[agent_id][:] = list(boxes[agent_id]), []
+        return out
+
+    async def inbox_async(agent_id):
+        return inbox(agent_id)
+
+    seen_by_trim = []
+
+    def trim(messages):
+        seen_by_trim.append(len(messages))
+        return messages
+
+    runner = LoopRunner(
+        ScriptedTransport(script),
+        [task_tool(simulate, suspend=True)],
+        runtime=ToolRuntime(session),
+        store=store,
+        trim=trim,
+        inbox=inbox if kind == "sync" else inbox_async,
+    )
+    outputs = {}
+    report = await AgentHost(runner, stagger=FAST, on_done=collect(outputs)).run(inputs(1))
+    await session.close()
+
+    assert report.finished == 1
+    assert asked == ["agent-0", "agent-0"]  # before each of its two model calls
+    assert seen[1][-2:] == [("user", "use x=2"), ("user", "and be brief")]
+    assert seen_by_trim == [1, 5]  # the trim sees the inbox's messages
+    roles = [m["role"] for m in outputs["agent-0"].messages]
+    assert roles == ["user", "assistant", "tool", "user", "user", "assistant"]
+    assert boxes["agent-0"] == []
+
+
+async def test_an_inbox_that_returns_a_string_gives_one_message_and_one_that_raises_fails_the_run():
+    seen = []
+
+    def script(messages):
+        seen.append([m["content"] for m in messages if m["role"] == "user"])
+        return reply("ok")
+
+    boxes = {"a": "use x=2"}
+
+    def inbox(agent_id):
+        if agent_id == "b":
+            raise RuntimeError("no more for b")
+        return boxes.pop(agent_id, [])
+
+    outputs = {}
+    report = await AgentHost(
+        LoopRunner(ScriptedTransport(script), inbox=inbox), stagger=FAST, on_done=collect(outputs)
+    ).run([Agent("a", "go"), Agent("b", "go")])
+    assert seen == [["go", "use x=2"]]  # one message, not one for each character
+    [failed] = [r for r in report.agents if r.id == "b"]
+    assert failed.status == "failed" and "no more for b" in failed.error
+
+
 async def test_inputs_in_every_form_and_the_callers_list_unchanged():
     given = [{"role": "user", "content": "go"}]
     agents = [
@@ -1330,6 +1408,42 @@ async def test_a_tool_that_interrupts_ends_its_agent_as_interrupted():
     assert RUNS == {"note": 2}
     assert store.calls == {} and store.keys() == []
     assert runner.stats()["interrupts"] == 2
+
+
+async def test_an_interrupt_beside_a_suspending_task_waits_for_the_task_first():
+    """A reply that runs a task and asks a human at once: the agent suspends on
+    the task, then the question stops it, with the task's result in its
+    history. The task runs once, and no task is left running for an agent
+    that has ended."""
+    session = await thread_session()
+    store = CountingStore()
+    asked = []
+
+    def ask(question: str) -> str:
+        """Ask a human."""
+        asked.append(question)
+        raise Interrupt({"question": question})
+
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0}), ("ask", {"question": "go on?"})),
+        [task_tool(simulate, suspend=True), ask],
+        runtime=ToolRuntime(session),
+        store=store,
+    )
+    report = await AgentHost(runner, stagger=FAST).run(inputs(1))
+    await session.close()
+
+    (agent,) = report.agents
+    assert agent.status == "interrupted" and agent.suspensions == 1
+    (stop,) = agent.interrupts
+    assert stop.value == {"question": "go on?"}
+    assert [m["role"] for m in stop.messages] == ["user", "assistant", "tool"]
+    assert stop.messages[-1]["tool_call_id"] == "call-0"  # the task's result
+    assert json.loads(stop.messages[-1]["content"]) == {"y": 2.0}
+    assert RUNS == {"simulate": 1}
+    assert asked == ["go on?", "go on?"]  # asked again once the task ended
+    assert store.keys() == []  # nothing stays in the store
+    assert runner.stats()["interrupts"] == 1
 
 
 # --- models, accounting, telemetry -------------------------------------------------

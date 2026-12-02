@@ -19,7 +19,9 @@ what makes thousands of agents in one Python process work:
   once, suspended ones included; more are accepted, and each starts as soon as
   a live one ends, in the order they came. The cap bounds the event loop's lag
   and the collector's pauses. ``max_queued`` bounds the agents ``submit``
-  accepts beyond it.
+  accepts beyond it. The cap may change while the host runs: raised, its new
+  slots go to the agents waiting to resume, then to those waiting to start;
+  lowered, it ends no live agent, and the next starts once fewer are live.
 - **Groups of slots.** ``groups={"called": 64}`` gives the agents submitted
   with ``group="called"`` 64 slots and a queue of their own, beside the
   ``max_live_agents`` of the default group: they never wait for the default
@@ -88,6 +90,8 @@ from flowgentic.host._probes import CollectorPauses, LoopLag
 
 if TYPE_CHECKING:
 	from types import TracebackType
+
+	from flowgentic.tools.agents import Incoming
 
 __all__ = [
 	"Agent",
@@ -213,6 +217,22 @@ class AgentResult:
 	``on_done`` raised for this agent, which also makes the agent ``failed``.
 	``group`` is the group of slots the agent ran in: ``None`` for the
 	default group.
+
+	A run that another agent called carries its lineage, from the call that
+	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
+	id; ``callee``, the agent id the call named, the run's logical agent, as
+	distinct from its own ``id``; ``conversation``, the conversation the
+	call's message continues, if any; ``hops``, the call's hop count, the
+	calls before it in its chain; and ``call_key``, the call's key, the
+	message's id. They are named as in the caller's call record
+	(``AgentCallRecord``), whose ``caller``, ``callee``, ``hops`` and
+	``info.key`` they match, so that the record and the run it started join
+	on the key, even for two calls of one caller to one agent. Each is
+	``None`` when the transport carried none: a called run has a ``callee``
+	when its transport names the agent it called (``Incoming.agent_id``), as
+	``InProcessAgents`` does. A run that no call started has ``None`` for
+	each, and 0 hops, as has a run that such a run called directly: only the
+	second has a ``callee``.
 	"""
 
 	id: str
@@ -224,6 +244,38 @@ class AgentResult:
 	interrupts: tuple[Any, ...] = ()
 	callback_error: str | None = None
 	group: str | None = None
+	caller: str | None = None
+	callee: str | None = None
+	conversation: str | None = None
+	hops: int = 0
+	call_key: str | None = None
+
+
+def _lineage(result: AgentResult, came: Incoming | None) -> None:
+	"""Copy into ``result`` the lineage of the call that started its run, if
+	one did. ``came`` is the call in the run's context, which an agent that a
+	called run submits inherits: only the run the call started takes its
+	lineage."""
+	if came is not None and came._started(result.id):
+		result.caller, result.callee = came.caller, came.agent_id
+		result.conversation, result.hops = came.conversation, came.hops
+		result.call_key = came.key
+
+
+def _lineage_attributes(result: AgentResult) -> dict[str, Any]:
+	"""A called run's lineage, as its ``invoke_agent`` span's attributes:
+	those that are set, and the hop count with them. None for a run that no
+	call started."""
+	attributes = {
+		_telemetry.AGENT_CALLER: result.caller,
+		_telemetry.GEN_AI_AGENT_NAME: result.callee,
+		_telemetry.GEN_AI_CONVERSATION_ID: result.conversation,
+		_telemetry.AGENT_CALL_KEY: result.call_key,
+	}
+	attributes = {k: v for k, v in attributes.items() if v is not None}
+	if attributes or result.hops:
+		attributes[_telemetry.AGENT_HOPS] = result.hops
+	return attributes
 
 
 @dataclass(frozen=True, slots=True)
@@ -524,10 +576,9 @@ class AgentHost:
 		count_suspended: bool = True,
 		max_suspended: int | None = None,
 	) -> None:
-		if max_live_agents < 1:
-			raise ValueError("max_live_agents must be at least 1")
 		if max_queued is not None and max_queued < 0:
 			raise ValueError("max_queued must be None or at least 0")
+		self._session: _Session | None = None
 		self.runner = runner
 		self.max_live_agents = max_live_agents
 		self.stagger = stagger
@@ -540,7 +591,43 @@ class AgentHost:
 		self.groups = _checked_groups(groups)
 		self.count_suspended = count_suspended
 		self.max_suspended = _checked_bound(count_suspended, max_suspended)
-		self._session: _Session | None = None
+
+	@property
+	def max_live_agents(self) -> int:
+		"""The default group's cap on live agents. A running host applies a
+		new one at once, and takes it only on its event loop (``RuntimeError``
+		from another thread). Raised, its new slots go to the agents waiting
+		to resume, then to those waiting to start; lowered, it ends no live
+		agent."""
+		return self._max_live_agents
+
+	@max_live_agents.setter
+	def max_live_agents(self, value: int) -> None:
+		if value < 1:
+			raise ValueError("max_live_agents must be at least 1")
+		# A subclass may set it before AgentHost.__init__ runs.
+		s = getattr(self, "_session", None)
+		if s is not None:
+			try:
+				loop = asyncio.get_running_loop()
+			except RuntimeError:
+				loop = None
+			if loop is not s.loop:
+				raise RuntimeError(
+					"set max_live_agents on the event loop the host runs on"
+				)
+		self._max_live_agents = value
+		if s is not None:
+			g = s.default
+			g.cap = value
+			# Resuming agents take a free slot before any agent starts.
+			while g.live < g.cap and g.resumers:
+				_, turn = g.resumers.popitem(last=False)
+				g.resuming -= 1
+				if not turn.done():  # one cancelled may still be there
+					g.live += 1
+					turn.set_result(None)
+			s.wake.set()
 
 	async def run(self, agents: Iterable[Agent]) -> HostReport:
 		"""Run every agent to its end, and report."""
@@ -797,6 +884,8 @@ class AgentHost:
 		started (a started host froze in ``start``). The other groups' agents
 		start as they come, during the stagger's pauses too."""
 		g = s.default
+		# The first wave's size. The cap itself, g.cap, is read as each agent
+		# starts, so that a change while the host runs applies to the next.
 		cap = g.cap
 		named = s.named
 		# Without a stagger, no batch boundary: no sleep, not even sleep(0).
@@ -808,7 +897,7 @@ class AgentHost:
 				while True:
 					if named:
 						self._start_named(s)
-					if g.live < cap and (s.left or g.queue):
+					if g.live < g.cap and (s.left or g.queue):
 						break
 					# While a stop drains, a live agent may still submit one.
 					if s.closed and not s.waiting() and not (s.draining and s.tasks):
@@ -824,7 +913,7 @@ class AgentHost:
 					else:
 						await asyncio.sleep(max(0.0, due - loop.time()))
 					# A resuming agent may have taken the slot meanwhile.
-					if g.live >= cap or not (s.left or g.queue):
+					if g.live >= g.cap or not (s.left or g.queue):
 						continue
 				if s.left:
 					s.left -= 1
@@ -857,6 +946,9 @@ class AgentHost:
 	) -> None:
 		"""Start ``agent`` in a slot of ``g``."""
 		result = AgentResult(agent.id, group=g.name)
+		# From the context the agent will run in: its own, once submitted, or
+		# this one, which its task copies.
+		_lineage(result, _agents.incoming(context))
 		if s.mode == _RUN:
 			s.results.append(result)
 		elif s.mode == _INDEXED:
@@ -905,9 +997,10 @@ class AgentHost:
 
 	def _release(self, s: _Session, g: _Group) -> None:
 		"""A slot of ``g`` frees: it passes to the agent that has waited longest
-		to resume, if one waits, or is free for the next agent to start."""
+		to resume, if one waits, or is free for the next agent to start. While
+		more agents are live than a lowered cap, it is not passed on."""
 		resumers = g.resumers
-		while resumers:
+		while resumers and g.live <= g.cap:
 			_, turn = resumers.popitem(last=False)
 			g.resuming -= 1  # live from now on, with the slot it is given
 			if not turn.done():  # one cancelled may still be there
@@ -1031,7 +1124,7 @@ class AgentHost:
 	def _withdraw(self, s: _Session, entry: _Submitted) -> None:
 		"""End a submitted agent that never started, as ``cancelled``: it
 		leaves its group's queue at once, with its future and its context."""
-		agent = entry.agent
+		agent, context = entry.agent, entry.context
 		entry.agent = entry.context = None
 		queue = entry.group.queue
 		if queue.get(agent.id) is entry:
@@ -1042,6 +1135,7 @@ class AgentHost:
 		s.outcomes["cancelled"] += 1
 		if not entry.future.done():
 			result = AgentResult(agent.id, status="cancelled", group=entry.group.name)
+			_lineage(result, _agents.incoming(context))
 			entry.future.set_result((result, None))
 
 	def _cancelled(
@@ -1113,6 +1207,7 @@ class AgentHost:
 			attributes={
 				_telemetry.GEN_AI_OPERATION_NAME: _telemetry.INVOKE_AGENT,
 				_telemetry.GEN_AI_AGENT_ID: agent.id,
+				**_lineage_attributes(result),
 			},
 		) as span:
 			try:

@@ -147,15 +147,22 @@ on a laptop.
   is the agent's history from then on: what the model sees, what a suspension
   saves, and what the output holds. The count of model calls is kept apart, so
   trimming never resets the limit. Keep each tool call with its result.
+- **It reads an inbox before each model call.** `inbox(agent_id)`, a function
+  or a coroutine function, returns the messages a person has sent the agent
+  since its last model call, strings as user messages (a string alone is one
+  message); they join its history before `trim` sees it. Each message is
+  returned once. An inbox that raises fails the agent's run. The
+  [front door](door.md) steers running agents through it.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
   that call has no result. Nothing stays in the store, but in a
-  [conversation](#conversations), whose next message is the answer. When the
-  same reply's task tools suspend, the agent suspends on them first; once
-  they have ended, the tool that interrupts is called again, and stops the
-  agent then, with the tasks' results in its history. Such a tool runs twice:
-  keep what it changes after the `Interrupt`, or make it safe to repeat.
+  [conversation](#conversations), whose next message is the answer. When task
+  tools of the same reply suspend, the agent suspends first, so that no task
+  is left running for an agent that has ended: once they have ended, the
+  interrupting tool is called again and stops the agent, with the tasks'
+  results in the history. Such a tool should be safe to call twice, as one
+  that only raises `Interrupt` is.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
 `messages`, `structured_response` (or `None`) and `model_calls`. An agent's
@@ -249,6 +256,10 @@ under its run's id, as any agent does.
   message's turn, not of the whole conversation; an answer's turn has a count
   of its own, so an agent that asked at its limit can still use the answer.
   `trim` bounds what a conversation saves.
+- **An inbox sees a turn by its run's id.** `inbox` is called with the turn's
+  run id (`<agent>:<task>`), not the conversation's agent id. What a failed or
+  cancelled turn read from it is lost with the turn, unless the inbox keeps
+  it.
 - `forget(agent, conversation)` deletes a conversation's state; the
   transport's registry calls it when a conversation expires.
 

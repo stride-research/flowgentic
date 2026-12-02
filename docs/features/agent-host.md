@@ -51,8 +51,15 @@ host can also take agents one at a time, as they arrive, between `start` and
   starts as soon as a live one ends. The cap bounds how late the event loop
   runs and how long the collector pauses. Measure both for your own agents
   with `HostReport.loop_lag` and `HostReport.collector`, and set the cap from
-  them. Agents that call one another can have slots of their own, and
-  suspended agents can give back theirs: see [Agents that call
+  them. The cap may change while the host runs, on its event loop only
+  (`host.max_live_agents = 8`; from another thread it raises `RuntimeError`):
+  raised, it gives its new slots to agents
+  waiting to resume, then to those waiting to start; lowered, it ends no live
+  agent, and neither an agent nor a resuming one starts until fewer are live.
+  The first wave of `run` and `run_indexed` keeps the size it had when the
+  run began, for its stagger and its freeze. Agents that call one another can
+  have slots of their own, and suspended agents can give back theirs: see
+  [Agents that call
   agents](#agents-that-call-agents).
 - **It staggers a run's first wave.** In `run` and `run_indexed`, the first
   `max_live_agents` agents start `Stagger(batch=100, interval_s=0.5)` at a
@@ -257,7 +264,8 @@ SDK:
 
 - each agent's run is an `invoke_agent` span, with the agent's id in
   `gen_ai.agent.id`, and a `flowgentic.agent.suspend` event per suspension; a
-  failed agent's span has status ERROR, `error.type` and the exception;
+  failed agent's span has status ERROR, `error.type` and the exception; a
+  called run's span also carries its lineage, and joins its caller's trace;
 - `flowgentic.agents` counts the agents of runs in progress by
   `flowgentic.agent.state`, and the counter `flowgentic.agent.time` adds up
   agent-seconds by state and `flowgentic.agent.category` over every run in
@@ -550,6 +558,12 @@ process, through `InProcessAgents(host, group="called")`
 - **Each result names its group.** `AgentResult.group` is the group's name,
   or `None` for the default group, so `on_done` can tell a server's called
   runs from its batch.
+- **A called run's result names its caller.** A run that an agent tool's
+  call started (submitted in `Incoming.context()`) carries its lineage in
+  its result: `caller`, the caller's run id; `callee`, the agent id the
+  call named; `conversation`; `hops`, the call's hop count; and `call_key`,
+  the call's key, by which it joins its caller's call record. Others have
+  `None` and 0 ([Calls to other agents](tools.md#calls-to-other-agents)).
 - `host.groups` holds the groups given. Each run, or each `start`, reads it
   as it begins. `submit` raises `ValueError` for a group the host does not
   have. With the defaults, a host holds at most `max_live_agents` plus its
