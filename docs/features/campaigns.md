@@ -35,6 +35,10 @@ The next allocation runs the same code. Each agent goes on from its record:
 | `suspended` | the runner resumes it from its state; its pending tasks that ended are found, and the others run again under the same keys |
 | `queued`, or nothing | the runner starts it; an agent submitted with no input takes its recorded one |
 
+In a campaign an id names one agent, in every process: an agent submitted
+again after it ended, in the same process or a later one, gets its recorded
+end and does not run.
+
 ## Where it lives
 
 `FileStore(root)` keeps one file per key under `root`. Put it on a filesystem

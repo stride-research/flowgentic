@@ -33,9 +33,9 @@ from _basics import (
 )
 
 from flowgentic.campaign import AgentRecord, Campaign
-from flowgentic.host import Agent, AgentHost, AgentState, Suspended
-from flowgentic.loop import LoopOutput, LoopRunner
-from flowgentic.store import FileStore, MemoryStore
+from flowgentic.host import Agent, AgentHost, AgentState, Finished, Suspended
+from flowgentic.loop import Interrupt, Interruption, LoopOutput, LoopRunner
+from flowgentic.store import MISSING, FileStore, MemoryStore
 from flowgentic.tools import ToolRuntime, task_tool
 
 HERE = Path(__file__).resolve().parent
@@ -508,6 +508,60 @@ async def test_an_ended_agents_record_needs_no_runner_state(tmp_path):
     assert report.outcomes == {"failed": 1} and ended == {"a": None}
     (r,) = report.agents
     assert (r.status, r.error, r.suspensions, r.recorded) == ("failed", "ValueError: x", 2, True)
+
+
+def ask_a_human(question: str) -> str:
+    """Ask a human."""
+    raise Interrupt({"question": question})
+
+
+async def test_an_interrupted_agents_record_keeps_what_an_answer_resumes_from(tmp_path):
+    """The record of an agent stopped for a human keeps its interruptions: the
+    value, the tool call and its id, the history and the model calls, which
+    the runner deletes from its own state."""
+    store = FileStore(tmp_path, fsync=False)
+    first = await allocation(store, transport(("ask_a_human", {"question": "go on?"})), [ask_a_human])
+    report = await first.host.run(inputs(1))
+    await end(first)
+    assert report.outcomes == {"interrupted": 1}
+    record = await Campaign(FileStore(tmp_path, fsync=False), "screen").record("agent-0")
+    (stop,) = record.interrupts
+    assert record.status == "interrupted" and record.ended and isinstance(stop, Interruption)
+    assert stop.value == {"question": "go on?"} and stop.tool_call["id"] == "call-0"
+    assert stop.model_calls == 1 and stop.messages[-1]["tool_calls"][0]["id"] == "call-0"
+    assert first.campaign.store.keys() == []  # nothing in the runner's state
+
+
+async def test_an_agent_whose_record_cannot_be_read_fails_and_its_record_stays(tmp_path):
+    """A store that fails to read an agent's record fails the agent, which
+    did not run: its end is not recorded, so a later run runs it."""
+
+    class Away(FileStore):
+        away = True
+
+        def get(self, key, default=MISSING):
+            if self.away and "/agents/" in key:
+                raise OSError("the filesystem is away")
+            return super().get(key, default)
+
+    class Answers:
+        def __init__(self):
+            self.runs = 0
+
+        async def start(self, agent):
+            self.runs += 1
+            return Finished("ran")
+
+        resume = start
+
+    store = Away(tmp_path, fsync=False)
+    runner = Answers()
+    report = await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run([Agent("a", "go")])
+    assert report.outcomes == {"failed": 1} and "the filesystem is away" in report.agents[0].error
+    assert runner.runs == 0 and store.keys("campaign/c/agents/") == []
+    store.away = False
+    report = await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run([Agent("a", "go")])
+    assert report.outcomes == {"done": 1} and runner.runs == 1
 
 
 def test_records_are_plain_dicts_a_later_version_can_read(tmp_path):

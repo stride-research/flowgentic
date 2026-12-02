@@ -135,6 +135,7 @@ class Campaign:
 		self.owner: str | None = None
 		self._threads = threads
 		self._executor: ThreadPoolExecutor | None = None
+		self._finalizer: weakref.finalize | None = None
 		# The last write of each agent's record, so that its writes land in
 		# the order they were made, whoever stops waiting for them.
 		self._writes: dict[str, asyncio.Future] = {}
@@ -164,9 +165,10 @@ class Campaign:
 
 	def close(self) -> None:
 		"""End the campaign's threads, once their calls end."""
-		executor, self._executor = self._executor, None
-		if executor is not None:
-			executor.shutdown(wait=False)
+		finalizer, self._finalizer = self._finalizer, None
+		self._executor = None
+		if finalizer is not None:
+			finalizer()  # shuts the pool down, once
 
 	# --- agents ---------------------------------------------------------------------
 
@@ -347,7 +349,9 @@ class Campaign:
 			self._executor = ThreadPoolExecutor(
 				max_workers=self._threads, thread_name_prefix="flowgentic-campaign"
 			)
-			weakref.finalize(self, self._executor.shutdown, wait=False)
+			self._finalizer = weakref.finalize(
+				self, self._executor.shutdown, wait=False
+			)
 		call = partial(getattr(self.backend, name), *args)
 		return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 

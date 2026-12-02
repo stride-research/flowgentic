@@ -1187,8 +1187,10 @@ class AgentHost:
 				_telemetry.GEN_AI_AGENT_ID: agent.id,
 			},
 		) as span:
+			read = campaign is None  # whether the campaign's record was read
 			try:
 				record = None if campaign is None else await campaign.record(agent.id)
+				read = True
 				if record is not None and record.ended:
 					# It ended in an earlier process: nothing runs again.
 					output = _from_record(record, result)
@@ -1245,8 +1247,12 @@ class AgentHost:
 				result.t_end = time.time()
 				_agents.release_pending()
 				states.enter(agent.id, AgentState.DONE)
-		if campaign is not None and not result.recorded and result.status != "left":
-			await self._note(campaign.ended(agent, result, output), agent, ended=True)
+		# An agent whose record could not be read did not run: its record stays.
+		if read and campaign is not None and not result.recorded:
+			if result.status != "left":
+				await self._note(
+					campaign.ended(agent, result, output), agent, ended=True
+				)
 		if self.on_done is not None and result.status != "left":
 			try:
 				self.on_done(result, output)
