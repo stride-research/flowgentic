@@ -224,7 +224,7 @@ def _agent_tool(runtime: ToolRuntime, tool: AgentTool) -> BaseTool:
 			raise ToolSetupError(str(error)) from error
 		if error is not None:  # pragma: no cover - a call ends with a reply
 			raise ToolException(f"{tool.name} failed: {type(error).__name__}: {error}")
-		ok, value = tool.reads(job.result())
+		ok, value = tool.reads(job.result(), kwargs)
 		if not ok:
 			raise ToolException(value)
 		return _output(value)

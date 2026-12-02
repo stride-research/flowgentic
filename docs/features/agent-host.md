@@ -170,6 +170,25 @@ but the thread's state is gone by then: `graph.get_state` there finds an empty
 thread. And an agent id run again, as a conversation continued in a later host
 run, starts a fresh thread, without the earlier turns.
 
+A called agent in a [conversation](tools.md#conversations) runs on the
+thread `conversation_thread(agent, conversation)` instead of its run's id,
+and `delete_finished` leaves that thread: the transport's registry deletes it
+when the conversation expires (`forget`). If the thread's last turn stopped
+on a question (`interrupt()` in a tool), the next message is the answer,
+given with `Command(resume=...)`, so that `interrupt()` returns it. Any other
+message is the run's input: the `Turn`'s `input`, or the text as a user
+message in `messages`; so is a message the transport says is not the answer
+(`Turn.answers=False`), after a result for the question. The runner reads
+the thread before the run only when the last turn asked, or failed or was
+cancelled, so a conversation's other messages cost what LangGraph's own run
+reads and writes. A turn that failed or was cancelled leaves the thread
+as LangGraph saved it, its message included; the next message goes on from
+there, after a result for each tool call left without one, saying it was not
+run. The graph needs a checkpointer. Flowgentic's tools key a turn's tasks and
+calls by its thread, so that the answer's run finds those of the turn that
+asked: their records, and what a tool's `suspend`, `prepare` and `place` see,
+name the thread as the agent, not the run.
+
 Each resume is a new LangGraph run, which counts its steps against
 `recursion_limit` afresh. So `GraphRunner` also lets one agent resume at most
 `recursion_limit` times, and fails it with `GraphRecursionError` after that.
