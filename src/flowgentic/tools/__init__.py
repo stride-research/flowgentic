@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import json
 import logging
 import re
 import time
@@ -67,6 +68,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
+
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from flowgentic import _agents, _rhapsody, _telemetry
 from flowgentic._agents import TaskCancelled, ToolSetupError
@@ -255,6 +258,17 @@ def _adopt(key: str, job: asyncio.Future) -> None:
 	resume, ended or not."""
 	if _agents.current_agent() is not None and _agents.registered(key) is None:
 		_agents.register_pending(key, job)
+
+
+def _canonical(args: Mapping[str, Any]) -> str | None:
+	"""``args`` as JSON with sorted keys, pydantic models and the like in
+	their JSON form, to compare a remade call's arguments with a kept task's
+	(``ToolRuntime.recall_turn``); ``None`` for arguments with no JSON form,
+	which match nothing."""
+	try:
+		return json.dumps(to_jsonable_python(dict(args)), sort_keys=True)
+	except (TypeError, ValueError, PydanticSerializationError):
+		return None
 
 
 def _key_part(value: str) -> str:
@@ -901,19 +915,26 @@ class ToolRuntime:
 		``scope`` is the call's turn here; ``calls`` are the reply's task calls,
 		each its tool, its id and its arguments; ``kept`` the keys of the tasks
 		the same turn made before, as ``kept_turns`` lists them, else those
-		under ``scope``. Each call this process does not know gets the outcome
-		of a kept task of the same tool and arguments, one with the same call
-		id first, so that ``submit`` returns it and runs nothing; each kept
-		task goes to one call at most. A model server that gives each reply's
-		calls new ids still finds them. How many it read back. An outcome the
-		campaign cannot read is logged, and its call runs."""
+		under ``scope``. How many it read back.
+
+		The kept tasks are a multiset: each call this process does not know
+		gets the outcome of a kept task of the same tool and the same
+		arguments, compared as JSON with sorted keys, so that ``submit``
+		returns it and runs nothing; each kept task goes to one call at most.
+		A kept task with the call's id goes first, then the kept tasks in the
+		order they ended, the earliest process's first: identical calls take
+		them in that order. A model server that gives each reply's calls new
+		ids still finds them. Arguments with no JSON form match nothing, and
+		their call runs. A kept outcome may be the task's own error, which
+		``submit`` then returns, as ``recall`` does. An outcome the campaign
+		cannot read is logged, and its call runs."""
 		if self.campaign is None or not calls:
 			return 0
 		wanted = [
-			(self.key(agent_id, call_id, scope), tool, args)
+			(self.key(agent_id, call_id, scope), tool, _canonical(args))
 			for tool, call_id, args in calls
 		]
-		wanted = [w for w in wanted if not self._known(w[0])]
+		wanted = [w for w in wanted if w[2] is not None and not self._known(w[0])]
 		if not wanted:
 			return 0
 		if kept is None:
@@ -946,16 +967,17 @@ class ToolRuntime:
 					outcome,
 				)
 			elif outcome is not None:
-				free.append(outcome)
+				free.append((outcome, _canonical(outcome.args)))
+		free.sort(key=lambda kept: (kept[0].epoch, kept[0].t_end, kept[0].key))
 		matched: list[tuple[str, Any]] = []
 
-		def take(key: str, tool: TaskTool, args: dict, same_id: bool) -> bool:
+		def take(key: str, tool: TaskTool, args: str, same_id: bool) -> bool:
 			call = key.rsplit("/", 1)[-1]
-			for i, outcome in enumerate(free):
+			for i, (outcome, kept_args) in enumerate(free):
 				if same_id and outcome.key.rsplit("/", 1)[-1] != call:
 					continue
-				if outcome.tool == tool.name and outcome.args == dict(args):
-					matched.append((key, free.pop(i)))
+				if outcome.tool == tool.name and kept_args == args:
+					matched.append((key, free.pop(i)[0]))
 					return True
 			return False
 

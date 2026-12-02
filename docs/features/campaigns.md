@@ -98,12 +98,28 @@ later process makes a model call again, as for an agent that never
 suspended and starts again from its input, or one resumed from an earlier
 state than the process before reached, its task calls look for what the
 same turn ran in every earlier process. A model server gives each reply's
-calls new ids, so the calls are matched by tool and arguments: a call with
-the same tool and arguments as a task the turn ran before gets that task's
-outcome, and runs nothing; any other call runs, under a key of this
-process. Each kept task answers one call. The epoch keeps a key, and so a
-task's uid, from naming two calls: a server that numbers its calls per
-reply gives a remade turn's other call the same id.
+calls new ids, so the calls are matched by tool and arguments
+(`ToolRuntime.recall_turn`):
+
+- A call with the same tool and arguments as a task the turn ran before gets
+  that task's outcome, and runs nothing; any other call runs, under a key of
+  this process. Arguments are compared as JSON with sorted keys (a pydantic
+  model in its JSON form); a call whose arguments have no JSON form matches
+  nothing, and runs.
+- The kept tasks are a multiset: each answers one call at most. A kept task
+  with the call's id goes first, then the kept tasks in the order they
+  ended, the earliest process's first; identical calls in one turn take them
+  in that order.
+- The outcome may be the task's own error: the call gets it, as a call
+  recalled by its key does, and the model reads it.
+- The rest of the remade turn does not matter: a call with the same tool and
+  arguments is taken as already run, even if the model's other calls or
+  its text differ this time. A tool whose result is not set by its
+  arguments, as one that samples, returns the old result.
+
+The epoch keeps a key, and so a task's uid, from naming two calls: a server
+that numbers its calls per reply gives a remade turn's other call the same
+id.
 
 The runner lists an agent's kept tasks once per run, from the campaign's
 second process on: a directory listing on a `FileStore`.
@@ -235,7 +251,8 @@ a slot too.
   turns. Recovery is at least once.
 - A LangGraph agent that starts again from its input, as one whose process
   was killed before its first suspension, runs its tasks again: a new run's
-  tasks have new ids.
+  tasks have new ids, and the graph runner matches no calls by tool and
+  arguments.
 - A call to another agent (`agent_tool`) lasts only as long as its
   transport keeps it. A resumed caller fetches the reply by the callee's task
   id, which it saved, but `InProcessAgents` keeps its calls in the process:

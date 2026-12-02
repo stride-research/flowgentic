@@ -202,9 +202,11 @@ agent sooner than 0.7.1 did.
   a model call made again in a later process, as by an agent restarted from
   its input, or resumed from an earlier state than the process before
   reached, finds the tasks the same turn ran in earlier processes, matched
-  by tool and arguments, whatever ids the model server gives the calls this
-  time (`ToolRuntime.recall_turn`, `ToolRuntime.kept_turns`,
-  `Campaign.task_keys`); a key never names two calls. A second run of an
+  by tool and arguments (as JSON with sorted keys; each kept task answers
+  one call, in the order they ended; a kept error is returned), whatever ids
+  the model server gives the calls this time (`ToolRuntime.recall_turn`,
+  `ToolRuntime.kept_turns`, `Campaign.task_keys`); a key never names two
+  calls. A second run of an
   agent id in one process, and a conversation's turn, key their turns by a
   token of their own. The host warns when its campaign and its runtime's
   are two objects.

@@ -6,6 +6,8 @@ process of its own, killed while its agents wait. The stores and the record
 come first."""
 
 import asyncio
+import itertools
+import json
 import os
 import pickle
 import signal
@@ -18,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 from _basics import (
     FAST,
     RUNS,
@@ -2045,3 +2048,119 @@ async def test_a_remade_call_with_arguments_its_schema_refuses_runs_no_task(tmp_
     assert report.outcomes == {"done": 1} and second.tasks == []
     assert RUNS == {"measure 1.0": 1} and second.runtime.stats()["recalled"] == 1
     assert "Error" in answer(second.outputs["a"])
+
+
+# --- the matching rule ----------------------------------------------------------------
+
+SAMPLES = itertools.count(1)
+
+
+def sample(x: float) -> dict:
+    """A task whose result is not set by its arguments."""
+    count("sample")
+    return {"run": next(SAMPLES)}
+
+
+async def test_identical_calls_in_one_turn_take_the_kept_outcomes_in_order(tmp_path):
+    """The kept tasks are a multiset: a remade turn with three identical calls,
+    where two ran before, gets the two kept outcomes, in the order they
+    ended, and runs one task. A tool whose result is not set by its arguments
+    returns the old results."""
+    tool = task_tool(sample)
+    call = ("sample", {"x": 1.0})
+    first = await allocation(FileStore(tmp_path, fsync=False), PauseAt(new_ids([call, call]), 2), [tool])
+    await leave_in_a_model_call(first, [Agent("a", "go")])
+    assert RUNS == {"sample": 2}
+    kept = [await first.campaign.task_outcome(t.info.key) for t in first.tasks]
+    kept.sort(key=lambda o: (o.epoch, o.t_end, o.key))
+
+    second = await allocation(FileStore(tmp_path, fsync=False), ScriptedTransport(new_ids([call, call, call])), [tool])
+    report = await second.host.run([Agent("a", "go")])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.runtime.stats()["recalled"] == 2
+    assert RUNS == {"sample": 3} and len(second.tasks) == 1
+    results = [json.loads(m["content"]) for m in tool_results(second.outputs["a"].messages)]
+    assert results[:2] == [o.value for o in kept]
+    assert results[2] == second.tasks[0].value
+
+
+async def test_a_kept_error_answers_a_remade_call_and_its_task_does_not_run_again(tmp_path):
+    """A task that raised its own error is kept with it: the same call, made
+    again in a later process, gets that error, as a call recalled by its key
+    does, and the model reads it."""
+    tool = task_tool(broken)
+    first = await allocation(FileStore(tmp_path, fsync=False), PauseAt(new_ids([("broken", {"x": 1.0})]), 1), [tool])
+    await leave_in_a_model_call(first, [Agent("a", "go")])
+    second = await allocation(FileStore(tmp_path, fsync=False), ScriptedTransport(new_ids([("broken", {"x": 1.0})])), [tool])
+    report = await second.host.run([Agent("a", "go")])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.tasks == []
+    assert RUNS == {"broken": 1} and second.runtime.stats()["recalled"] == 1
+    assert "no convergence at 1.0" in answer(second.outputs["a"])
+
+
+class Opaque:
+    """An argument with no JSON form, equal to any other."""
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = object.__hash__
+
+
+class Point(BaseModel):
+    x: float
+    y: float
+
+
+async def test_recall_turn_compares_arguments_as_canonical_json():
+    """Arguments match when their JSON forms, keys sorted, are the same, a
+    pydantic model's included; arguments with no JSON form match nothing,
+    though Python finds them equal."""
+    from flowgentic.tools import TaskInfo
+
+    campaign = Campaign(MemoryStore(), "c")
+    await campaign.open()
+    sim = task_tool(simulate)
+
+    async def keep(call_id, args):
+        key = ToolRuntime.key("a", call_id, "t.1-1")
+        info = TaskInfo(key=key, agent_id="a", call_id=call_id, tool=sim.name, args=args, kwargs={})
+        await campaign.keep_task(key, info, None, value={"from": call_id})
+
+    await keep("k0", {"p": Point(x=1, y=2), "n": 3})
+    await keep("k1", {"o": Opaque()})
+    runtime = ToolRuntime(campaign=campaign)
+    kept = (await runtime.kept_turns("a", "t"))[1]
+    calls = [(sim, "n0", {"o": Opaque()}), (sim, "n1", {"n": 3, "p": {"y": 2.0, "x": 1.0}})]
+    assert await runtime.recall_turn("a", "t.2-1", calls, kept) == 1
+    assert runtime._ended[ToolRuntime.key("a", "n1", "t.2-1")]["from"] == "k0"
+    assert ToolRuntime.key("a", "n0", "t.2-1") not in runtime._ended
+
+
+async def test_recall_turn_takes_identical_kept_tasks_in_the_order_they_ended():
+    """Identical calls take the kept tasks of the earliest process first, then
+    in the order they ended, whatever their keys' order: epoch 10's key sorts
+    before epoch 9's, and a task that ended later can have the smaller id."""
+    from flowgentic.tools import TaskInfo
+
+    campaign = Campaign(MemoryStore(), "c")
+    await campaign.open()
+    sim = task_tool(simulate)
+
+    async def keep(epoch, call_id):
+        campaign.epoch = epoch
+        key = ToolRuntime.key("a", call_id, f"t.{epoch}-1")
+        info = TaskInfo(key=key, agent_id="a", call_id=call_id, tool=sim.name, args={"x": 1.0}, kwargs={})
+        await campaign.keep_task(key, info, None, value={"from": f"{epoch}/{call_id}"})
+        await asyncio.sleep(0.005)  # each ends after the one before
+
+    for epoch, call_id in [(9, "z"), (9, "a"), (10, "b")]:
+        await keep(epoch, call_id)
+    runtime = ToolRuntime(campaign=campaign)
+    kept = (await runtime.kept_turns("a", "t"))[1]
+    assert kept[0].endswith("t.10-1/b")  # listed first
+    calls = [(sim, f"n{i}", {"x": 1.0}) for i in range(3)]
+    assert await runtime.recall_turn("a", "t.11-1", calls, kept) == 3
+    got = [runtime._ended[ToolRuntime.key("a", f"n{i}", "t.11-1")]["from"] for i in range(3)]
+    assert got == ["9/z", "9/a", "10/b"]
