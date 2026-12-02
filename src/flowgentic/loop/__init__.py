@@ -136,7 +136,14 @@ from flowgentic import _agents, _telemetry
 from flowgentic._agents import AgentState, ToolSetupError
 from flowgentic.fleet import Fleet, Reply, _as_transport, _complete
 from flowgentic.fleet._transport import _sendable
-from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
+from flowgentic.host import (
+	Agent,
+	Finished,
+	Interrupted,
+	StateNotSaved,
+	Step,
+	Suspended,
+)
 from flowgentic.store import KeyValueStore, MemoryStore
 from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
 
@@ -620,6 +627,11 @@ class LoopRunner:
 			step = await self._loop(
 				agent_id, messages, calls, token, tasks or {}, fresh
 			)
+		except StateNotSaved:
+			# Its last saved state stays, for the process it resumes in.
+			self._saved.discard(agent_id)
+			self._tell_fleet(agent_id)
+			raise
 		except Exception:
 			await self._finish(agent_id)
 			raise
@@ -1026,19 +1038,28 @@ class LoopRunner:
 			# it by its task id, rather than send again.
 			state["agent_tasks"] = dict(sent)
 		key = self.key(agent_id)
-		if not self._store_waits("put"):
-			self.store.put(key, state)
-		else:
-			put = self._store_call("put", key, state)
-			try:
-				await asyncio.shield(put)
-			except asyncio.CancelledError:
-				# Ended while its state went in: the state goes once it is in, and
-				# a new run of this id waits until it has (``_settled``). One that
-				# leaves the process keeps it, to resume elsewhere.
-				then = self._put_kept if _agents.leaving() else self._put_after_end
-				self._track(agent_id, put, then)
+		try:
+			if not self._store_waits("put"):
+				self.store.put(key, state)
+			else:
+				put = self._store_call("put", key, state)
+				try:
+					await asyncio.shield(put)
+				except asyncio.CancelledError:
+					# Ended while its state went in: the state goes once it is in,
+					# and a new run of this id waits until it has (``_settled``).
+					# One that leaves the process keeps it, to resume elsewhere.
+					then = self._put_kept if _agents.leaving() else self._put_after_end
+					self._track(agent_id, put, then)
+					raise
+		except Exception as exc:
+			if not _agents.durable():
 				raise
+			# In a campaign, the state saved before stands: the agent leaves,
+			# to resume from it, rather than fail for the store's error.
+			raise StateNotSaved(
+				f"could not save agent {agent_id}'s state ({type(exc).__name__}: {exc})"
+			) from exc
 		self.store_puts += 1
 		self.suspensions += 1
 		self._saved.add(agent_id)
@@ -1086,7 +1107,8 @@ class LoopRunner:
 		the state in the store when the host returned, and a process that ended
 		next would lose the delete.
 		A put that is still on its way is not this state: ``_save`` follows it with
-		a delete of its own, in the background."""
+		a delete of its own, in the background. In a campaign the state goes once
+		its host has recorded the end, as in ``_finish``."""
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
@@ -1094,6 +1116,10 @@ class LoopRunner:
 					# Not ended: its host stopped it to resume in another process,
 					# which reads this state back.
 					return
+				if _agents.durable() and _agents.at_agent_end(
+					agent_id, partial(self._delete, agent_id)
+				):
+					return  # once its host has recorded the end
 				try:
 					self.store.delete(self.key(agent_id))
 					self.store_deletes += 1
@@ -1108,10 +1134,15 @@ class LoopRunner:
 		delete goes on all the same, and the fleet is told once. An agent that
 		leaves its host meanwhile has ended all the same: its end stands, and
 		the cancel is not raised, so that its host records the end rather than
-		a leave that its deleted state could not resume from."""
+		a leave that its deleted state could not resume from. In a campaign the
+		state goes once its host has recorded the end (``_agents.durable``)."""
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
+				if _agents.durable() and _agents.at_agent_end(
+					agent_id, partial(self._delete, agent_id)
+				):
+					return
 				call = self._delete(agent_id)
 				if call is not None:
 					# ``wait`` neither cancels the call with this task, nor raises its

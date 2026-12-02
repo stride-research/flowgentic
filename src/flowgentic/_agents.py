@@ -242,6 +242,7 @@ class _Agent:
 		"at_end",
 		"replies",
 		"leaving",
+		"durable",
 	)
 
 	def __init__(
@@ -260,6 +261,8 @@ class _Agent:
 		self.at_end: list[Callable[[], None]] = []
 		# Its host stops it to resume elsewhere: not a cancel (``leaving``).
 		self.leaving = False
+		# Its host records its end in a campaign (``durable``).
+		self.durable = False
 
 	def open(self, state: AgentState) -> None:
 		self._open[state] += 1
@@ -297,9 +300,26 @@ def leaving() -> bool:
 	"""Whether the current agent is leaving its process rather than ending: its
 	host stops it, with ``stop(leave=True)``, so that it resumes in another
 	process from what its runner saved. A runner keeps such an agent's state,
-	where a cancel would delete it, and leaves its tasks and calls running."""
+	where a cancel would delete it, and leaves its tasks and calls running.
+	Only while the current task is being cancelled: a ``CancelledError`` that
+	a tool raises of its own accord fails the agent, which then ends."""
 	agent = _current.get()
-	return agent is not None and agent.leaving
+	if agent is None or not agent.leaving:
+		return False
+	try:
+		task = asyncio.current_task()
+	except RuntimeError:  # no event loop runs
+		return False
+	return task is not None and task.cancelling() > 0
+
+
+def durable() -> bool:
+	"""Whether the current agent's host records it in a campaign. Its end is
+	recorded before what ``at_agent_end`` registered runs: a runner that
+	deletes an ended agent's state there leaves no gap in which a process
+	killed would find neither the state nor the end."""
+	agent = _current.get()
+	return agent is not None and agent.durable
 
 
 def agent_of(host: object) -> _Agent | None:

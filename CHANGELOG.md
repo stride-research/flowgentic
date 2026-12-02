@@ -130,13 +130,24 @@ agent sooner than 0.7.1 did.
   any cancel nobody asked for makes the agents leave as well (a host that
   fails, a `run` cancelled from outside, an `async with` block that raises,
   an event loop that ends with the host running); only `stop(drain=False)`
-  and a caller that cancels an agent's future end them as `cancelled`. `InProcessAgents` replies `lost` for a called run that
-  left its host.
+  and a caller that cancels an agent's future end them as `cancelled`, and
+  the campaign records that end, for agents still waiting for a slot too.
+  `InProcessAgents` replies `lost` for a called run that left its host.
 - `AgentResult.recorded`: the result came from a campaign's record, and
   nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
   from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
   agent's state; a runner may have one, and a host with a campaign resumes
-  an agent only when it says so.
+  an agent only when it says so. `GraphRunner.saved` says no, and deletes
+  the thread its checkpointer kept, so that the agent starts on a fresh one.
+- **`StateNotSaved`** (`flowgentic.host`): in a campaign, `LoopRunner` raises
+  it when its store fails to save an agent's state, and the host makes the
+  agent leave rather than fail, to resume from the state saved before.
+  Outside a campaign the agent fails with the store's error, as before.
+- In a campaign, the host records an agent's end after `on_done` (with its
+  `callback_error`, also in `AgentRecord`) and before the runner deletes the
+  agent's state, so a process killed between the two leaves the end.
+- `Door` refuses a host with a campaign: a door keeps its campaign in memory
+  for now.
 
 ### Changed
 

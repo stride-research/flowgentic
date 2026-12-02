@@ -109,6 +109,11 @@ on a laptop.
   that ends while such a put is in flight should `await runner.aclose()`, which
   waits for them, up to `timeout` seconds (30); `deletes_left` in
   `runner.stats()` counts those still on their way when the runner closed.
+  In a campaign, an ended agent's state goes once its host has recorded the
+  end, off the event loop: `await runner.aclose()` waits for those deletes
+  too. A store that fails to save an agent's state there raises
+  `StateNotSaved`, and the agent leaves rather than fail: it resumes from
+  the state saved before.
 - **It never runs a call twice.** A task or MCP call is keyed by the agent, the
   turn (a token of the runner's own, the number of the agent's run on it, and
   the number of the model call that made it) and the call's id. When the

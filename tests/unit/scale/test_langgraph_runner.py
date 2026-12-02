@@ -507,3 +507,54 @@ async def test_a_suspension_leaves_nothing_for_the_collector(calls):
         gc.enable()
     assert left == []
     assert left_at_end == []
+
+
+async def test_a_campaigns_host_starts_a_graph_agent_on_a_fresh_thread(tmp_path):
+    """GraphRunner cannot resume from another process yet: a campaign's host
+    starts its agents again (``saved`` is False). The thread a durable
+    checkpointer kept goes first: started on it, LangGraph would add the input
+    to the suspended run's messages, after a tool call with no result."""
+    from flowgentic.campaign import Campaign
+    from flowgentic.langgraph import KeyValueSaver
+    from flowgentic.store import FileStore
+
+    store = FileStore(tmp_path, fsync=False)
+    seen = []
+    answer = calls_then_answer(("slow_task", {"x": 1.0}))
+
+    def script(messages):
+        seen.append([m.type for m in messages])
+        return answer(messages)
+
+    def runner():
+        graph = react_graph(Scripted(script=script), [slow_task], KeyValueSaver(Campaign(store, "c").store))
+        return GraphRunner(graph)
+
+    # A process that ended with its agent suspended: its thread holds the run.
+    agent = Agent("agent-0", {"messages": [HumanMessage("go")]})
+    assert isinstance(await runner().start(agent), Suspended)
+    assert seen == [["human"]]
+    seen.clear()
+    TASKS.clear()  # the next process knows none of its tasks
+
+    outputs = {}
+    host = AgentHost(runner(), stagger=FAST, campaign=Campaign(store, "c"), on_done=collect_outputs(outputs))
+    report = await host.run([agent])
+    assert report.outcomes == {"done": 1}
+    assert seen == [["human"], ["human", "ai", "tool"]]
+    assert "result 2.0" in outputs["agent-0"]["messages"][-1].content
+
+
+def collect_outputs(outputs: dict):
+    return lambda result, output: outputs.__setitem__(result.id, output)
+
+
+async def test_saved_logs_a_thread_it_cannot_delete(caplog):
+    class Stuck(InMemorySaver):
+        async def adelete_thread(self, thread_id):
+            raise OSError("read-only")
+
+    graph = react_graph(Scripted(script=calls_then_answer()), [], Stuck())
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        assert await GraphRunner(graph).saved("agent-0") is False
+    assert "could not delete agent agent-0's thread" in caplog.text

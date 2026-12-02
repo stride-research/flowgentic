@@ -71,6 +71,9 @@ ENDED = frozenset({"done", "failed", "interrupted", "cancelled"})
 
 _VERSION = 1
 
+# What a store's put raises for a value pickle cannot take.
+_UNPICKLABLE = (pickle.PicklingError, TypeError, AttributeError)
+
 
 @dataclass(frozen=True, slots=True)
 class AgentRecord:
@@ -82,7 +85,8 @@ class AgentRecord:
 	``suspended`` here until its next suspension or its end: the host's
 	``AgentStates`` say what it does now. ``suspensions`` counts them over
 	every process the agent ran in. ``output``, ``error`` and ``interrupts``
-	are its end's, as the host gave them to ``on_done``. ``epoch``: the
+	are its end's, as the host gave them to ``on_done``; ``callback_error``,
+	the error ``on_done`` raised, if it did. ``epoch``: the
 	campaign's epoch when it was written; ``updated``: when, ``time.time()``.
 	"""
 
@@ -93,6 +97,7 @@ class AgentRecord:
 	suspensions: int = 0
 	output: Any = None
 	error: str | None = None
+	callback_error: str | None = None
 	interrupts: tuple[Any, ...] = ()
 	epoch: int = 0
 	updated: float = 0.0
@@ -226,19 +231,25 @@ class Campaign:
 			},
 		)
 
-	def ended(self, agent: Agent, result: AgentResult, output: Any) -> asyncio.Future:
+	def ended(
+		self, agent: Agent, result: AgentResult, output: Any, *, ran: bool = True
+	) -> asyncio.Future:
 		"""Record how the agent ended, with its output; for the host, as
-		``suspended``. An output or interrupts that cannot be pickled are left
-		out, and logged."""
+		``suspended``. An agent that did not run in this process (``ran=False``),
+		as one cancelled while it waited for a slot, keeps its recorded
+		suspensions, and its recorded input if it was given none; one recorded
+		as ended keeps its record whole. What cannot be pickled is left out, and
+		logged: the output and interrupts, then the input."""
 		data = {
 			"status": result.status,
 			"input": agent.input,
 			"suspensions": result.suspensions,
 			"output": output,
 			"error": result.error,
+			"callback_error": result.callback_error,
 			"interrupts": list(result.interrupts),
 		}
-		return self._write(agent.id, data)
+		return self._write(agent.id, data, unrun=not ran)
 
 	async def flush(self) -> None:
 		"""Wait for the writes on their way: agents' records and tasks'
@@ -248,36 +259,61 @@ class Campaign:
 				*self._writes.values(), *self._kept, return_exceptions=True
 			)
 
-	def _write(self, agent_id: str, data: dict) -> asyncio.Future:
+	def _write(
+		self, agent_id: str, data: dict, *, unrun: bool = False
+	) -> asyncio.Future:
 		"""Write the agent's record, after its earlier writes, as a task of its
 		own: a caller that stops waiting leaves it to land. Its error goes to
-		the caller that awaits it."""
+		the caller that awaits it. ``unrun``: the agent did not run in this
+		process, so the record it replaces says more (``ended``)."""
 		data.update(v=_VERSION, epoch=self.epoch, updated=time.time())
 		before = self._writes.get(agent_id)
-		write = asyncio.ensure_future(self._write_after(before, agent_id, data))
+		write = asyncio.ensure_future(self._write_after(before, agent_id, data, unrun))
 		self._writes[agent_id] = write
 		write.add_done_callback(partial(self._written, agent_id))
 		return write
 
 	async def _write_after(
-		self, before: asyncio.Future | None, agent_id: str, data: dict
+		self,
+		before: asyncio.Future | None,
+		agent_id: str,
+		data: dict,
+		unrun: bool,
 	) -> None:
 		if before is not None:
 			# However it ended: ``wait`` raises nothing of it.
 			await asyncio.wait({before})
 		key = self.agent_key(agent_id)
+		if unrun:
+			old = await self._call("get", key, None)
+			if isinstance(old, dict):
+				if old.get("status") in ENDED:
+					return  # it ended in an earlier process: that end stands
+				data = {**data, "suspensions": old.get("suspensions", 0)}
+				if data["input"] is None:
+					data["input"] = old.get("input")
 		try:
 			await self._call("put", key, data)
-		except (pickle.PicklingError, TypeError, AttributeError) as exc:
-			# What the agent returned cannot go to the store: its end can.
-			log.warning(
-				"agent %s's record keeps no output (%s: %s)",
-				agent_id,
-				type(exc).__name__,
-				exc,
-			)
-			data = {**data, "output": None, "interrupts": []}
+			return
+		except _UNPICKLABLE as exc:
+			error = exc
+		# What the agent took or returned cannot go to the store: where it is
+		# can. Without its record, an agent that ended would run again.
+		dropped = "output"
+		data = {**data, "output": None, "interrupts": []}
+		try:
 			await self._call("put", key, data)
+		except _UNPICKLABLE as exc:
+			error, dropped = exc, "input or output"
+			data["input"] = None
+			await self._call("put", key, data)
+		log.warning(
+			"agent %s's record keeps no %s (%s: %s)",
+			agent_id,
+			dropped,
+			type(error).__name__,
+			error,
+		)
 
 	def _written(self, agent_id: str, write: asyncio.Future) -> None:
 		if self._writes.get(agent_id) is write:
@@ -381,6 +417,7 @@ def _record(agent_id: str, data: dict) -> AgentRecord:
 		suspensions=data.get("suspensions", 0),
 		output=data.get("output"),
 		error=data.get("error"),
+		callback_error=data.get("callback_error"),
 		interrupts=tuple(data.get("interrupts") or ()),
 		epoch=data.get("epoch", 0),
 		updated=data.get("updated", 0.0),

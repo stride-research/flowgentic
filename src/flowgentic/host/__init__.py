@@ -124,6 +124,7 @@ __all__ = [
 	"Runner",
 	"Slots",
 	"Stagger",
+	"StateNotSaved",
 	"Suspended",
 	"activity",
 	"current_agent",
@@ -149,6 +150,7 @@ def _from_record(record: Any, result: AgentResult) -> Any:  # noqa: ANN401
 	earlier process; its recorded output."""
 	result.status = record.status
 	result.error = record.error
+	result.callback_error = record.callback_error
 	result.interrupts = record.interrupts
 	result.suspensions = record.suspensions
 	result.recorded = True
@@ -189,6 +191,12 @@ class Interrupted:
 
 
 Step = Finished | Suspended | Interrupted
+
+
+class StateNotSaved(RuntimeError):
+	"""A runner could not save an agent's state as the agent suspended, as when
+	its store fails for a moment. The agent fails; in a campaign it leaves
+	instead, and resumes from its last durable point in the next process."""
 
 
 class Runner(Protocol):
@@ -1160,15 +1168,15 @@ class AgentHost:
 		exc: BaseException | None = None
 		s.handles.pop(task, None)
 		if task.cancelled():  # by this host, or from outside
-			by_caller = future is not None and future.cancelled()
+			leaves = self._leaves(s, future is not None and future.cancelled())
 			if result.status == "pending" and s.mode != _RUN:
 				# Cancelled before its first step: it never started. Agents of
 				# run stay pending, as when run is cancelled.
-				result.status = "left" if s.leaving and not by_caller else "cancelled"
+				result.status = "left" if leaves else "cancelled"
 				self.states.enter(agent_id, AgentState.DONE)
-			left = result.status == "left" or (
-				result.status == "pending" and s.leaving and not by_caller
-			)
+				if result.status == "cancelled" and type(held) is _Submitted:
+					self._record_cancel(held.agent, result)
+			left = result.status == "left" or (result.status == "pending" and leaves)
 			s.outcomes["left" if left else "cancelled"] += 1
 		elif (exc := task.exception()) is not None:
 			# Neither an Exception nor the host's cancellation: it stops the host.
@@ -1215,6 +1223,34 @@ class AgentHost:
 			if not _by_caller(s.tasks.get(task)):
 				handle.leaving = True
 
+	def _leaves(self, s: _Session, by_caller: bool) -> bool:
+		"""Whether a cancel makes an agent leave rather than end: when the host
+		leaves, and, in a campaign, unless the cancel is an explicit one
+		(``stop(drain=False)``, or its caller's, ``by_caller``). One nothing
+		asked for, as when ``asyncio.run`` ends with the host running, must
+		not end a campaign's agent."""
+		if by_caller:
+			return False
+		return s.leaving or (self.campaign is not None and not s.ending)
+
+	def _record_cancel(self, agent: Agent, result: AgentResult) -> None:
+		"""Record, in a campaign, the end of an agent cancelled before it ran,
+		by its caller or by ``stop(drain=False)``: it is not run again. The
+		write lands on its own; the host's end waits for it (``flush``)."""
+		if self.campaign is not None:
+			write = self.campaign.ended(agent, result, None, ran=False)
+			write.add_done_callback(partial(self._noted, agent.id))
+
+	def _noted(self, agent_id: str, write: asyncio.Future) -> None:
+		if not write.cancelled() and (exc := write.exception()) is not None:
+			log.warning(
+				"could not write agent %s's record in campaign %s (%s: %s)",
+				agent_id,
+				self.campaign.name,
+				type(exc).__name__,
+				exc,
+			)
+
 	def _mark_ending(self, s: _Session) -> None:
 		"""Make the live agents end as ``cancelled`` when they are cancelled,
 		a campaign's too: ``stop(drain=False)`` asked for it."""
@@ -1247,8 +1283,10 @@ class AgentHost:
 		self, s: _Session, entry: _Submitted, status: str | None = None
 	) -> None:
 		"""End a submitted agent that never started, as ``cancelled``, or as
-		``left`` when the host's agents leave, unless ``status`` says: it
-		leaves its group's queue at once, with its future and its context."""
+		``left`` when a cancel makes agents leave (``_leaves``), unless
+		``status`` says: it leaves its group's queue at once, with its future
+		and its context. A campaign records a cancel: the agent is not run
+		again."""
 		agent, context = entry.agent, entry.context
 		entry.agent = entry.context = None
 		queue = entry.group.queue
@@ -1258,11 +1296,13 @@ class AgentHost:
 		self.states.enter(agent.id, AgentState.DONE)
 		self.states._retire(agent.id)
 		if status is None:
-			left = s.leaving and not entry.future.cancelled()
+			left = self._leaves(s, entry.future.cancelled())
 			status = "left" if left else "cancelled"
 		s.outcomes[status] += 1
+		result = AgentResult(agent.id, status=status, group=entry.group.name)
+		if status == "cancelled":
+			self._record_cancel(agent, result)
 		if not entry.future.done():
-			result = AgentResult(agent.id, status=status, group=entry.group.name)
 			_lineage(result, _agents.incoming(context))
 			entry.future.set_result((result, None))
 
@@ -1329,13 +1369,10 @@ class AgentHost:
 		"""Run one agent to its end; its output. ``_collect`` counts it."""
 		handle = _agents.set_current_agent(agent.id, self.states, s.owner)
 		s.handles[asyncio.current_task()] = handle
-		# A cancel makes it leave rather than end when the host leaves; in a
-		# campaign, too, unless the cancel is an explicit one (``stop(drain=
-		# False)``, or its caller's): one that nothing asked for, as when
-		# ``asyncio.run`` ends with the host still running, must not end it.
-		leaves = s.leaving or (self.campaign is not None and not s.ending)
-		if leaves and not _by_caller(s.tasks.get(asyncio.current_task())):
+		# Whether a cancel will make it leave rather than end (``_leaves``).
+		if self._leaves(s, _by_caller(s.tasks.get(asyncio.current_task()))):
 			handle.leaving = True
+		handle.durable = self.campaign is not None
 		states = self.states
 		result.t_start = time.time()
 		states.enter(agent.id, AgentState.WORKING)
@@ -1395,7 +1432,13 @@ class AgentHost:
 						output = step.output
 			except (Exception, asyncio.CancelledError) as exc:
 				task = asyncio.current_task()
-				if isinstance(exc, asyncio.CancelledError) and task.cancelling():
+				if isinstance(exc, StateNotSaved) and campaign is not None:
+					# Its last durable point stands: it resumes from there in the
+					# next process, rather than end for a store's failure.
+					result.status = "left"
+					log.warning("agent %s leaves: %s", agent.id, exc)
+					span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
+				elif isinstance(exc, asyncio.CancelledError) and task.cancelling():
 					# This task was cancelled, as the host does when it stops:
 					# end the agent here, then let the task end cancelled. One
 					# that leaves the host has not ended, unless its caller
@@ -1414,25 +1457,40 @@ class AgentHost:
 					log.debug("agent %s failed", agent.id, exc_info=True)
 					span.record_exception(exc)
 					span.set_status(Status(StatusCode.ERROR, result.error))
-				span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
+				if result.status != "left":
+					span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
 			finally:
 				result.t_end = time.time()
 				if result.status != "left":
 					handle.leaving = False  # it ended: its runner forgets it
-				_agents.release_pending()
+				if campaign is None:
+					_agents.release_pending()
+				else:
+					# Ended: its states stay DONE. What waits for its end, as its
+					# runner's delete of its state, waits for its record too.
+					handle.finished = True
 				states.enter(agent.id, AgentState.DONE)
-		# An agent whose record could not be read did not run: its record stays.
-		if read and campaign is not None and not result.recorded:
-			if result.status != "left":
-				await self._note(
-					campaign.ended(agent, result, output), agent, ended=True
-				)
-		if self.on_done is not None and result.status != "left":
-			try:
-				self.on_done(result, output)
-			except Exception as exc:
-				result.status = "failed"
-				result.callback_error = f"{type(exc).__name__}: {exc}"[:500]
+		try:
+			if self.on_done is not None and result.status != "left":
+				try:
+					self.on_done(result, output)
+				except Exception as exc:
+					result.status = "failed"
+					result.callback_error = f"{type(exc).__name__}: {exc}"[:500]
+			# In a campaign, the end is recorded after on_done, so that the record
+			# says what the result does, and before the runner deletes the
+			# agent's state (at the release below): a process killed between
+			# the two leaves an ended record, not a state-less suspended one.
+			# An agent whose record could not be read did not run: its record
+			# stays.
+			if read and campaign is not None and not result.recorded:
+				if result.status != "left":
+					await self._note(
+						campaign.ended(agent, result, output), agent, ended=True
+					)
+		finally:
+			if campaign is not None:
+				_agents.release_pending()
 
 		if cancelled is not None:
 			raise cancelled

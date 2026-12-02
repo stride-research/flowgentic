@@ -91,7 +91,9 @@ this log; it never asks the batch scheduler anything.
 
 The door runs in the campaign's own process, and the harness starts that
 process as a local MCP server over stdio. The campaign lives in memory: it
-ends when the harness closes the server. Run it where the campaign may run.
+ends when the harness closes the server, and a door refuses a host with a
+durable campaign ([Campaigns](campaigns.md)) for now. Run it where the
+campaign may run.
 On a cluster's login node, that means light campaigns only: facilities keep
 login nodes for light work.
 

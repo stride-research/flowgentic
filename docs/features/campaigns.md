@@ -63,9 +63,12 @@ that lists its keys, as `FileStore` and `MemoryStore` do.
 ## What is kept, and when
 
 - **Agents.** The host writes an agent's record when it suspends (with the
-  task keys it waits on) and when it ends (with its output). An agent resumed
-  from a suspension stays `suspended` in its record until its next suspension
-  or its end.
+  task keys it waits on) and when it ends (with its output), after `on_done`
+  and before the runner deletes the agent's state: an `on_done` that raises
+  makes the record `failed`, with its `callback_error`. An agent resumed from a
+  suspension stays `suspended` in its record until its next suspension or its
+  end. A record keeps the agent's input, not its `config`; an input or output
+  that cannot be pickled is left out, and logged.
 - **Tasks.** `ToolRuntime(campaign=...)` keeps each task's outcome, its value
   or its own error, before its agent is told. A resumed agent's pending task
   that ended in the earlier allocation is found there, and nothing runs. A
@@ -86,10 +89,15 @@ admitted yet, which are withdrawn. Agents not started yet are withdrawn as
 leaves has ended, and is recorded so. `stop(leave=True)` also ends a `run`,
 called from outside its agents.
 
+A store's error as the runner saves an agent's state is the store's, not the
+agent's: the agent leaves, with a warning, and resumes from the state saved
+before, or starts again if there is none (`StateNotSaved`).
+
 End an allocation in this order: leave, then close the RHAPSODY session,
 whose end cancels the tasks still running, then `await campaign.flush()`, for
 the outcomes of tasks that ended meanwhile, and `await runner.aclose()`, for
-the states still on their way to the store; then stop the models. The tasks
+the states still on their way to the store, and the deletes of ended agents'
+states; then stop the models. The tasks
 cancelled with the session are not kept, and run again in the next
 allocation.
 
@@ -100,25 +108,33 @@ outside, as by a signal handler that cancels the main task, an `async with
 host:` block that raises, and `asyncio.run` ending with the host still
 running. The agents leave. Only an explicit cancel ends them:
 `stop(drain=False)`, or a caller that cancels an agent's future. They end as
-`cancelled`, and the campaign records them as ended.
+`cancelled`, and the campaign records them as ended, those still waiting for
+a slot too.
 
 ## Limits
 
 - One host process holds a campaign at a time. Each `open` (the host opens
   its campaign as it starts) takes the next epoch, and the records carry it,
-  but nothing yet stops an older process still running.
+  but nothing yet stops an older process still running. A second process
+  resumes the agents the first still runs, runs their pending tasks again, and
+  deletes states the first reads: an agent the first finished can end `failed`
+  in the second, and the record keeps whichever end lands last.
 - An agent that never suspended restarts from its input in the next
-  allocation, and its tasks run again. So does one whose runner deleted its
-  state as it ended, in a process that died before the host recorded the end:
-  recovery is at least once.
+  allocation, and its tasks run again. Only a resumed agent's pending tasks
+  are looked up in the campaign: a task that ended after its agent's last
+  suspension, as one the agent did not suspend on, runs again when the model
+  call that made it is made again. Recovery is at least once.
 - A call to another agent (`agent_tool`) lasts only as long as its
   transport keeps it. A resumed caller fetches the reply by the callee's task
   id, which it saved, but `InProcessAgents` keeps its calls in the process:
   in the next allocation the call is `lost`. The campaign does not keep
   agent calls' replies yet.
-- `GraphRunner` keeps its agents' state through its checkpointer, but has no
-  `saved` yet: in a new process its agents start again from their input, on
-  the thread the checkpointer kept.
+- `GraphRunner` keeps its agents' state through its checkpointer, but cannot
+  resume them in a new process yet: a campaign's host starts them again from
+  their input, on a fresh thread. Its `saved` deletes the thread the
+  checkpointer kept first, which a run started on it would otherwise extend.
+- The front door (`Door`) does not take a host with a campaign yet: it keeps
+  its campaign in memory.
 - An `interrupted` agent has ended: its record keeps its interruptions, and
   submitting its id again returns the recorded result rather than run it.
 - Each suspension waits for its record's write, and each task's end for its
