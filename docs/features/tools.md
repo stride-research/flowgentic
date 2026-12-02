@@ -567,7 +567,8 @@ await conversations.aclose()  # the campaign's end: every conversation's state g
   `conversation/<agent>/<conversation>` in its store, one get and one put a
   message; `GraphRunner` keeps a LangGraph thread of that name in its graph's
   checkpointer. Neither keeps anything of a conversation in the process
-  between messages.
+  between messages. A turn's model calls through a fleet name the
+  conversation as their spans' `gen_ai.conversation.id`.
 - **An answer resumes the step.** An agent that asks a question mid-tool-call,
   with an inline tool that raises `Interrupt` (or LangGraph's `interrupt()`),
   ends its turn as interrupted, and the reply is `input_required`. The next

@@ -237,6 +237,7 @@ class _Agent:
 		"finished",
 		"at_end",
 		"replies",
+		"conversation",
 	)
 
 	def __init__(
@@ -250,6 +251,7 @@ class _Agent:
 		self.host = host
 		self.finished = False
 		self.replies: dict[str, float] = {}
+		self.conversation: str | None = None
 		self._open = [0] * _N
 		self.registered: dict[str, asyncio.Future] = {}
 		self.at_end: list[Callable[[], None]] = []
@@ -302,6 +304,21 @@ def current_agent() -> str | None:
 	an inline tool, sync or async, reads its agent here under either runner."""
 	agent = _current.get()
 	return None if agent is None else agent.id
+
+
+def set_conversation(conversation: str | None) -> None:
+	"""Name the conversation the current agent's run is a turn of: a runner
+	calls it when it runs a conversation's message. The run's model calls
+	through a fleet name it as their ``gen_ai.conversation.id``."""
+	agent = _current.get()
+	if agent is not None:
+		agent.conversation = conversation
+
+
+def current_conversation() -> str | None:
+	"""The conversation the current agent's run is a turn of, or ``None``."""
+	agent = _current.get()
+	return None if agent is None else agent.conversation
 
 
 def note_reply(agent_id: str, t: float, call_ids: Iterable[str]) -> None:

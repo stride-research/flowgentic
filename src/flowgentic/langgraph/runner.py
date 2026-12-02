@@ -253,6 +253,7 @@ class GraphRunner:
 		self._resumes.pop(agent.id, None)
 		config = self._config(agent)
 		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
 			# A cancelled turn of the conversation ends its run first.
 			await self._turns.enter(config["configurable"]["thread_id"], agent.id)
 			value = await self._turn(agent.input, config)
@@ -296,6 +297,8 @@ class GraphRunner:
 			await saver.adelete_thread(thread)
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
 		config = self._config(agent)
 		limit = self._limit(config)
 		count = self._count(agent.id)

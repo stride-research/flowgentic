@@ -413,6 +413,7 @@ class LoopRunner:
 		``Turn`` from its conversation's state."""
 		await self._settled(agent.id)
 		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
 			return await self._turn(agent.id, agent.input)
 		messages = _answer_skipped(_messages(agent.input))
 		token = f"{self._token}-{next(self._runs)}"
@@ -460,6 +461,8 @@ class LoopRunner:
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
 		await self._settled(agent.id)
 		state = await self._stored("get", self.key(agent.id), None)
 		self.store_gets += 1

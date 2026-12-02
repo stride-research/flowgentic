@@ -85,7 +85,8 @@ is the model's business, not the fleet's.
 for admission, tries and outages included, with the request's and the
 response's model, the server's address and port, the finish reasons, the
 usage the server reported (input, output, cached input and reasoning tokens),
-the agent's id as ``gen_ai.conversation.id``, and the call's own: its wait for
+the agent's id as ``gen_ai.conversation.id`` (in a conversation's turn, the
+conversation's), and the call's own: its wait for
 admission, the requests sent again and the time spent on them, the gap since
 the agent's previous call and the tool before. With the LangChain adapter,
 and OpenTelemetry's LangChain instrumentation on, the instrumentation's span
@@ -1383,7 +1384,10 @@ class Fleet:
 		asked = time.monotonic()
 		attrs = {_telemetry.FLEET_NAME: core.name, _telemetry.FLEET_REPLICA: i}
 		transport = core.replicas[i]
-		span_attrs = {**attrs, _telemetry.GEN_AI_CONVERSATION_ID: agent_id}
+		# A call of a conversation's turn names the conversation; any other,
+		# its agent.
+		conversation = _agents.current_conversation() or agent_id
+		span_attrs = {**attrs, _telemetry.GEN_AI_CONVERSATION_ID: conversation}
 		if state.last_end is not None:
 			span_attrs[_telemetry.FLEET_GAP] = asked_at - state.last_end
 		if after_tool is not None:

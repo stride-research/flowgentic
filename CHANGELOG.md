@@ -62,6 +62,9 @@ predate this changelog, so their changes are not listed here.
     expired ones are deleted, a new conversation gets `busy`.
   - `agent_tool(conversations=True)` lets the model name a conversation
     (`ConversationArgs`), and what it reads of a reply names the reply's.
+  - A turn's model calls through a fleet name the conversation as their
+    `chat` spans' `gen_ai.conversation.id`, the same over its turns; other
+    calls still name the agent.
   - A transport without a registry rejects a call that names a conversation;
     the defaults are unchanged otherwise.
 - `ToolRuntime.submit` and `call_agent`: a run that finds a running task or

@@ -9,6 +9,7 @@ import time
 import pytest
 from _basics import ScriptedTransport, reply, until
 
+from flowgentic.fleet import Fleet
 from flowgentic.host import Agent, AgentHost, Stagger
 from flowgentic.loop import Interrupt, LoopRunner
 from flowgentic.store import MemoryStore
@@ -593,3 +594,20 @@ async def test_forget_waits_for_a_running_turn():
         await served.runner.forget("b", first.conversation)
         await served.transport.fetch(call, sent.task_id)
     assert served.store.conversations() == []
+
+
+async def test_a_turns_model_calls_name_the_conversation(span_exporter):
+    """Through a fleet, a model call of a conversation's turn is a ``chat``
+    span whose ``gen_ai.conversation.id`` is the conversation, the same over
+    its turns; an agent that is no conversation's turn names its own id."""
+    served = Served(model=Fleet([ScriptedTransport(echo)], name="turns"))
+    async with served.host:
+        first = await served.say("hello")
+        await served.say("again", first.conversation)
+        await served.host.submit(Agent("plain", "hi"))
+    named = [
+        s.attributes["gen_ai.conversation.id"]
+        for s in span_exporter.get_finished_spans()
+        if s.attributes.get("flowgentic.fleet.name") == "turns"
+    ]
+    assert named == [first.conversation, first.conversation, "plain"]

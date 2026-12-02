@@ -6,6 +6,7 @@ import asyncio
 import math
 from typing import Annotated
 
+from _basics import ScriptedTransport, reply
 from _support import Scripted, react_graph, thread_session
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -13,7 +14,9 @@ from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
+from flowgentic.fleet import Fleet
 from flowgentic.host import AgentHost, Stagger, register_pending
+from flowgentic.langchain import FleetChatModel
 from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, bind_tools, record_interrupt
 from flowgentic.store import MemoryStore
 from flowgentic.tools import AgentCall, Conversations, InProcessAgents, ToolRuntime, task_tool
@@ -255,3 +258,26 @@ async def test_a_first_turn_cancelled_mid_way_leaves_no_thread():
     assert out.status == "canceled"
     assert served.store.keys() == []
     assert len(served.conversations) == 0
+
+
+async def test_a_turns_model_calls_name_the_conversation(span_exporter):
+    """Through a fleet, the graph's model calls in a conversation's turn name
+    the conversation, not the thread they are routed by."""
+    fleet = Fleet([ScriptedTransport(lambda messages: reply("ok"))], name="graph-turns")
+    store = MemoryStore()
+    runner = GraphRunner(react_graph(FleetChatModel(fleet=fleet), [ask], KeyValueSaver(store)))
+    host = AgentHost(runner, stagger=SERVE)
+    transport = InProcessAgents(host, conversations=Conversations(runner, idle_s=60, max_saved=10))
+    async with host:
+        call = AgentCall("b", "hello", key="k1")
+        sent = await transport.send(call)
+        first = await transport.fetch(call, sent.task_id)
+        call = AgentCall("b", "again", key="k2", conversation=first.conversation)
+        sent = await transport.send(call)
+        await transport.fetch(call, sent.task_id)
+    named = [
+        s.attributes["gen_ai.conversation.id"]
+        for s in span_exporter.get_finished_spans()
+        if s.attributes.get("flowgentic.fleet.name") == "graph-turns"
+    ]
+    assert named == [first.conversation, first.conversation]
