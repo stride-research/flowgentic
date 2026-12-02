@@ -11,6 +11,36 @@ predate this changelog, so their changes are not listed here.
 
 ### Added
 
+- **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
+  the model calls as `call_agent(agent_id, message)`. It runs on
+  `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent
+  loop and on LangGraph. A call is keyed as a task call is, and the key is the
+  message's id, so a resume or a retry never sends it twice. With
+  `suspend=True` the caller suspends once its call is sent, and its saved
+  state holds the callee's task id, by which a resume fetches the reply, and
+  the seconds the call has left. Each call carries a hop count (0 from an
+  agent that no call started), refused at the runtime's `max_hops`, and the
+  seconds left of its caller's deadline. A sent call is cancelled at the
+  callee only when its caller gives it up: at its deadline, when its
+  transport fails it after the send, or when its caller's run is given up by
+  its own caller, so a cancel passes down a chain; a suspension, a host's
+  stop or the end of the event loop leave it running. A key is sent once
+  while the callee keeps its task: delivery is at least once. Calls are
+  admitted by the runtime's `TaskOrder`, end in an `AgentCallRecord` for its
+  listeners, and are `execute_tool` spans whose trace context goes with the
+  call. The transport is a protocol of three calls (`send`, `fetch`,
+  `cancel`); Flowgentic ships `InProcessAgents`, which runs each call as an
+  agent of a host in the same process, in a group of its slots if given
+  (`group="called"`), and a called run reads the call that started it with
+  `incoming()`. Chains of calls among one host's agents end when the callers
+  suspend, on a host with a group for called runs and `count_suspended=False`,
+  under its `max_suspended`; called runs that wait for their own calls in
+  place are not covered.
+- **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
+  saved interrupt value, read from its checkpoint. An agent tool reads its
+  callee's task id from it when its runtime does not know the call.
+- **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
+  call under a key.
 - **Agents that call agents in one host.** When a host's agents call
   other agents of the same host and wait for them, as a server's batch and
   its A2A called runs do, two new `AgentHost` options keep callers from
@@ -43,6 +73,12 @@ trace recorded from 0.7.1 (`tests/unit/scale/test_host_defaults.py`). One
 exception: under an eager task factory, an agent counts as live from its
 first, eager step, so `max_queued` can refuse an agent submitted there one
 agent sooner than 0.7.1 did.
+
+### Changed
+
+- The agent loop's key token is a full UUID rather than 8 hex digits: an
+  agent call's key is its message's id at a callee that many processes
+  reach.
 
 ## [0.7.1] - 2026-11-30
 

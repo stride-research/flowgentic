@@ -49,6 +49,12 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   number of the model call that made it) and the call's id. On resume the
   suspended task is found again, not run again; a later turn that reuses a call
   id, as a server that numbers its calls per reply does, makes a new call.
+- **Calls to other agents.** An agent tool (``flowgentic.tools.agent_tool``)
+  sends a message to another agent through the runtime's transport, keyed in
+  the same way, so a resume never sends it again. One that suspends waits
+  until its call is sent, then suspends: the state it saves holds the
+  callee's task id and the seconds the call has left, under ``agent_tasks``,
+  and a resume that finds no reply in the runtime fetches it by that id.
 - **Errors go to the model.** A tool that raises, arguments its schema
   refuses, a tool that does not exist, arguments that are not valid JSON, a
   failed task or MCP call: each becomes a tool result that says so. A runtime
@@ -117,7 +123,7 @@ from flowgentic.fleet import Fleet, Reply, _as_transport, _complete
 from flowgentic.fleet._transport import _sendable
 from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
 from flowgentic.store import KeyValueStore, MemoryStore
-from flowgentic.tools import McpTool, TaskTool, ToolRuntime
+from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
 
 __all__ = [
 	"Interrupt",
@@ -204,7 +210,7 @@ class _Result:
 	"""What one tool call gave: a result for the model (an error or not), a task
 	to wait on, an interrupt, or a structured answer."""
 
-	__slots__ = ("message", "error", "wait", "interrupt", "answer")
+	__slots__ = ("message", "error", "wait", "interrupt", "answer", "call")
 
 	def __init__(
 		self,
@@ -213,12 +219,14 @@ class _Result:
 		wait: tuple[str, str] | None = None,
 		interrupt: Interrupt | None = None,
 		answer: BaseModel | None = None,
+		call: dict | None = None,
 	) -> None:
 		self.message = message
 		self.error = error
 		self.wait = wait
 		self.interrupt = interrupt
 		self.answer = answer
+		self.call = call  # a call to another agent that suspends: what to save
 
 
 class LoopRunner:
@@ -286,8 +294,10 @@ class LoopRunner:
 		# In each task's turn, with the number of the agent's run, so that two
 		# runners in one process, whose agents may share ids and call ids, never
 		# share a task, through a runtime or the host's registrations; nor two
-		# runs of one agent id, as a server's for two messages.
-		self._token = uuid.uuid4().hex[:8]
+		# runs of one agent id, as a server's for two messages. In full: an agent
+		# call's key is its message's id at a callee that many processes reach,
+		# whose agents may share ids too.
+		self._token = uuid.uuid4().hex
 		self._runs = itertools.count()
 		self._system = (
 			None
@@ -295,17 +305,17 @@ class LoopRunner:
 			else {"role": "system", "content": system_prompt}
 		)
 
-		self._tools: dict[str, TaskTool | McpTool | _Inline] = {}
+		self._tools: dict[str, TaskTool | McpTool | AgentTool | _Inline] = {}
 		self._arg_schemas: dict[str, Any] = {}
 		schemas: list[dict] = []
 		for tool in tools:
-			if isinstance(tool, (TaskTool, McpTool)):
+			if isinstance(tool, (TaskTool, McpTool, AgentTool)):
 				if runtime is None:
 					raise ValueError(
-						f"{tool.name} is a task or MCP tool: the runner needs a "
-						"ToolRuntime (runtime=...)"
+						f"{tool.name} is a task, MCP or agent tool: the runner needs "
+						"a ToolRuntime (runtime=...)"
 					)
-				if isinstance(tool, TaskTool):
+				if isinstance(tool, (TaskTool, AgentTool)):
 					runtime.check(tool)  # set up wrong: fails here, not in an agent
 				schema = tool.args_schema
 				if schema is None and isinstance(tool, TaskTool):
@@ -386,7 +396,13 @@ class LoopRunner:
 		# keyed by that runner's token, saved with it.
 		self._saved.add(agent.id)
 		token = state.get("token", self._token)
-		return await self._run(agent.id, state["messages"], state["model_calls"], token)
+		return await self._run(
+			agent.id,
+			state["messages"],
+			state["model_calls"],
+			token,
+			state.get("agent_tasks") or {},
+		)
 
 	def close(self) -> None:
 		"""End the threads that run sync inline tools and call the store, once
@@ -522,10 +538,15 @@ class LoopRunner:
 	# --- the loop --------------------------------------------------------------------
 
 	async def _run(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		tasks: Mapping[str, dict] | None = None,
 	) -> Step:
 		try:
-			step = await self._loop(agent_id, messages, calls, token)
+			step = await self._loop(agent_id, messages, calls, token, tasks or {})
 		except Exception:
 			await self._finish(agent_id)
 			raise
@@ -538,14 +559,20 @@ class LoopRunner:
 		return step
 
 	async def _loop(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		tasks: Mapping[str, dict],
 	) -> Step:
 		i, made, pending = _pending(messages)
 		while True:
 			if pending:
 				step = await self._tools_turn(
-					agent_id, messages, calls, token, i, made, pending
+					agent_id, messages, calls, token, i, made, pending, tasks
 				)
+				tasks = {}  # the task ids saved for the calls that suspended
 				if step is not None:
 					return step
 			if calls >= self.max_model_calls:
@@ -622,14 +649,15 @@ class LoopRunner:
 		i: int,
 		made: list[_Call],
 		pending: list[_Call],
+		saved: Mapping[str, dict],
 	) -> Step | None:
 		scope = f"{token}-{calls}"  # the same when the agent resumes
 		alone = len(made) == 1
 		if len(pending) == 1:
-			results = [await self._call(agent_id, scope, pending[0], alone)]
+			results = [await self._call(agent_id, scope, pending[0], alone, saved)]
 		else:
 			tasks = [
-				asyncio.ensure_future(self._call(agent_id, scope, call, alone))
+				asyncio.ensure_future(self._call(agent_id, scope, call, alone, saved))
 				for call in pending
 			]
 			try:
@@ -641,6 +669,7 @@ class LoopRunner:
 				await asyncio.gather(*tasks, return_exceptions=True)
 				raise
 		waits: list[tuple[str, str]] = []
+		sent: dict[str, dict] = {}  # the calls to other agents that wait
 		stops: list[Interruption] = []
 		answer = None
 		for call, result in zip(pending, results, strict=True):
@@ -651,6 +680,8 @@ class LoopRunner:
 					self.tool_errors += 1
 			if result.wait is not None:
 				waits.append(result.wait)
+				if result.call is not None:
+					sent[result.wait[1]] = result.call
 			if result.interrupt is not None:
 				stops.append(
 					Interruption(result.interrupt.value, call.raw, messages, calls)
@@ -662,7 +693,7 @@ class LoopRunner:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
 		if waits:
-			await self._save(agent_id, messages, calls, token)
+			await self._save(agent_id, messages, calls, token, sent)
 			return Suspended(tuple(waits))
 		if answer is not None:
 			return Finished(LoopOutput(messages, answer, calls))
@@ -671,7 +702,12 @@ class LoopRunner:
 	# --- one tool call ---------------------------------------------------------------
 
 	async def _call(
-		self, agent_id: str, scope: str, call: _Call, alone: bool
+		self,
+		agent_id: str,
+		scope: str,
+		call: _Call,
+		alone: bool,
+		saved: Mapping[str, dict],
 	) -> _Result:
 		if call.args is None:
 			error = call.error or "not valid JSON"
@@ -695,6 +731,8 @@ class LoopRunner:
 			return await self._task(agent_id, scope, call, tool, args)
 		if isinstance(tool, McpTool):
 			return await self._service(agent_id, scope, call, tool, args)
+		if isinstance(tool, AgentTool):
+			return await self._agent_call(agent_id, scope, call, tool, args, saved)
 		return await self._inline(call, tool, args)
 
 	async def _inline(self, call: _Call, tool: _Inline, args: dict) -> _Result:
@@ -804,6 +842,64 @@ class LoopRunner:
 				)
 		return _ok(call, value)
 
+	async def _agent_call(
+		self,
+		agent_id: str,
+		scope: str,
+		call: _Call,
+		tool: AgentTool,
+		args: dict,
+		saved: Mapping[str, dict],
+	) -> _Result:
+		"""A call to another agent. Suspending, the agent waits until the call is
+		sent, then suspends with the callee's task id and the seconds the call
+		has left, which its saved state keeps; resumed, it reads the reply, or
+		the runtime fetches it by that task id. Held, it waits for the reply in
+		memory."""
+		key = self.runtime.key(agent_id, call.id, scope)
+		kept = saved.get(key) or {}
+		try:
+			suspends = tool.suspends(agent_id, args)
+			job = self.runtime.call_agent(
+				tool,
+				agent_id,
+				call.id,
+				args,
+				scope=scope,
+				task_id=kept.get("task_id"),
+				deadline_s=kept.get("deadline_s"),
+			)
+		except ToolSetupError:
+			raise  # no transport: the agent fails
+		except Exception as exc:  # a suspend that raises: the model reads it
+			return _error(call, ERROR.format(error=repr(exc)))
+		if not job.done():
+			with _agents.activity(AgentState.TOOL_WAIT):
+				if suspends:
+					sent = self.runtime.sent(key)
+					await _agents.wait((job,), until=sent)
+					if not job.done():
+						out = {
+							"task_id": sent.result(),
+							"deadline_s": self.runtime.left(key),
+						}
+						return _Result(wait=(call.id, key), call=out)
+				else:
+					# Withdraws a call not admitted yet if the agent is stopped.
+					await _agents.wait((job,))
+		if job.cancelled():
+			return _error(call, f"{tool.name} failed: its call was cancelled")
+		error = job.exception()
+		if isinstance(error, ToolSetupError):  # the transport set up wrong
+			raise ToolSetupError(str(error)) from error
+		if error is not None:  # pragma: no cover - a call ends with a reply
+			return _error(call, f"{tool.name} failed: {type(error).__name__}: {error}")
+		try:
+			ok, value = tool.reads(job.result())
+		except Exception as exc:
+			return _error(call, ERROR.format(error=repr(exc)))
+		return _ok(call, value) if ok else _error(call, value)
+
 	def _answer_call(self, call: _Call, alone: bool) -> _Result:
 		if not alone:
 			return _error(
@@ -822,10 +918,20 @@ class LoopRunner:
 	# --- state -----------------------------------------------------------------------
 
 	async def _save(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		sent: Mapping[str, dict] | None = None,
 	) -> None:
 		await self._settled(agent_id)
 		state = {"messages": messages, "model_calls": calls, "token": token}
+		if sent:
+			# The calls to other agents, by key: the callee's task id and the
+			# seconds left. A resume that finds no reply in the runtime fetches
+			# it by its task id, rather than send again.
+			state["agent_tasks"] = dict(sent)
 		key = self.key(agent_id)
 		if not self._store_waits("put"):
 			self.store.put(key, state)

@@ -511,6 +511,10 @@ only after the server: while `stop()` drains, `submit` takes only the
 agents the host's own agents submit, and refuses a call that comes from
 outside, as an A2A request does, with `RuntimeError`.
 
+Agents that call one another with an agent tool reach such a host, in one
+process, through `InProcessAgents(host, group="called")`
+([Calls to other agents](tools.md#calls-to-other-agents)).
+
 ### Groups of slots
 
 - **Slots and a queue of their own.** `groups` maps each group's name to its

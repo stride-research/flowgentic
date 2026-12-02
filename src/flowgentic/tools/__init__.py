@@ -13,6 +13,9 @@ A tool declares where it runs by how it is made:
   (``flowgentic.tools.service``), one process that calls MCP tools for many
   agent processes through a supervised pool of clients
   (``flowgentic.tools.mcp``).
+- **Agent:** ``agent_tool()``. The call sends a message to another agent,
+  through the runtime's transport, and returns its reply
+  (``flowgentic.tools.agents``).
 
 The declarations are framework-neutral; each framework's adapter turns them
 into its own tools (``flowgentic.langgraph.bind_tools`` for LangGraph).
@@ -40,8 +43,8 @@ call that asked for it, its uid in RHAPSODY or AsyncFlow, and when the agent
 committed to it, when it was submitted, started and ended.
 
 Task tools need the ``rhapsody`` extra when they run on a session, and the
-``asyncflow`` extra on an engine; declaring them, MCP tools and the agent
-processes' side of the tool service need no extra.
+``asyncflow`` extra on an engine; declaring them, MCP tools, agent tools and
+the agent processes' side of the tool service need no extra.
 """
 
 from __future__ import annotations
@@ -59,9 +62,30 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from flowgentic import _agents, _rhapsody, _telemetry
 from flowgentic._agents import TaskCancelled, ToolSetupError
+from flowgentic.tools.agents import (
+	AgentArgs,
+	AgentCall,
+	AgentCallRecord,
+	AgentReply,
+	AgentTool,
+	AgentTransport,
+	Incoming,
+	InProcessAgents,
+	_incoming,
+	agent_tool,
+	incoming,
+)
 
 __all__ = [
+	"AgentArgs",
+	"AgentCall",
+	"AgentCallRecord",
+	"AgentReply",
+	"AgentTool",
+	"AgentTransport",
 	"Immediate",
+	"InProcessAgents",
+	"Incoming",
 	"McpTool",
 	"TaskCancelled",
 	"TaskInfo",
@@ -70,6 +94,8 @@ __all__ = [
 	"TaskTool",
 	"ToolRuntime",
 	"ToolSetupError",
+	"agent_tool",
+	"incoming",
 	"mcp_tool",
 	"task_tool",
 ]
@@ -114,6 +140,17 @@ class _Failed:
 	def __init__(self, error: BaseException) -> None:
 		self.error = error
 		self.traceback = error.__traceback__
+
+
+class _Sent:
+	"""How far an agent call got: the callee's task id, and when the callee
+	had the call."""
+
+	__slots__ = ("t_send", "task_id")
+
+	def __init__(self, task_id: str | None) -> None:
+		self.task_id = task_id
+		self.t_send: float | None = None
 
 
 # What the runtime keeps of a task cancelled once its order had admitted it.
@@ -417,7 +454,19 @@ class TaskRecord:
 
 
 class TaskOrder(Protocol):
-	"""When, and whether, tasks reach RHAPSODY or AsyncFlow.
+	"""When, and whether, tasks reach RHAPSODY or AsyncFlow, and calls to
+	other agents reach their transport.
+
+	A call to another agent is admitted as a task is, with a ``TaskInfo``
+	whose ``tool`` is the agent tool's name and whose ``args`` and ``kwargs``
+	are the call's ``agent_id`` and ``message``, so an order can bound the
+	calls in flight. It is never run again, so ``again`` is not asked. A call
+	holds its admission until it ends, so an order that bounds the calls in
+	flight on a runtime whose called runs call in turn can fill up with
+	callers that wait on calls it will not admit: in a chain ``a -> b -> c``
+	on one runtime, ``b``'s call needs a second admission while ``a``'s holds
+	the first. Give such an order room for the chain's depth, or bound the
+	calls of each caller (``info.agent_id``) instead.
 
 	An order may also have ``again(info) -> bool``, synchronous, asked before
 	each run again of a task whose worker was lost (``TaskTool.retries``), with
@@ -501,6 +550,15 @@ class ToolRuntime:
 	(``flowgentic.host.register_pending``) until that agent ends, so the host
 	can resume the agent when the task ends, and the agent finds the task when
 	it resumes, even once more than ``retained`` tasks have ended since.
+
+	Agent tools (``agent_tool``) send their calls through ``agents``, a
+	transport (``flowgentic.tools.agents.AgentTransport``), such as
+	``InProcessAgents``. ``max_hops``: the most calls a chain may hold. A
+	call carries the calls before it in its chain, its hop count: 0 from an
+	agent that no call started, and a called run's own plus one. One with
+	``max_hops`` before it is not sent, and the model reads a failed reply.
+	Calls are keyed, admitted by ``order``, kept and registered as tasks are,
+	and each ends in an ``AgentCallRecord``.
 	"""
 
 	def __init__(
@@ -514,9 +572,13 @@ class ToolRuntime:
 		order: TaskOrder | None = None,
 		place: Callable[[TaskInfo], Mapping[str, Any] | None] | None = None,
 		retained: int = 100_000,
+		agents: AgentTransport | None = None,
+		max_hops: int = 8,
 	) -> None:
 		if retained < 1:
 			raise ValueError("retained must be at least 1")
+		if max_hops < 1:
+			raise ValueError("max_hops must be at least 1")
 		if session is not None and engine is not None:
 			raise ValueError(
 				"a ToolRuntime runs task tools on a RHAPSODY session or on an "
@@ -561,11 +623,29 @@ class ToolRuntime:
 		self.refused = 0
 		self.lost = 0
 		self.retries = 0
-		self._listeners: list[Callable[[TaskRecord], None]] = []
+		self.agents = agents
+		self.max_hops = max_hops
+		# Each agent call's task id, for the caller that suspends once it is
+		# sent, and its deadline on the loop's clock; dropped when it ends.
+		self._sent: dict[str, asyncio.Future] = {}
+		self._ends: dict[str, float] = {}
+		# Cancels of callees' tasks sent off as their callers' runs were given up.
+		self._cancelling: set[asyncio.Task] = set()
+		self.agent_calls = 0
+		self.agent_repeats = 0
+		self.agent_completed = 0
+		self.agent_refused = 0
+		self.agent_timeouts = 0
+		self.agent_cancels = 0
+		self._listeners: list[Callable[[TaskRecord | AgentCallRecord], None]] = []
 
-	def add_listener(self, listener: Callable[[TaskRecord], None]) -> None:
+	def add_listener(
+		self, listener: Callable[[TaskRecord | AgentCallRecord], None]
+	) -> None:
 		"""Call ``listener(record)`` as each task ends, before its agent is
-		told. A listener's error is logged and does not change the task's."""
+		told: a ``TaskRecord``, or an ``AgentCallRecord`` for a call to
+		another agent. A listener's error is logged and does not change the
+		task's."""
 		self._listeners.append(listener)
 
 	@staticmethod
@@ -692,12 +772,27 @@ class ToolRuntime:
 				raise
 			return self._loop
 
-	def check(self, tool: TaskTool) -> None:
+	def check(self, tool: TaskTool | AgentTool) -> None:
 		"""Raise ``ValueError`` if this runtime cannot run ``tool``'s tasks: a
 		backend its session or engine lacks, or, on an engine, a field AsyncFlow
-		cannot take. A framework's adapter calls it when it binds the tool
-		(``flowgentic.langgraph.bind_tools`` does), so that a runtime set up
-		wrong fails before any agent runs."""
+		cannot take; or, for an agent tool, no transport, or arguments without
+		an ``agent_id`` and a ``message``. A framework's adapter
+		calls it when it binds the tool (``flowgentic.langgraph.bind_tools``
+		does), so that a runtime set up wrong fails before any agent runs."""
+		if isinstance(tool, AgentTool):
+			if self.agents is None:
+				raise ValueError(
+					f"agent tool {tool.name} needs a ToolRuntime with a transport "
+					"(agents=...)"
+				)
+			fields = getattr(tool.args_schema, "model_fields", {})
+			missing = {"agent_id", "message"} - set(fields)
+			if missing:
+				raise ValueError(
+					f"agent tool {tool.name}: its args_schema needs the fields "
+					f"agent_id and message; it lacks {sorted(missing)}"
+				)
+			return
 		self._placed(tool)
 
 	def _placed(
@@ -764,9 +859,13 @@ class ToolRuntime:
 
 	def _forget(self, key: str, job: asyncio.Future, *, cancel: bool = False) -> None:
 		"""Forget a task that never reached RHAPSODY, so that the call made
-		again submits it afresh; ``cancel`` it too."""
+		again submits it afresh; ``cancel`` it too. For an agent call: forget
+		it, and cancel it, which cancels its callee's task once sent."""
 		if self._jobs.get(key) is job:
 			del self._jobs[key]
+			sent = self._sent.pop(key, None)
+			if sent is not None and not sent.done():
+				sent.set_result(None)
 		if _agents.pending(key) is job or _agents.registered(key) is job:
 			_agents.forget_pending(key)
 		if cancel:
@@ -1119,8 +1218,10 @@ class ToolRuntime:
 	def stats(self) -> dict:
 		"""Tasks submitted, asked for again, failed and refused; runs whose
 		worker was lost, and runs again after one; and how many ended tasks'
-		outcomes are kept."""
-		return {
+		outcomes are kept, agent calls' included. With a transport, also
+		agent calls made, made again, answered, refused (never sent), timed out,
+		and those whose tasks the runtime cancelled at the callee."""
+		out = {
 			"submitted": self.submitted,
 			"repeats": self.repeats,
 			"failed": self.failed,
@@ -1129,3 +1230,380 @@ class ToolRuntime:
 			"retries": self.retries,
 			"retained": len(self._ended),
 		}
+		if self.agents is not None:
+			out.update(
+				agent_calls=self.agent_calls,
+				agent_repeats=self.agent_repeats,
+				agent_completed=self.agent_completed,
+				agent_refused=self.agent_refused,
+				agent_timeouts=self.agent_timeouts,
+				agent_cancels=self.agent_cancels,
+			)
+		return out
+
+	# --- calls to other agents ---------------------------------------------------
+
+	def call_agent(
+		self,
+		tool: AgentTool,
+		agent_id: str,
+		call_id: str,
+		args: dict[str, Any],
+		*,
+		scope: str = "",
+		task_id: str | None = None,
+		deadline_s: float | None = None,
+	) -> asyncio.Future:
+		"""The future of the reply, an ``AgentReply``, to this call of an agent
+		tool: a new call, or the one already made under the same key, or, once
+		that one has ended, a new future, already done, with its reply.
+		``scope``: see ``key``; the key is the message's id.
+
+		``task_id``: the callee's task for this call, as its caller saved it
+		with its state, for a resume that finds no call under the key, as in
+		another process: the runtime then fetches that task's reply and sends
+		nothing. ``deadline_s``, with it: the seconds the call had left when
+		its caller saved it (``left``), which bound the resumed call in place
+		of the tool's own.
+
+		The future ends with a reply, whatever the call's fate: a failure,
+		a refusal and a timeout are replies too. A call whose every wait is
+		cancelled before its order admits it is withdrawn: never sent. Once
+		admitted, it runs on whoever waits, as a started task does; the
+		runtime cancels the callee's task only when the caller gives the call
+		up: at its deadline, or when the caller's run is given up
+		(``Incoming.give_up``). ``ToolSetupError`` with no transport;
+		``ValueError`` for arguments without an ``agent_id`` and a
+		``message``.
+
+		The call's hop count and deadline come from the call that started the
+		current run, if one did (``incoming()``), read here, in the caller's
+		context."""
+		key = self.key(agent_id, call_id, scope)
+		job = self._jobs.get(key)
+		if job is None:
+			kept = self._ended.get(key, _NOTHING)
+			if kept is _CANCELLED and task_id is not None:
+				# Stopped from outside, as by the end of an event loop, while
+				# its task ran on: a resume with that task's id fetches it.
+				del self._ended[key]
+			elif kept is not _NOTHING:
+				self.agent_repeats += 1
+				return _done(kept, self._loop_now())
+			job = _agents.registered(key)
+		if job is not None:
+			self.agent_repeats += 1
+			return job
+		if self.agents is None:
+			raise ToolSetupError(
+				f"agent tool {tool.name} needs a ToolRuntime with a transport "
+				"(agents=...)"
+			)
+		try:
+			callee, message = str(args["agent_id"]), str(args["message"])
+		except KeyError as exc:
+			raise ValueError(
+				f"agent tool {tool.name}: a call names an agent_id and a message, "
+				f"not {sorted(args)}"
+			) from exc
+		t_submit = time.time()
+		self._loop = asyncio.get_running_loop()
+		came = _incoming.get()
+		hops = 0 if came is None else came.hops + 1
+		own = deadline_s if task_id is not None else tool.deadline_s
+		limits = [
+			s for s in (own, None if came is None else came.left()) if s is not None
+		]
+		end = self._loop.time() + min(limits) if limits else None
+		info = TaskInfo(
+			key=key,
+			agent_id=agent_id,
+			call_id=call_id,
+			tool=tool.name,
+			args=dict(args),
+			kwargs={"agent_id": callee, "message": message},
+		)
+		committed = _agents.reply_time(agent_id, call_id)
+		self._sent[key] = self._loop.create_future()
+		if end is not None:
+			self._ends[key] = end
+		job = self._loop.create_task(
+			self._call_agent(
+				tool,
+				info,
+				(hops, came),
+				end,
+				task_id,
+				(t_submit, committed),
+			),
+			context=_agents.task_context(),
+		)
+		self._jobs[key] = job
+		if _agents.current_agent() is not None:
+			_agents.register_pending(key, job)  # released when the agent ends
+		# Until its order admits it, a call that no one waits for any more is
+		# withdrawn: it is never sent.
+		_agents.withdrawable(job, lambda: self._forget(key, job, cancel=True))
+		job.add_done_callback(_read_outcome)
+		self.agent_calls += 1
+		return job
+
+	def knows(self, key: str) -> bool:
+		"""Whether the runtime has a task or an agent call under ``key``:
+		running, or ended with its outcome kept. A framework's adapter asks
+		before it looks up what a caller saved of a call (its task id), which
+		a resume in a fresh runtime needs."""
+		return (
+			key in self._jobs
+			or key in self._ended
+			or _agents.registered(key) is not None
+		)
+
+	def sent(self, key: str) -> asyncio.Future:
+		"""A future of the callee's task id for the agent call under ``key``,
+		once the call is sent; ``None`` if it ended without a task. Done already
+		for a call that has ended, and, with ``None``, for one the runtime does
+		not know. A caller that suspends awaits it, so that its saved state
+		holds the task id."""
+		future = self._sent.get(key)
+		if future is not None:
+			return future
+		kept = self._ended.get(key)
+		future = self._loop_now().create_future()
+		future.set_result(kept.task_id if isinstance(kept, AgentReply) else None)
+		return future
+
+	def left(self, key: str) -> float | None:
+		"""The seconds the agent call under ``key`` has left of its deadline,
+		while it runs; ``None`` with no deadline, or once it has ended. A caller
+		that suspends saves them with its state, with the task id: a deadline
+		on one process's clock means nothing on another's."""
+		end = self._ends.get(key)
+		return None if end is None else max(0.0, end - self._loop_now().time())
+
+	def _note_sent(self, key: str, task_id: str | None) -> None:
+		future = self._sent.get(key)
+		if future is not None and not future.done():
+			future.set_result(task_id)
+
+	async def _call_agent(
+		self,
+		tool: AgentTool,
+		info: TaskInfo,
+		chain: tuple[int, Incoming | None],
+		end: float | None,
+		task_id: str | None,
+		times: tuple[float, float | None],
+	) -> AgentReply:
+		"""One call to another agent, to its reply: hop limit, admission,
+		send, fetch, and the deadline over all three. ``chain``: the call's hop
+		count, and the call that started the caller's run, if one did."""
+		hops, came = chain
+		t = time.monotonic()
+		loop = asyncio.get_running_loop()
+		t_submit, committed = times
+		callee = info.kwargs["agent_id"]
+		t_admit: float | None = None
+		sent = _Sent(task_id)
+		reply: AgentReply | None = None
+		outcome = "failed"
+		kept: Any = _NOTHING
+		call: AgentCall | None = None
+		with _telemetry.tracer.start_as_current_span(
+			f"{_telemetry.EXECUTE_TOOL} {tool.name}",
+			attributes={
+				_telemetry.GEN_AI_OPERATION_NAME: _telemetry.EXECUTE_TOOL,
+				_telemetry.GEN_AI_TOOL_NAME: tool.name,
+				_telemetry.GEN_AI_TOOL_CALL_ID: info.call_id,
+				_telemetry.TOOL_KIND: "agent",
+				_telemetry.TOOL_CALLEE: callee,
+				_telemetry.TOOL_HOPS: hops,
+			},
+		) as span:
+			try:
+				if hops >= self.max_hops:
+					outcome = "refused"
+					reply = AgentReply(
+						"failed",
+						f"not sent: {hops} calls came before it in its chain, and "
+						f"the limit is {self.max_hops}",
+					)
+				elif end is not None and end <= loop.time():
+					outcome = "timeout"
+					reply = AgentReply(
+						"timeout", "not sent: no time was left of the caller's deadline"
+					)
+				else:
+					try:
+						async with asyncio.timeout_at(end):
+							try:
+								await self.order.admit(info)
+							except Exception as exc:
+								outcome = "refused"
+								reply = AgentReply(
+									"failed",
+									f"not sent: refused: {type(exc).__name__}: {exc}"[
+										:500
+									],
+								)
+							else:
+								t_admit = time.time()
+								# Admitted: it runs on, whoever waits.
+								_agents.withdrawable(asyncio.current_task(), None)
+								try:
+									call = AgentCall(
+										agent_id=callee,
+										message=info.kwargs["message"],
+										key=info.key,
+										caller=info.agent_id,
+										hops=hops,
+										deadline_s=(
+											None
+											if end is None
+											else max(0.0, end - loop.time())
+										),
+										trace=_telemetry.inject_context(),
+									)
+									reply = await self._exchange(call, sent, came)
+								finally:
+									self.order.done(info)
+					except TimeoutError:
+						reply = AgentReply(
+							"timeout", "the call's deadline passed", sent.task_id
+						)
+						if call is not None:
+							# In the background: a cancel that hangs must not hold
+							# the call, and its caller, past the deadline.
+							self._cancel_later(call, sent.task_id)
+					if outcome != "refused":
+						outcome = reply.status
+				kept = reply
+				return reply
+			except asyncio.CancelledError:
+				outcome = "canceled"
+				if sent.task_id is not None:
+					# Stopped from outside, as by the end of the event loop: the
+					# callee's task runs on, and a caller that resumes from its
+					# saved task id finds its reply.
+					kept = _CANCELLED
+				else:
+					# Never sent: a call made again sends afresh.
+					self._forget(info.key, asyncio.current_task())
+				raise
+			except Exception as exc:  # a transport set up wrong, or an order's done
+				kept = _Failed(exc)
+				span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
+				raise
+			finally:
+				_agents.withdrawable(asyncio.current_task(), None)
+				if came is not None:
+					came._unwatch(info.key)
+				self._note_sent(info.key, sent.task_id)
+				self._sent.pop(info.key, None)
+				self._ends.pop(info.key, None)
+				if outcome == "completed":
+					self.agent_completed += 1
+				elif outcome == "refused":
+					self.agent_refused += 1
+				elif outcome == "timeout":
+					self.agent_timeouts += 1
+				span.set_attribute(_telemetry.TOOL_OUTCOME, outcome)
+				if outcome not in ("completed", "input_required") and not isinstance(
+					kept, _Failed
+				):
+					span.set_attribute(_telemetry.ERROR_TYPE, outcome)
+				self._end(info.key, asyncio.current_task(), kept)
+				self._tell(
+					AgentCallRecord(
+						info,
+						callee,
+						hops,
+						t_submit,
+						time.time(),
+						outcome,
+						reply=reply,
+						task_id=sent.task_id,
+						deadline_s=None if call is None else call.deadline_s,
+						t_commit=t_submit if committed is None else committed,
+						t_admit=t_admit,
+						t_send=sent.t_send,
+					)
+				)
+				_telemetry.TOOL_DURATION.record(
+					time.monotonic() - t,
+					{
+						_telemetry.GEN_AI_TOOL_NAME: tool.name,
+						_telemetry.TOOL_KIND: "agent",
+						_telemetry.TOOL_OUTCOME: outcome,
+					},
+				)
+
+	async def _exchange(
+		self, call: AgentCall, sent: _Sent, came: Incoming | None
+	) -> AgentReply:
+		"""Send the call, unless its task is known, then fetch its reply. What
+		was sent goes in ``sent`` as it happens, for a call given up midway; a
+		call sent from a run that its own caller gives up is cancelled (``came``).
+		A transport that raises fails the call, but for ``ToolSetupError``,
+		which fails the agent; once the call has a task, the runtime gives it
+		up and cancels the task in the background, so that the callee does not
+		run on for no one."""
+		try:
+			if sent.task_id is None:
+				reply = await self.agents.send(call)
+				sent.t_send = time.time()
+				sent.task_id = reply.task_id
+				self._note_sent(call.key, sent.task_id)
+				if reply.ended:
+					return reply
+				if sent.task_id is None:
+					return AgentReply(
+						"failed", "the transport gave the call no task id"
+					)
+			else:
+				self._note_sent(call.key, sent.task_id)
+			if came is not None:
+				came._watch(call.key, lambda: self._cancel_later(call, sent.task_id))
+			reply = await self.agents.fetch(call, sent.task_id)
+			if reply.task_id is not None:
+				sent.task_id = reply.task_id  # sent again to a restarted callee
+			return reply
+		except ToolSetupError:
+			raise
+		except TimeoutError as exc:
+			self._cancel_later(call, sent.task_id)
+			return AgentReply("timeout", str(exc) or "timed out", sent.task_id)
+		except Exception as exc:
+			log.debug("agent call %s failed in its transport", call.key, exc_info=True)
+			self._cancel_later(call, sent.task_id)
+			return AgentReply(
+				"failed", f"{type(exc).__name__}: {exc}"[:500], sent.task_id
+			)
+
+	async def _cancel_remote(self, call: AgentCall, task_id: str) -> None:
+		"""Cancel the callee's task of a call its caller gave up. A cancel
+		that raises is logged at debug level: most often the task has just
+		ended, which a transport may report as an error."""
+		try:
+			await self.agents.cancel(call, task_id)
+		except Exception:
+			log.debug(
+				"could not cancel task %s of agent call %s",
+				task_id,
+				call.key,
+				exc_info=True,
+			)
+		else:
+			self.agent_cancels += 1
+
+	def _cancel_later(self, call: AgentCall, task_id: str | None) -> None:
+		"""Cancel the callee's task in the background, if the call has one:
+		at the call's deadline, when its transport fails it, or when the
+		caller's run was given up."""
+		if task_id is None:
+			return
+		task = asyncio.get_running_loop().create_task(
+			self._cancel_remote(call, task_id)
+		)
+		self._cancelling.add(task)
+		task.add_done_callback(self._cancelling.discard)

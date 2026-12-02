@@ -207,6 +207,9 @@ TOOL_OUTCOME = "flowgentic.tool.outcome"
 TOOL_ATTEMPTS = "flowgentic.tool.attempts"
 TOOL_ATTEMPT = "flowgentic.tool.attempt"
 TOOL_RETRY_EVENT = "flowgentic.tool.retry"
+# A call to another agent: the agent called, and the call's hop count.
+TOOL_CALLEE = "flowgentic.tool.callee"
+TOOL_HOPS = "flowgentic.tool.hops"
 
 TOOL_DURATION = meter.create_histogram(
 	"flowgentic.tool.duration",

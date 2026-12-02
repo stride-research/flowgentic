@@ -87,6 +87,11 @@ on a laptop.
   one put, and returns `Suspended`. The host awaits the task; the loop reads
   the state back with one get, and goes on. While suspended, the agent holds
   no memory in the process.
+- **It calls other agents with an agent tool** (`agent_tool()`, see
+  [calls to other agents](tools.md#calls-to-other-agents)). One that suspends
+  waits until its call is sent, then suspends: the state it saves holds the
+  callee's task id under `agent_tasks`, and a resume that finds no reply in
+  the runtime fetches the reply by that id, without sending again.
 - **It deletes an agent's state when the agent ends,** however it ends, the
   host's cancelling it while it waits included. The store holds the agents
   that are suspended, or running since a suspension: what a Dragon dictionary,

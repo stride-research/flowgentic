@@ -26,6 +26,7 @@ try:
 		GraphRunner,
 		record_interrupt,
 		route_tool_calls,
+		saved_interrupt,
 	)
 	from flowgentic.langgraph.checkpoint import KeyValueSaver
 	from flowgentic.langgraph.tools import bind_tools
@@ -51,6 +52,7 @@ __all__ = [
 	"bind_tools",
 	"record_interrupt",
 	"route_tool_calls",
+	"saved_interrupt",
 ]
 
 _ASYNCFLOW_PATH = {

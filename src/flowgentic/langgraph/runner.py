@@ -31,6 +31,12 @@ A graph compiled with ``interrupt_before`` or ``interrupt_after`` is refused:
 a static breakpoint stops a run without an interrupt in its output, so the
 agent would end as finished, with partial output.
 
+An agent tool that suspends saves its callee's task id in its interrupt's
+value. A resume whose runtime does not know the call, as a fresh one, reads
+that value back with ``saved_interrupt(key)``, from the checkpoint the run
+resumes, and fetches the reply by task id rather than send the message again.
+The checkpoint is read once per resumed run, and only if a tool asks.
+
 A run that stops at a task tool's interrupt is freed when it stops. The
 interrupt is an exception, and the frames it passed through in LangChain and
 LangGraph keep it, or its traceback, in their locals: reference cycles that
@@ -64,12 +70,20 @@ try:  # LangGraph's limit for a run whose config sets none
 except ImportError:  # pragma: no cover - a LangGraph that moved it
 	_DEFAULT_LIMIT = 10_000
 
-__all__ = ["GraphRunner", "PENDING_KEY", "record_interrupt", "route_tool_calls"]
+__all__ = [
+	"GraphRunner",
+	"PENDING_KEY",
+	"record_interrupt",
+	"route_tool_calls",
+	"saved_interrupt",
+]
 
 log = logging.getLogger(__name__)
 
 PENDING_KEY = "flowgentic_pending"
 """The key of the interrupt value a task tool raises: the task's key."""
+
+_DONE_KEY = "flowgentic_done"  # the key in the agent host's resume values
 
 Durability = Literal["sync", "async", "exit"]
 
@@ -78,6 +92,44 @@ Durability = Literal["sync", "async", "exit"]
 _raised: ContextVar[list[BaseException] | None] = ContextVar(
 	"flowgentic_raised", default=None
 )
+
+
+class _Resumed:
+	"""The interrupts a resumed run picks up: their keys, from the host's
+	values, and their saved values, read from the checkpoint once asked."""
+
+	__slots__ = ("_values", "config", "graph", "keys")
+
+	def __init__(self, graph: Any, config: dict, keys: frozenset[str]) -> None:
+		self.graph = graph
+		self.config = config
+		self.keys = keys
+		self._values: dict[str, dict] | None = None
+
+	async def value(self, key: str) -> dict | None:
+		if key not in self.keys:
+			return None
+		if self._values is None:
+			state = await self.graph.aget_state(self.config)
+			self._values = {
+				i.value[PENDING_KEY]: i.value
+				for i in state.interrupts
+				if isinstance(i.value, dict) and PENDING_KEY in i.value
+			}
+		return self._values.get(key)
+
+
+# The interrupts the current run resumes. Unset outside a GraphRunner's resume.
+_resumed: ContextVar[_Resumed | None] = ContextVar("flowgentic_resumed", default=None)
+
+
+async def saved_interrupt(key: str) -> dict | None:
+	"""The value of the interrupt with ``key`` that the current run resumes,
+	as its checkpoint saved it; ``None`` outside a ``GraphRunner``'s resume,
+	or for a key the run does not resume. An agent tool reads its callee's
+	task id from it when its runtime does not know the call."""
+	resumed = _resumed.get()
+	return None if resumed is None else await resumed.value(key)
 
 
 def record_interrupt(exc: BaseException) -> None:
@@ -173,7 +225,13 @@ class GraphRunner:
 				"recursion_limit. Each resume runs at least one step; raise "
 				"recursion_limit in the run's config if the agent should go on."
 			)
-		return await self._run(Command(resume=done), agent, config)
+		keys = frozenset(
+			str(value[_DONE_KEY])
+			for value in done.values()
+			if isinstance(value, dict) and _DONE_KEY in value
+		)
+		resumed = _Resumed(self.graph, config, keys) if keys else None
+		return await self._run(Command(resume=done), agent, config, resumed)
 
 	def _count(self, agent_id: str) -> list[int]:
 		count = self._resumes.get(agent_id)
@@ -188,15 +246,19 @@ class GraphRunner:
 		if self._resumes.get(agent_id) is count:
 			del self._resumes[agent_id]
 
-	async def _run(self, value: Any, agent: Agent, config: dict) -> Step:
+	async def _run(
+		self, value: Any, agent: Agent, config: dict, resumed: _Resumed | None = None
+	) -> Step:
 		raised: list[BaseException] = []
 		token = _raised.set(raised)
+		resuming = _resumed.set(resumed)
 		try:
 			out = await self.graph.ainvoke(value, config, durability=self.durability)
 		except BaseException:
 			self._resumes.pop(agent.id, None)
 			raise
 		finally:
+			_resumed.reset(resuming)
 			_raised.reset(token)
 			_free(raised)
 		step = _step(out)
