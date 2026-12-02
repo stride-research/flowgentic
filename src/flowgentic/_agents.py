@@ -25,8 +25,12 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 from opentelemetry import context as otel_context
+
+if TYPE_CHECKING:
+	from flowgentic.tools.agents import Incoming
 
 
 class AgentState(IntEnum):
@@ -401,6 +405,18 @@ def _enter_task_context(
 ) -> None:
 	_current.set(agent)
 	otel_context.attach(trace_context)
+
+
+# The call that started the current run, if a call did: set by the code that
+# serves calls (``Incoming.context()``), and read by the run's own calls and by
+# the host that runs it, which records the run's lineage.
+_incoming: ContextVar[Incoming | None] = ContextVar("flowgentic_incoming", default=None)
+
+
+def incoming(context: Context | None = None) -> Incoming | None:
+	"""The call that started the run of the current context, or of
+	``context``; ``None`` for a run that no call started."""
+	return _incoming.get() if context is None else context.get(_incoming)
 
 
 # Agents' registrations, made in an agent's task or taken by an agent that waits

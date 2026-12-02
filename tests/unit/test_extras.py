@@ -347,6 +347,13 @@ def test_the_mcp_pool_names_its_extra() -> None:
 		assert "install flowgentic[mcp]" in result.stderr.splitlines()[-1], blocked
 
 
+def test_the_door_names_its_extra() -> None:
+	for blocked in (MCP, ["mcp_types"]):
+		result = run_without(blocked, "import flowgentic.door")
+		assert result.returncode != 0
+		assert "install flowgentic[mcp]" in result.stderr.splitlines()[-1], blocked
+
+
 TASK = """
 import asyncio
 from flowgentic.tools import ToolRuntime, task_tool
@@ -398,6 +405,7 @@ def test_chat_provider_imports_without_asyncflow() -> None:
 		("flowgentic.langchain", "langchain_core.messages"),
 		("flowgentic.tools.mcp", "mcp.client"),
 		("flowgentic.tools.mcp", "anyio"),
+		("flowgentic.door", "mcp.server.mcpserver"),
 	],
 )
 def test_other_import_errors_are_not_reworded(module: str, missing: str) -> None:

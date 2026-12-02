@@ -71,7 +71,23 @@ agents; the id is an attribute:
 | --- | --- |
 | `gen_ai.operation.name` | `invoke_agent` |
 | `gen_ai.agent.id` | The agent's id, its thread id for LangGraph |
+| `gen_ai.agent.name` | A called run's logical agent: the agent id its call named |
+| `gen_ai.conversation.id` | A called run's conversation, if its call continues one |
+| `flowgentic.agent.caller` | A called run's caller: the calling agent's run id |
+| `flowgentic.agent.hops` | A called run's hop count: that of the call that started it, the calls before it in its chain |
+| `flowgentic.agent.call.key` | A called run's call key: the message's id, the key of its caller's call record |
 | `error.type` | The exception's class if the agent failed, `CancelledError` if it was cancelled; the span's status is then ERROR |
+
+A run that another agent called, through an [agent
+tool](tools.md#calls-to-other-agents), is a child of its caller's
+`execute_tool` span, in the caller's trace, also across processes when the
+transport carries the call's trace context. Its span carries its lineage, as
+its `AgentResult` does: the five attributes above that name a called run,
+those the call carried. A run that no call started has none of them. A
+called run's `gen_ai.conversation.id` is the conversation its call
+continues, as A2A's context id, while the `chat` spans of its model calls
+through the [fleet](fleet.md#what-it-reports), under its span, carry the
+run's own id there, as every run's do.
 
 A failed agent's span also records its exception, as an `exception` event,
 and its status description is the error. An interrupted agent's span, such as
