@@ -91,10 +91,29 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   that raises fails the agent's run.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
-  the value, the call and the history. The store keeps nothing of it. When
+  the value, the call and the history. The store keeps nothing of it, but in
+  a conversation. When
   the same reply's task tools suspend, the agent suspends first; once the
   tasks have ended, the interrupting tool is called again, and stops it then,
   with the tasks' results in the history.
+- **Conversations.** An agent whose input is a ``Turn``
+  (``flowgentic.tools.conversations``), as a transport that keeps
+  conversations gives a called run, runs one message of a conversation. The
+  loop reads the conversation's state, its messages, from the store with one
+  get, under ``conversation_key(agent, conversation)``; it goes on from there
+  with the message as a user message, or from the start with none saved. When
+  the turn ends, finished or interrupted, it puts the state back with one put,
+  before the run ends. A turn that fails or is cancelled leaves the state as
+  the last turn left it. A turn that suspends saves its own state, as any
+  agent does, between. If the last turn was interrupted, the message is the
+  answer: it becomes the result of the tool call that raised ``Interrupt``,
+  and the agent goes on from there, rather than from a new user message,
+  which a server would refuse while a call has no result. The reply's other
+  calls all have their results by then, as an agent suspends on its tasks
+  before an interrupt stops it; another call that raised ``Interrupt`` runs
+  again, and asks again. ``max_model_calls`` counts the calls of each
+  message, an answer included, on its own.
+  ``forget(agent, conversation)`` deletes the state.
 - **Accounting and telemetry.** The agent's states are counted as the host's
   other parts count them: model calls (through the fleet, or around a
   transport's call), waits on tasks, calls to the tool service, inline tools
@@ -145,7 +164,8 @@ from flowgentic.host import (
 	Suspended,
 )
 from flowgentic.store import KeyValueStore, MemoryStore
-from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
+from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime, Turn
+from flowgentic.tools.conversations import TurnOrder, conversation_key
 
 __all__ = [
 	"Interrupt",
@@ -277,6 +297,8 @@ class LoopRunner:
 	the event loop, up to that many calls at once: such a store must be safe to
 	call from several threads (``KeyValueStore``). 0 calls it on the event loop,
 	one call at a time, as for a store whose calls never wait.
+	``conversation_prefix``: the start of the keys of conversations' states
+	(``conversation_key``).
 	"""
 
 	def __init__(
@@ -294,6 +316,7 @@ class LoopRunner:
 		key_prefix: str = "loop/",
 		store_threads: int = 8,
 		inbox: Inbox | None = None,
+		conversation_prefix: str = "conversation/",
 	) -> None:
 		if max_model_calls < 1:
 			raise ValueError("max_model_calls must be at least 1")
@@ -324,6 +347,8 @@ class LoopRunner:
 			else dict(model_kwargs or {})
 		)
 		self.key_prefix = key_prefix
+		self.conversation_prefix = conversation_prefix
+		self._turns = TurnOrder()
 		# In each task's turn, with the number of the agent's run, so that two
 		# runners in one process, whose agents may share ids and call ids, never
 		# share a task, through a runtime or the host's registrations; nor two
@@ -405,18 +430,79 @@ class LoopRunner:
 		"""The store key of an agent's saved state."""
 		return f"{self.key_prefix}{agent_id}"
 
+	def conversation_key(self, agent_id: str, conversation: str) -> str:
+		"""The store key of a conversation's state: ``conversation_prefix``,
+		the agent's id and the conversation's, with ``/`` between them, and
+		each ``/`` or ``%`` in them written ``%2F`` or ``%25``."""
+		return conversation_key(self.conversation_prefix, agent_id, conversation)
+
 	# --- the Runner protocol ---------------------------------------------------------
 
 	async def start(self, agent: Agent) -> Step:
-		"""Run the agent from its input until it ends, suspends or stops."""
+		"""Run the agent from its input until it ends, suspends or stops; a
+		``Turn`` from its conversation's state."""
 		self._take_read(agent.id)
 		await self._settled(agent.id)
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
+			return await self._turn(agent.id, agent.input)
 		messages = _answer_skipped(_messages(agent.input))
 		token = f"{self._token}-{next(self._runs)}"
 		return await self._run(agent.id, messages, 0, token)
 
+	async def _turn(self, agent_id: str, turn: Turn) -> Step:
+		"""One message of a conversation: its state read back, the message
+		added, or given as the answer the last turn asked for, and the loop
+		run on."""
+		key = self.conversation_key(turn.agent_id, turn.conversation)
+		await self._turns.enter(key, agent_id)  # a cancelled turn's run ends first
+		await self._settled(_conversation(key))  # and a put it left on its way
+		state = None
+		if turn.last != "new":  # a new one has nothing saved
+			state = await self._stored("get", key, None)
+			self.store_gets += 1
+		said = turn.message if turn.input is None else turn.input
+		token = f"{self._token}-{next(self._runs)}"
+		if state is None:
+			return await self._run(
+				agent_id, _answer_skipped(_messages(said)), 0, token, turn=turn
+			)
+		messages = state["messages"]
+		asking = state.get("asking") or ()
+		if asking and not turn.answers:
+			# A new request, not the answer: each question goes unanswered.
+			messages.extend(
+				{"role": "tool", "tool_call_id": call_id, "content": NOT_ANSWERED}
+				for call_id in asking
+			)
+			asking = ()
+		if not asking:
+			messages.extend(_answer_skipped(_messages(said)))
+			return await self._run(agent_id, messages, 0, token, turn=turn)
+		# The answer: the result of the call that asked, and the agent goes on
+		# from there, with the model calls of a message of its own. The reply's
+		# other calls have their results, but those that asked too, which run
+		# again and ask.
+		messages.append(
+			{"role": "tool", "tool_call_id": asking[0], "content": _text(turn.message)}
+		)
+		i, made, _ = _pending(messages)
+		_order(messages, i, made)
+		return await self._run(agent_id, messages, 0, token, turn=turn)
+
+	async def forget(self, agent_id: str, conversation: str) -> None:
+		"""Delete a conversation's state, once its last turn's run has ended,
+		and a put a cancelled turn left on its way; nothing if it has none."""
+		key = self.conversation_key(agent_id, conversation)
+		await self._turns.ended(key)
+		await self._settled(_conversation(key))
+		await self._stored("delete", key)
+		self.store_deletes += 1
+
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
 		state = self._take_read(agent.id)
 		if state is None:
 			await self._settled(agent.id)
@@ -445,6 +531,7 @@ class LoopRunner:
 			state["model_calls"],
 			token,
 			state.get("agent_tasks") or {},
+			agent.input if isinstance(agent.input, Turn) else None,
 			fresh=fresh,
 		)
 
@@ -615,18 +702,22 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		tasks: Mapping[str, dict] | None = None,
+		turn: Turn | None = None,
 		*,
 		fresh: str | None = None,
 	) -> Step:
-		"""Run the agent from its messages. ``fresh``: for an agent another
-		runner saved, the token of the turns after its pending calls, which the
-		runtime first recalls (``ToolRuntime.recall``)."""
+		"""Run the agent from its messages. ``turn``: a conversation's, whose
+		state is put as the run ends (``_keep``). ``fresh``: for an agent
+		another runner saved, the token of the turns after its pending calls,
+		which the runtime first recalls (``ToolRuntime.recall``)."""
 		try:
 			if fresh is not None:
 				await self._recall(agent_id, messages, calls, token)
 			step = await self._loop(
 				agent_id, messages, calls, token, tasks or {}, fresh
 			)
+			if turn is not None and not isinstance(step, Suspended):
+				await self._keep(turn, step)
 		except StateNotSaved:
 			# Its last saved state stays, for the process it resumes in.
 			self._saved.discard(agent_id)
@@ -999,7 +1090,7 @@ class LoopRunner:
 		if error is not None:  # pragma: no cover - a call ends with a reply
 			return _error(call, f"{tool.name} failed: {type(error).__name__}: {error}")
 		try:
-			ok, value = tool.reads(job.result())
+			ok, value = tool.reads(job.result(), args)
 		except Exception as exc:
 			return _error(call, ERROR.format(error=repr(exc)))
 		return _ok(call, value) if ok else _error(call, value)
@@ -1089,6 +1180,31 @@ class LoopRunner:
 				self.runtime.recall(tool, agent_id, call.id, args, scope=scope)
 			)
 		await asyncio.gather(*recalls)
+
+	async def _keep(self, turn: Turn, step: Step) -> None:
+		"""Put a conversation's state as its turn ended: its messages, and, for
+		a turn interrupted, the calls that asked, which the next message
+		answers. A put left on its way by a cancel lands: a later turn, and
+		``forget``, wait for it."""
+		if isinstance(step, Interrupted):
+			stops = step.interrupts
+			state = {
+				"messages": stops[0].messages,
+				"asking": [stop.tool_call.get("id") for stop in stops],
+			}
+		else:
+			state = {"messages": step.output.messages}
+		key = self.conversation_key(turn.agent_id, turn.conversation)
+		if not self._store_waits("put"):
+			self.store.put(key, state)
+		else:
+			put = self._store_call("put", key, state)
+			try:
+				await asyncio.shield(put)
+			except asyncio.CancelledError:
+				self._track(_conversation(key), put, _taken)
+				raise
+		self.store_puts += 1
 
 	def _abandoned(self, agent_id: str) -> None:
 		if agent_id in self._saved:
@@ -1271,6 +1387,31 @@ class LoopRunner:
 			type(exc).__name__,
 			exc,
 		)
+
+
+NOT_ANSWERED = (
+	"not answered: the caller sent a new request in this conversation instead"
+)
+
+
+def _conversation(key: str) -> Any:
+	"""A conversation's key, as the runner tracks the puts its turns leave on
+	their way, beside agents' ids: never equal to one."""
+	return ("conversation", key)
+
+
+def _taken(_key: str, call: asyncio.Future, _left: bool) -> None:
+	"""A conversation's put that its turn left on its way has ended: take its
+	error, which nobody awaits."""
+	if not call.cancelled():
+		call.exception()
+
+
+def _text(value: object) -> str:
+	"""A message's content as text: a string as it is, anything else as JSON."""
+	if isinstance(value, str):
+		return value
+	return json.dumps(value, default=str, ensure_ascii=False)
 
 
 # --- messages ------------------------------------------------------------------------

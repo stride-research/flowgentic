@@ -54,6 +54,49 @@ predate this changelog, so their changes are not listed here.
   suspend, on a host with a group for called runs and `count_suspended=False`,
   under its `max_suspended`; called runs that wait for their own calls in
   place are not covered.
+- **Conversations: a called agent goes on from one message to the next.** A
+  call may name a conversation (`AgentCall.conversation`, A2A's context id),
+  and its reply names the one it went on with or started
+  (`AgentReply.conversation`). A serving transport keeps conversations with a
+  `Conversations(runner, idle_s=..., max_saved=...)` registry
+  (`InProcessAgents(host, conversations=...)`): each message runs as a turn
+  whose input is a `Turn`, and the runner reads the conversation's state from
+  its store, runs the turn and saves the state before the run ends. The agent
+  loop keeps the messages under `conversation/<agent>/<conversation>`, one get
+  and one put a message; `GraphRunner` keeps a LangGraph thread of that name.
+  - An agent that asks a question mid-tool-call (`Interrupt`, or
+    LangGraph's `interrupt()`) ends its turn as `input_required`; the next
+    message of the conversation is the answer, given to the tool call that
+    asked as its result, not as a new user message, with a count of model
+    calls of its own. On LangGraph, a task or call of the reply that asked is
+    found by its key, still running or ended, and not made again.
+  - One message at a time per conversation: a second one while a turn runs
+    gets `busy`, and nothing runs. The next turn after a cancelled one waits
+    for the cancelled run to end.
+  - A conversation idle for `idle_s` seconds is deleted, and `aclose()`
+    deletes them all at the campaign's end; a message that names a
+    conversation not kept gets `lost`. At most `max_saved` conversations are
+    kept, every call with a registry being one: past the bound, once the
+    expired ones are deleted, a new conversation gets `busy`.
+  - `agent_tool(conversations=True)` lets the model name a conversation
+    (`ConversationArgs`), and what it reads of a reply names the reply's.
+  - A turn's model calls through a fleet name the conversation as their
+    `chat` spans' `gen_ai.conversation.id`, the same over its turns; other
+    calls still name the agent.
+  - A transport without a registry runs every call afresh, as before: a
+    conversation the call names labels its lineage only, and the reply names
+    no conversation; a model that named one reads that the agent started
+    afresh.
+  - A transport across processes uses the registry: `begin` (with
+    `new=True`, under a conversation id of its own, as A2A's context id),
+    `turn` for the run's `Turn`, which says how the last turn ended, `end`
+    and `release`. A new conversation's turn reads nothing from the store;
+    on LangGraph, a turn reads the thread itself only after a question or a
+    turn that stopped. A `Turn` with `answers=False`, a new request rather
+    than the answer, closes a pending question as not answered.
+- `ToolRuntime.submit` and `call_agent`: a run that finds a task or call by
+  its key, running or ended, made by another run, registers it, so that it
+  can suspend on it or take its result.
 - **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
   saved interrupt value, read from its checkpoint. An agent tool reads its
   callee's task id from it when its runtime does not know the call.
