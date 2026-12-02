@@ -98,11 +98,10 @@ agent sooner than 0.7.1 did.
 
 - `LoopRunner`: a reply whose task tools suspend and whose inline tool raises
   `Interrupt` no longer ends the agent with its tasks, or its agent calls,
-  still running, unseen.
-  The agent suspends on the tasks first; once they have ended, the
-  interrupting tool is called again and stops it, with the tasks' results in
-  its history. A tool that raises `Interrupt` beside task tools should be safe
-  to call twice.
+  still running, unseen. The agent suspends on them first; once they have
+  ended, the interrupting tool is called again and stops it, with their
+  results in its history. A tool that raises `Interrupt` beside task tools
+  should be safe to call twice.
 
 ## [0.7.1] - 2026-11-30
 

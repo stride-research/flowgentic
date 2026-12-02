@@ -118,32 +118,36 @@ claude mcp add flowgentic-demo -- uv run --directory "$PWD" --extra mcp python e
 ```
 
 Then, in Claude Code, ask for a campaign. In this session, Claude called
-`start_agents` with the three targets, then `wait_events` once, rather than
-polling `status`, and `get_agent` for each agent:
+`start_agents` with the three targets (it chose the prefix `target`), then
+`wait_events` twice, rather than polling `status`, and `get_agent` for each
+agent:
 
 > **You:** Use the flowgentic-demo campaign. Start one agent per target:
 > LiFePO4, NaCl and MgB2. Wait until each has either finished or escalated to
 > me, then tell me the results and show me any escalation word for word.
 >
-> **Claude:** All three agents have reached a stopping point.
-> LiFePO4 (agent-0) is done: "LiFePO4 scored 0.38: below 0.5, no full study."
-> NaCl (agent-1) escalated (esc-1): action "run the full study of NaCl on 16
-> nodes for 12 hours", reason "its screening score is 0.86". MgB2 (agent-2)
-> escalated (esc-2): action "run the full study of MgB2 on 16 nodes for 12
-> hours", reason "its screening score is 0.8". Both escalations are pending
-> your decision.
+> **Claude:** All three agents have stopped. LiFePO4 (target-0) finished:
+> "LiFePO4 scored 0.38: below 0.5, no full study." NaCl (target-1) escalated,
+> waiting on you: action "run the full study of NaCl on 16 nodes for 12
+> hours", reason "its screening score is 0.86". MgB2 (target-2) escalated,
+> waiting on you: action "run the full study of MgB2 on 16 nodes for 12
+> hours", reason "its screening score is 0.8". Let me know how you want to
+> decide, and I'll submit them via `decide`.
 >
 > **You:** Approve the NaCl escalation with the note 'use 8 nodes, not 16'.
 > Deny the other one: 'not this quarter'. Then wait for both agents to finish
 > and give me the final answers.
 >
-> **Claude:** All three are done. NaCl: "the full study goes ahead (Approved
-> by the user. use 8 nodes, not 16)". MgB2: "no full study (Denied by the
-> user. not this quarter)".
+> **Claude:** All three targets are done. NaCl: approved with your note, "the
+> full study goes ahead (Approved by the user. use 8 nodes, not 16)". MgB2:
+> denied with your note, "no full study (Denied by the user. not this
+> quarter)".
 
-For the second turn Claude called `decide` twice, with your words as the
-notes, then `wait_events` and `get_agent`. Interactive Claude Code asks you
-before each `decide`, unless you allowed it.
+For the second turn Claude called `decide` on
+`target-1:2:call-request_approval` and `target-2:2:call-request_approval`,
+with your words as the notes, then `wait_events` and `get_agent`. That session
+allowed `decide` up front, as the second message was the user's decision;
+interactive Claude Code asks you before each `decide`, unless you allowed it.
 
 ## What comes next
 
