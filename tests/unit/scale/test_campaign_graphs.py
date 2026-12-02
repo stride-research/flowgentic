@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import threading
-from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,20 +24,22 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
 
+from flowgentic import _agents
 from flowgentic.campaign import Campaign
 from flowgentic.host import Agent, AgentHost, AgentState
-from flowgentic.langgraph import GraphRunner, KeyValueSaver, bind_tools
+from flowgentic.langgraph import CAMPAIGN_KEY, GraphRunner, KeyValueSaver, bind_tools, recall_pending
 from flowgentic.store import FileStore
 from flowgentic.tools import ToolRuntime, task_tool
 
 HERE = Path(__file__).resolve().parent
-LANGGRAPH = tuple(int(part) for part in version("langgraph").split(".")[:2])
 
 # While on, long_sim runs until its allocation ends; off, it returns at once.
 SLOW = {"on": False}
 GONE = threading.Event()
 # While clear, note waits for it (10 s at most).
 NOTE_GATE = threading.Event()
+# While clear, quick_sim runs until its allocation ends.
+QUICK = threading.Event()
 # The allocations of the current test.
 OPEN = []
 
@@ -49,10 +50,12 @@ def fresh():
     SLOW["on"] = False
     GONE.clear()
     NOTE_GATE.set()
+    QUICK.set()
     yield
     SLOW["on"] = False
     GONE.set()
     NOTE_GATE.set()
+    QUICK.set()
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +67,7 @@ async def stopped():
     SLOW["on"] = False
     GONE.set()
     NOTE_GATE.set()
+    QUICK.set()
     for left in OPEN:
         if left.host._session is not None:
             with contextlib.suppress(Exception):
@@ -81,6 +85,16 @@ def long_sim(x: float) -> dict:
             return {"lost": True}  # its session cancelled it: this goes nowhere
     count("long_sim ended")
     return {"y": 2 * x}
+
+
+def quick_sim(x: float) -> dict:
+    """A simulation that ends before long_sim."""
+    count("quick_sim")
+    while not QUICK.wait(0.01):
+        if GONE.is_set():
+            return {"lost": True}
+    count("quick_sim ended")
+    return {"q": x}
 
 
 def note(text: str) -> str:
@@ -122,8 +136,17 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
     campaign = Campaign(store, name)
     session = await thread_session()
     runtime = ToolRuntime(session, campaign=campaign)
-    tasks = []
+    tasks, found = [], []
     runtime.add_listener(tasks.append)
+    recall = runtime.recall
+
+    async def recorded_recall(tool, *args, **kwargs):
+        ok = await recall(tool, *args, **kwargs)
+        if ok:
+            found.append(tool.name)
+        return ok
+
+    runtime.recall = recorded_recall
     seen = []
 
     def scripted(messages):
@@ -133,7 +156,16 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
     bound = [*bind_tools(runtime, tools), *inline]
     graph = build(model(script=scripted), bound, saver or KeyValueSaver(campaign.store))
     runner = GraphRunner(graph, **runner_kwargs)
-    outputs, results = {}, {}
+    outputs, results, steps = {}, {}, []
+    for name in ("start", "resume"):
+        method = getattr(runner, name)
+
+        async def recorded(*args, method=method, **kwargs):
+            step = await method(*args, **kwargs)
+            steps.append(type(step).__name__)
+            return step
+
+        setattr(runner, name, recorded)
 
     def done(result, output):
         outputs[result.id] = output
@@ -151,6 +183,8 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
         outputs=outputs,
         results=results,
         tasks=tasks,
+        steps=steps,
+        found=found,
     )
     OPEN.append(made)
     return made
@@ -222,7 +256,7 @@ async def test_a_graph_agents_task_that_ended_is_found_and_not_run_again(tmp_pat
     await until(suspended(first, 1))
     await first.host.stop(leave=True)
     SLOW["on"] = False  # it ends now, its agent gone
-    await until(lambda: RUNS.get("long_sim ended") == 1)
+    await until(lambda: any(t.info.tool == "long_sim" for t in first.tasks))  # its outcome on its way
     await first.campaign.flush()
     await first.session.close()
 
@@ -456,14 +490,14 @@ async def test_a_task_in_a_subgraph_runs_again_under_its_uid_or_is_found(tmp_pat
     is found, not run again."""
     first, second = await left_while_it_waits(tmp_path, in_a_subgraph, ends)
     uids = lambda tasks: {t.uid for t in tasks if t.info.tool == "long_sim"}  # noqa: E731
-    # LangGraph 1.1 calls the subgraph's ended tool calls again, the note's
-    # too, and finds their outcomes; 1.2 does not call them.
-    again = LANGGRAPH < (1, 2)
+    # LangGraph up to 1.2.15 calls the subgraph's ended tool calls again, and
+    # finds the note's outcome too; later versions do not call them.
+    assert set(second.found) <= {"long_sim", "note"}
     if ends:
-        assert second.runtime.stats()["recalled"] == 1 + again and second.tasks == []
+        assert "long_sim" in second.found and second.tasks == []
         assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
     else:
-        assert second.runtime.stats()["recalled"] == again
+        assert "long_sim" not in second.found
         assert uids(second.tasks) == uids(first.tasks) and len(uids(first.tasks)) == 1
         assert RUNS["note"] == 1 and RUNS["long_sim"] == 2
 
@@ -528,9 +562,168 @@ async def test_a_thread_another_campaign_saved_is_deleted_and_the_agent_runs(tmp
         report = await second.host.run([Agent("a", {"messages": [HumanMessage("another task")]})])
     await second.session.close()
     assert report.outcomes == {"done": 1}
-    assert "keeps a thread for agent a that campaign two did not save" in caplog.text
+    assert "kept a thread for agent a that campaign two did not save: deleted" in caplog.text
     assert second.seen[0] == ["human"] and second.outputs["a"]["messages"][0].content == "another task"
     assert RUNS["long_sim"] == 2 and RUNS["note"] == 2
+
+
+TWO = [task_tool(quick_sim, suspend=True), task_tool(long_sim, suspend=True)]
+TWO_CALLS = (("quick_sim", {"x": 1.0}), ("long_sim", {"x": 2.0}))
+
+
+async def test_a_tool_node_left_on_its_second_call_suspends_on_it_in_the_next_process(tmp_path):
+    """Two calls that suspend, in one ``ToolNode`` task. quick_sim ends, the
+    agent resumes with its value and suspends on long_sim, then leaves: the
+    thread keeps quick_sim's value. In the next process quick_sim's call,
+    found in the campaign, takes that value again, and long_sim's, run again,
+    asks until LangGraph has none left for it: the agent suspends on it,
+    rather than wait with its slot."""
+    SLOW["on"] = True
+    first = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
+    await first.host.start()
+    first.host.submit(go())
+    await until(lambda: first.steps == ["Suspended", "Suspended"] and suspended(first, 1)())
+    await first.host.stop(leave=True)
+    await end(first)
+    second = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
+    await second.host.start()
+    second.host.submit(go())
+    await until(lambda: second.steps == ["Suspended"], 3)
+    SLOW["on"] = False
+    report = await second.host.stop()
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.steps == ["Suspended", "Finished"]
+    assert RUNS["quick_sim"] == 1 and RUNS["long_sim ended"] == 1
+    assert last(second.outputs["a"]) == '{"q": 1.0} | {"y": 4.0}'
+
+
+async def test_a_tool_node_call_found_in_the_campaign_never_suspends_the_agent(tmp_path):
+    """Two calls that suspend, in one ``ToolNode`` task; the agent leaves
+    while both run, and quick_sim ends after the leave. In the next process
+    its call, found in the campaign, never suspends, in this run or the next,
+    whether LangGraph has a value for it or not: the agent suspends once, on
+    long_sim, and resumes once."""
+    QUICK.clear()
+    SLOW["on"] = True
+    first = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    await first.host.stop(leave=True)
+    QUICK.set()  # it ends now, its agent gone
+    await until(lambda: any(t.info.tool == "quick_sim" for t in first.tasks))
+    await first.campaign.flush()
+    await end(first)
+    SLOW["on"] = False
+    second = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
+    report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.steps == ["Suspended", "Finished"]
+    assert RUNS["quick_sim"] == 1 and RUNS["quick_sim ended"] == 1 and RUNS["long_sim ended"] == 1
+    assert last(second.outputs["a"]) == '{"q": 1.0} | {"y": 4.0}'
+
+
+class Undeletable(InMemorySaver):
+    """A checkpointer that cannot delete threads, as LangGraph's base class."""
+
+    async def adelete_thread(self, thread_id):
+        raise NotImplementedError
+
+
+async def test_a_thread_another_campaign_saved_on_a_checkpointer_that_cannot_delete_fails_the_agent(tmp_path):
+    """The agent cannot start on another campaign's thread, and the thread
+    cannot go: the agent fails, with an error that names the checkpointer
+    and the thread, and nothing runs. Its record stays as it was."""
+    saver = Undeletable()
+    script = calls_then_answer(*CALLS)
+    first = await allocation(FileStore(tmp_path / "1", fsync=False), script, TOOLS, name="one", saver=saver)
+    await first.host.run([go()])
+    await first.session.close()
+    second = await allocation(FileStore(tmp_path / "2", fsync=False), script, TOOLS, name="two", saver=saver)
+    report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"failed": 1}
+    error = report.agents[0].error
+    assert "Undeletable" in error and "agent 'a'" in error and "cannot delete threads" in error
+    assert second.seen == [] and RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
+    assert await second.campaign.record("a") is None
+    assert (await first.graph.aget_state({"configurable": {"thread_id": "a"}})).metadata[CAMPAIGN_KEY] == first.campaign.uid
+
+
+async def test_a_checkpoint_written_with_a_plain_config_leaves_the_thread_the_campaigns(tmp_path, caplog):
+    """A write with a plain config, as ``aupdate_state``, puts a checkpoint
+    that names no campaign on a suspended agent's thread, and the campaign's
+    ``KeyValueSaver`` keeps only that one. The campaign records the agent as
+    run: the next process resumes it from the thread, with a warning, and its
+    task, which ended after the leave, is found, not run again."""
+    store = FileStore(tmp_path, fsync=False)
+    SLOW["on"] = True
+    first = await allocation(store, calls_then_answer(*CALLS), TOOLS)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    await first.host.stop(leave=True)
+    SLOW["on"] = False
+    await until(lambda: any(t.info.tool == "long_sim" for t in first.tasks))  # its outcome on its way
+    await first.campaign.flush()
+    await first.session.close()
+    thread = {"configurable": {"thread_id": "a"}}
+    await first.graph.aupdate_state(thread, {"messages": [HumanMessage("a note added by hand")]})
+    assert CAMPAIGN_KEY not in (await first.graph.aget_state(thread)).metadata
+
+    second = await allocation(store, calls_then_answer(*CALLS), TOOLS)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    assert "names no campaign" in caplog.text and "did not save" not in caplog.text
+    assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
+    assert "a note added by hand" in [m.content for m in second.outputs["a"]["messages"]]
+
+
+async def test_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_calls(tmp_path, caplog):
+    """An agent that never suspended, left in a model call: its record has
+    its model calls (its model reports them, as the fleet's does) and no
+    suspension. Written over with a plain config, its thread is still the
+    campaign's: the next process goes on from it, and the note, which ended
+    there, is not run again."""
+    answer = threading.Event()
+    waiting = []
+
+    class Paused(Scripted):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            with _agents.activity(AgentState.MODEL_REQUEST):
+                if any(m.type == "tool" for m in messages):
+                    waiting.append(1)
+                    while not answer.is_set():
+                        await asyncio.sleep(0.01)
+                return await super()._agenerate(messages, stop, run_manager, **kwargs)
+
+    notes = [task_tool(note)]
+    script = calls_then_answer(("note", {"text": "hi"}))
+    first = await allocation(FileStore(tmp_path, fsync=False), script, notes, model=Paused)
+    await first.host.start()
+    first.host.submit(go())
+    await until(lambda: waiting)  # in the model call after the note
+    await first.host.stop(leave=True)
+    answer.set()
+    await end(first)
+    record = await first.campaign.record("a")
+    assert (record.status, record.suspensions, record.model_calls) == ("queued", 0, 2)
+    thread = {"configurable": {"thread_id": "a"}}
+    await first.graph.aupdate_state(thread, {"messages": [HumanMessage("a note added by hand")]})
+
+    second = await allocation(FileStore(tmp_path, fsync=False), script, notes)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and "names no campaign" in caplog.text
+    assert RUNS == {"note": 1}
+
+
+def test_the_campaign_names_of_langgraph_are_exported():
+    assert CAMPAIGN_KEY == "flowgentic_campaign"
+    assert recall_pending.__module__ == "flowgentic.langgraph.runner"
 
 
 class Frozen(FileStore):

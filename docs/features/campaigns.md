@@ -69,11 +69,42 @@ on another interrupt, ends its agent as it did, without running: the
 process before ended it, but its record lost the end. One whose run failed
 runs its failed step again.
 
+LangGraph gives a task's resume values to its interrupts by their order. A
+`ToolNode` runs all of a reply's calls as one task: when one call suspends
+the agent, the others go on running, and a value can reach a call it was not
+meant for, from this process or kept in the thread by another. So each task
+call that suspends asks for a value in every run of its task, as on a resume
+in one process, which keeps a later interrupt of the task, as a question to
+a human, in its place. One whose task has ended never suspends, even when
+LangGraph has no value for it; one whose task still runs asks until
+LangGraph has none left for it: the agent suspends on it rather than wait
+with its slot.
+
 Each checkpoint names the campaign that saved it, in its metadata
-(`CAMPAIGN_KEY`). A thread another campaign saved, as on a checkpointer two
-campaigns share, or one that keeps finished threads, is deleted with a
-warning, and the agent starts from its input. Give each campaign a
-checkpointer of its own: `KeyValueSaver(campaign.store)`.
+(`CAMPAIGN_KEY`). A thread whose last checkpoint names another campaign, as
+on a checkpointer two campaigns share, is deleted with a warning, and the
+agent starts from its input. So is a thread that names no campaign, as one a
+run outside the campaign left, unless the campaign records the agent as run
+in an earlier process (suspended, or with model calls made) and not ended:
+then a checkpoint written over the campaign's with a plain config is taken
+as the campaign's, with a warning. So is a whole run made on the thread
+outside the host, as a debugging `ainvoke`: the agent goes on from where
+that run stopped, and if it finished, its output is the agent's. Give each
+campaign a checkpointer of its own, `KeyValueSaver(campaign.store)`, and
+give writes to a campaign's thread the campaign's uid, read from its meta
+(a script that opened the campaign would take it over, with a new epoch):
+
+```python
+from flowgentic.langgraph import CAMPAIGN_KEY
+
+uid = (await Campaign(store, name).meta())["uid"]
+config = {"configurable": {"thread_id": agent_id}, "metadata": {CAMPAIGN_KEY: uid}}
+await graph.aupdate_state(config, {"messages": [note]})
+```
+
+A checkpointer that cannot delete threads (LangGraph's base class raises
+`NotImplementedError`) fails the agent rather than start it on another's
+thread: the error names the checkpointer and the thread.
 
 The model calls since the last checkpoint are made again, and so are the
 tasks of the steps after it: made again from an earlier checkpoint, a step
@@ -103,9 +134,12 @@ calls new ids, so the calls are matched by tool and arguments
 
 - A call with the same tool and arguments as a task the turn ran before gets
   that task's outcome, and runs nothing; any other call runs, under a key of
-  this process. Arguments are compared as JSON with sorted keys (a pydantic
-  model in its JSON form); a call whose arguments have no JSON form matches
-  nothing, and runs.
+  this process. Arguments are compared as the tool's schema reads them, as
+  JSON with sorted keys and sorted sets, so values with the same JSON form
+  are the same: an enum and its value, a pydantic model and a dict of its
+  fields, a date and its ISO string. A call whose arguments have no JSON
+  form matches nothing, and runs. (A pending call found by its key,
+  `ToolRuntime.recall`, compares its arguments with `==`.)
 - The kept tasks are a multiset: each answers one call at most. A kept task
   with the call's id goes first, then the kept tasks in the order they
   ended, the earliest process's first; identical calls in one turn take them
@@ -122,14 +156,22 @@ that numbers its calls per reply gives a remade turn's other call the same
 id.
 
 The runner lists an agent's kept tasks once per run, from the campaign's
-second process on: a directory listing on a `FileStore`.
+second process on: a directory listing on a `FileStore`. The listing serves
+the run until the agent's first suspension in this process: a model call
+made again after the agent resumed here runs its tasks again.
+
+Only task calls are matched. A remade turn's MCP calls and agent calls get
+keys of this process, so they are made and sent again: in this slice, a call
+to another agent is never sent twice only when the agent resumes from the
+state it saved, not when it makes the model call again.
 
 The token goes only to an agent whose host records it in the campaign, the
 runtime's own `Campaign` object: give the host and the `ToolRuntime` the
-same one (the host warns otherwise). A second run of an agent id in one
-process, as one resubmitted after it left a host, keys its turns by a token
-of its own, so that its calls never meet the first run's; so does a
-conversation's turn.
+same one. The host warns when its `Campaign` and its runner's `runtime`
+hold two objects; it cannot see the runtime of a `GraphRunner`'s tools. A
+second run of an agent id in one process, as one resubmitted after it left a
+host, keys its turns by a token of its own, so that its calls never meet the
+first run's; so does a conversation's turn.
 
 ## Rebuilding the history
 

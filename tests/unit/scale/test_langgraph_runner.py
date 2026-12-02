@@ -509,7 +509,8 @@ async def test_a_suspension_leaves_nothing_for_the_collector(calls):
     assert left_at_end == []
 
 
-async def test_a_campaigns_host_deletes_a_thread_no_campaign_saved(tmp_path, caplog):
+@pytest.mark.parametrize("queued", [False, True], ids=["no record", "queued record"])
+async def test_a_campaigns_host_deletes_a_thread_no_campaign_saved(tmp_path, caplog, queued):
     """A campaign's host resumes a graph agent only from a thread its
     campaign saved: one that a run outside the campaign left, as on a
     checkpointer that outlives it, is deleted, and the agent starts from its
@@ -538,13 +539,15 @@ async def test_a_campaigns_host_deletes_a_thread_no_campaign_saved(tmp_path, cap
     assert seen == [["human"]]
     seen.clear()
     TASKS.clear()  # the next process knows none of its tasks
+    if queued:  # recorded, but never run in the campaign
+        await Campaign(store, "c").add([agent])
 
     outputs = {}
     host = AgentHost(runner(), stagger=FAST, campaign=Campaign(store, "c"), on_done=collect_outputs(outputs))
     with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
         report = await host.run([agent])
     assert report.outcomes == {"done": 1}
-    assert "keeps a thread for agent agent-0 that campaign c did not save" in caplog.text
+    assert "kept a thread for agent agent-0 that campaign c did not save: deleted" in caplog.text
     assert seen == [["human"], ["human", "ai", "tool"]]
     assert RUNS == {"submitted": 2}
     assert "result 2.0" in outputs["agent-0"]["messages"][-1].content

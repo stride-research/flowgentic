@@ -69,6 +69,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from pydantic import BaseModel
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from flowgentic import _agents, _rhapsody, _telemetry
@@ -262,13 +263,35 @@ def _adopt(key: str, job: asyncio.Future) -> None:
 
 def _canonical(args: Mapping[str, Any]) -> str | None:
 	"""``args`` as JSON with sorted keys, pydantic models and the like in
-	their JSON form, to compare a remade call's arguments with a kept task's
-	(``ToolRuntime.recall_turn``); ``None`` for arguments with no JSON form,
-	which match nothing."""
+	their JSON form, and sets sorted, to compare a remade call's arguments
+	with a kept task's (``ToolRuntime.recall_turn``); ``None`` for arguments
+	with no JSON form, which match nothing. Values with the same JSON form are
+	the same: an enum and its value, a model and a dict of its fields, a set
+	and a sorted list, a date and its ISO string."""
 	try:
-		return json.dumps(to_jsonable_python(dict(args)), sort_keys=True)
-	except (TypeError, ValueError, PydanticSerializationError):
+		return json.dumps(to_jsonable_python(_sets_sorted(dict(args))), sort_keys=True)
+	except (TypeError, ValueError, RecursionError, PydanticSerializationError):
 		return None
+
+
+def _sets_sorted(value: Any) -> Any:
+	"""``value`` with each set in it, models' and dataclasses' included, as a
+	list sorted by its items' JSON: a set's own order changes with each
+	process's hash seed."""
+	if isinstance(value, BaseModel):
+		value = value.model_dump()
+	elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+		value = dataclasses.asdict(value)
+	if isinstance(value, Mapping):
+		return {k: _sets_sorted(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return [_sets_sorted(v) for v in value]
+	if isinstance(value, (set, frozenset)):
+		items = [_sets_sorted(v) for v in value]
+		return sorted(
+			items, key=lambda v: json.dumps(to_jsonable_python(v), sort_keys=True)
+		)
+	return value
 
 
 def _key_part(value: str) -> str:

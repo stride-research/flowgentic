@@ -188,13 +188,20 @@ agent sooner than 0.7.1 did.
   left in one process goes on in the next from its last checkpoint, rather
   than start again from its input. Its task tools that interrupted run again
   under the same keys, and have the runtime recall what the campaign kept of
-  their tasks: one that ended is not run again, and its tool returns without
-  suspending. A thread whose run finished, or stopped on another interrupt,
-  ends its agent so without running. Each checkpoint names its campaign
-  (`CAMPAIGN_KEY` in its metadata): a thread another campaign saved is
-  deleted with a warning, and the agent starts from its input. With
-  `delete_finished`, a campaign's thread goes once the host has recorded the
-  agent's end.
+  their tasks (`recall_pending`): one that ended is not run again, and its
+  tool returns without suspending. A task tool's call still asks LangGraph
+  for its resume value in each run, which keeps the task's later interrupts
+  in their places; one whose task runs asks until LangGraph has no value
+  left for it, so a value meant for another call of a `ToolNode`, or kept
+  from another process, never makes it wait with its agent's slot. A thread whose
+  run finished, or stopped on another interrupt, ends its agent so without
+  running. Each checkpoint names its campaign (`CAMPAIGN_KEY` in its
+  metadata; both exported from `flowgentic.langgraph`): a thread whose last
+  checkpoint names another campaign, or none while the campaign has no
+  record of running the agent, is deleted with a warning, and the agent
+  starts from its input; a checkpointer that cannot delete threads fails the
+  agent instead, naming itself and the thread. With `delete_finished`, a
+  campaign's thread goes once the host has recorded the agent's end.
 - **Ids that outlive the process.** `Campaign.open()` gives a campaign a uid,
   and `Campaign.token(agent_id)` a token for the agent, the same in every
   process. The agent loop keys the turns of an agent its host records in the
@@ -202,8 +209,9 @@ agent sooner than 0.7.1 did.
   a model call made again in a later process, as by an agent restarted from
   its input, or resumed from an earlier state than the process before
   reached, finds the tasks the same turn ran in earlier processes, matched
-  by tool and arguments (as JSON with sorted keys; each kept task answers
-  one call, in the order they ended; a kept error is returned), whatever ids
+  by tool and arguments (as JSON with sorted keys and sets; each kept task
+  answers one call, in the order they ended; a kept error is returned),
+  whatever ids
   the model server gives the calls this time (`ToolRuntime.recall_turn`,
   `ToolRuntime.kept_turns`, `Campaign.task_keys`); a key never names two
   calls. A second run of an
