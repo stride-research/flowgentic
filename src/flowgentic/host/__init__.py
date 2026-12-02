@@ -89,6 +89,8 @@ from flowgentic.host._probes import CollectorPauses, LoopLag
 if TYPE_CHECKING:
 	from types import TracebackType
 
+	from flowgentic.tools.agents import Incoming
+
 __all__ = [
 	"Agent",
 	"AgentHost",
@@ -213,6 +215,22 @@ class AgentResult:
 	``on_done`` raised for this agent, which also makes the agent ``failed``.
 	``group`` is the group of slots the agent ran in: ``None`` for the
 	default group.
+
+	A run that another agent called carries its lineage, from the call that
+	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
+	id; ``callee``, the agent id the call named, the run's logical agent, as
+	distinct from its own ``id``; ``conversation``, the conversation the
+	call's message continues, if any; ``hops``, the call's hop count, the
+	calls before it in its chain; and ``call_key``, the call's key, the
+	message's id. They are named as in the caller's call record
+	(``AgentCallRecord``), whose ``caller``, ``callee``, ``hops`` and
+	``info.key`` they match, so that the record and the run it started join
+	on the key, even for two calls of one caller to one agent. Each is
+	``None`` when the transport carried none: a called run has a ``callee``
+	when its transport names the agent it called (``Incoming.agent_id``), as
+	``InProcessAgents`` does. A run that no call started has ``None`` for
+	each, and 0 hops, as has a run that such a run called directly: only the
+	second has a ``callee``.
 	"""
 
 	id: str
@@ -224,6 +242,38 @@ class AgentResult:
 	interrupts: tuple[Any, ...] = ()
 	callback_error: str | None = None
 	group: str | None = None
+	caller: str | None = None
+	callee: str | None = None
+	conversation: str | None = None
+	hops: int = 0
+	call_key: str | None = None
+
+
+def _lineage(result: AgentResult, came: Incoming | None) -> None:
+	"""Copy into ``result`` the lineage of the call that started its run, if
+	one did. ``came`` is the call in the run's context, which an agent that a
+	called run submits inherits: only the run the call started takes its
+	lineage."""
+	if came is not None and came._started(result.id):
+		result.caller, result.callee = came.caller, came.agent_id
+		result.conversation, result.hops = came.conversation, came.hops
+		result.call_key = came.key
+
+
+def _lineage_attributes(result: AgentResult) -> dict[str, Any]:
+	"""A called run's lineage, as its ``invoke_agent`` span's attributes:
+	those that are set, and the hop count with them. None for a run that no
+	call started."""
+	attributes = {
+		_telemetry.AGENT_CALLER: result.caller,
+		_telemetry.GEN_AI_AGENT_NAME: result.callee,
+		_telemetry.GEN_AI_CONVERSATION_ID: result.conversation,
+		_telemetry.AGENT_CALL_KEY: result.call_key,
+	}
+	attributes = {k: v for k, v in attributes.items() if v is not None}
+	if attributes or result.hops:
+		attributes[_telemetry.AGENT_HOPS] = result.hops
+	return attributes
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,6 +907,9 @@ class AgentHost:
 	) -> None:
 		"""Start ``agent`` in a slot of ``g``."""
 		result = AgentResult(agent.id, group=g.name)
+		# From the context the agent will run in: its own, once submitted, or
+		# this one, which its task copies.
+		_lineage(result, _agents.incoming(context))
 		if s.mode == _RUN:
 			s.results.append(result)
 		elif s.mode == _INDEXED:
@@ -1031,7 +1084,7 @@ class AgentHost:
 	def _withdraw(self, s: _Session, entry: _Submitted) -> None:
 		"""End a submitted agent that never started, as ``cancelled``: it
 		leaves its group's queue at once, with its future and its context."""
-		agent = entry.agent
+		agent, context = entry.agent, entry.context
 		entry.agent = entry.context = None
 		queue = entry.group.queue
 		if queue.get(agent.id) is entry:
@@ -1042,6 +1095,7 @@ class AgentHost:
 		s.outcomes["cancelled"] += 1
 		if not entry.future.done():
 			result = AgentResult(agent.id, status="cancelled", group=entry.group.name)
+			_lineage(result, _agents.incoming(context))
 			entry.future.set_result((result, None))
 
 	def _cancelled(
@@ -1113,6 +1167,7 @@ class AgentHost:
 			attributes={
 				_telemetry.GEN_AI_OPERATION_NAME: _telemetry.INVOKE_AGENT,
 				_telemetry.GEN_AI_AGENT_ID: agent.id,
+				**_lineage_attributes(result),
 			},
 		) as span:
 			try:
