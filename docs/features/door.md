@@ -32,7 +32,7 @@ them: see [What a harness can do](#what-a-harness-can-do).
 | `start_agents(inputs, id_prefix)` | Starts one agent for each input; returns their ids. At most `max_agents` agents in all (`Door(..., max_agents=1_000)` by default). |
 | `status()` | Agents by outcome (running, waiting for a human, done, failed, cancelled) and by what they do now (queued, working, waiting, model request); the slots, as `AgentHost.slots()` reads them, with the ceiling; the escalations that wait; the last event's number. |
 | `get_agent(agent_id)` | One agent: its answer or error, its escalations and their decisions, the messages it was sent. |
-| `message_agent(agent_id, text)` | Steers an agent. A running agent reads the message before its next model call. One that finished goes on from its history with it. One that failed, or was cancelled, starts again from its input or its last decision, and calls its tools again; the result says which. |
+| `message_agent(agent_id, text)` | Steers an agent. A running agent reads the message before its next model call. One that finished goes on from its history with it. One that failed, or was cancelled, starts again from its input or its last decision, and calls its tools again; the result says which. At most 100 messages for each agent. |
 | `set_limits(max_live_agents)` | Changes how many agents run at once, up to a ceiling the campaign's author sets in code (`Door(..., max_live_agents_ceiling=8)`). |
 | `decide(escalation_id, approve, note)` | Approves or denies an escalation. The agent goes on with the decision, and the note, as its question's answer. |
 | `wait_events(after, timeout_s)` | The campaign's events after number `after`, waiting up to `timeout_s` (at most 300 s) for the next one. |
@@ -52,18 +52,18 @@ An agent asks a human with an inline tool that raises
 agent says what it wants to do and why. The host ends the agent as
 interrupted, so it holds no slot while a human thinks. The door records an
 escalation, named `<agent>:<model calls>:<call id>` (for example
-`agent-1:2:call-request_approval`), and publishes the change. Once the user
-decides, the door starts
-the agent again from its history, with "Approved by the user." or "Denied by
-the user.", and the note, as the tool's result. An agent that asked several
-questions in one reply goes on once all of them are decided. The runner's
-count of model calls, and so its `max_model_calls`, starts again when it goes
-on; the door's count, in `get_agent`, goes on.
+`agent-1:2:call-request_approval`): the model calls are all the agent's,
+in all its runs, failed ones included. It publishes the change. Once the
+user decides, the door starts the agent again from its history, with
+"Approved by the user." or "Denied by the user.", and the note, as the tool's
+result. An agent that asked several questions in one reply goes on once all
+of them are decided.
 
 The human gate is the harness's own, and only as strong as its settings.
 Claude Code asks before each MCP tool call that its settings do not allow, so
 leave `decide` out of your allowed tools: each decision is then your click,
-not the model's choice. A rule that allows the whole server
+not the model's choice. Leave `start_agents` and `message_agent` out too:
+they spend what the agents' tools spend. A rule that allows the whole server
 (`mcp__flowgentic-demo`), or a mode that skips permission prompts, lets the
 model decide alone. The door cannot tell: it records every decision as the
 harness's.
@@ -74,11 +74,18 @@ The door gives the runner its inbox (`LoopRunner(inbox=...)`): a message to a
 running agent joins its history before its next model call. A message the
 agent finished before reading makes it go on. A run that fails keeps no
 history, so the messages it read go back to its inbox, for its next run.
+One runner takes one door.
+
+When an agent should go on, after a message or a decision, and the host's
+queue is full (`max_queued`), it waits in the door, queued, and goes on when
+an agent ends or the cap rises. The message or the decision is kept, and
+read once.
 
 Every start, end, escalation, decision, message and change of limits is an
-event, numbered, with its time and its actor: `harness` for what came through
-the door, `campaign` for what the agents did. `wait_events` reads this log;
-it never asks the batch scheduler anything.
+event: its number (`seq`), its time (`at`), its `kind`, its `actor`, its
+`agent`, and a `detail` of its own. The actor is `harness` for what came
+through the door, `campaign` for what the agents did. `wait_events` reads
+this log; it never asks the batch scheduler anything.
 
 ## Where it runs
 
@@ -94,14 +101,24 @@ service credentials stay in its own environment.
 ## What a harness can do
 
 Through the door, a harness steers this campaign and nothing else, within
-the bounds its author set in code: `max_agents`, the ceiling on live agents,
-and the host's `max_queued`, which bounds the agents waiting for a slot. Set
-them for what the campaign may spend. Within those bounds, the inputs and
-messages a harness sends are the agents' prompts: they decide which tools the
-agents call, HPC tasks included, and a message to an agent that failed makes
-it call its tools again. A harness whose model is misled, by a document it
-read, say, can spend the campaign's allocation that way. Read what it sends,
-as you read its other tool calls.
+the bounds its author set in code: `max_agents`; `max_model_calls`, for each
+agent across all its runs (the runner's `max_model_calls` by default, since a
+runner counts each run's from 0); the ceiling on live agents; and the host's
+`max_queued`, which bounds the agents waiting for a slot. Set them for what
+the campaign may spend. Within those bounds, the inputs and messages a
+harness sends are the agents' prompts: they decide which tools the agents
+call, HPC tasks included, and a message to an agent that failed makes it call
+its tools again. A harness whose model is misled, by a document it read, say,
+can spend the campaign's allocation that way. Read what it sends, as you read
+its other tool calls.
+
+Trust runs the other way too. What the agents say reaches the harness's
+model: their requests, answers and errors. An agent that read a hostile
+document can ask the harness's model to start or message agents, or to
+approve its request. The door bounds the inputs, messages and notes a
+harness sends (100,000 characters) and the requests it shows (10,000
+characters of JSON), but it cannot judge them: that is the harness's
+permission prompt, and you.
 
 ## Demo: Claude Code drives a screening campaign
 

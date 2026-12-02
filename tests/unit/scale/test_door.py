@@ -73,6 +73,30 @@ def door_for(model, tools=(), **host_kwargs):
     return Door(host, name="screen")
 
 
+def users(messages):
+    return [m["content"] for m in messages if m["role"] == "user"]
+
+
+class Gated:
+    """A model that answers ``script(messages)``. The first call of an agent
+    whose input is ``gate`` waits, once it has started, for ``release``: the
+    agent has asked its inbox for that call already."""
+
+    def __init__(self, script, gate):
+        self.script = script
+        self.gate = gate
+        self.calls = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def complete(self, messages, tools=None, **kwargs):
+        self.calls.append(list(messages))
+        if messages[0]["content"] == self.gate and not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        return self.script(messages)
+
+
 # --- starting agents, their status and results -----------------------------------------
 
 
@@ -150,9 +174,10 @@ async def test_an_escalation_waits_for_the_users_decision(approve):
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["screen the library"])
         event, last = await until_event(client, "escalation")
-        assert event["escalation"] == "agent-0:1:c-approve" and event["agent"] == "agent-0"
+        assert event["agent"] == "agent-0"
+        assert event["detail"]["escalation"] == "agent-0:1:c-approve"
         request = {"action": "submit 64 simulations", "reason": "the screen found 64 hits"}
-        assert event["request"] == request
+        assert event["detail"]["request"] == request
 
         # The agent holds no slot while it waits; the escalation is in the status.
         status = await call(client, "status")
@@ -261,7 +286,7 @@ async def test_a_message_reaches_a_live_agent_before_its_next_model_call():
         assert sent == {"agent": "agent-0", "delivery": "before its next model call"}
         release.set()
         read, _ = await until_event(client, "message_read")
-        assert read["count"] == 1 and read["agent"] == "agent-0"
+        assert read["detail"] == {"count": 1} and read["agent"] == "agent-0"
         await until_event(client, "agent_ended")
         agent = await call(client, "get_agent", agent_id="agent-0")
     assert agent["answer"] == "answer: try x=2" and agent["runs"] == 1
@@ -322,7 +347,7 @@ async def test_limits_change_the_live_agents_within_the_ceiling():
         assert "between 1 and 3" in await refused(client, "set_limits", max_live_agents=4)
         assert "between 1 and 3" in await refused(client, "set_limits", max_live_agents=0)
         event, _ = await until_event(client, "limits_changed")
-        assert (event["max_live_agents"], event["was"], event["actor"]) == (3, 1, "harness")
+        assert event["detail"] == {"max_live_agents": 3, "was": 1} and event["actor"] == "harness"
         release.set()
         for i in range(3):
             await until_event(client, "agent_ended", agent=f"agent-{i}")
@@ -410,11 +435,21 @@ async def test_stopping_the_door_cancels_live_agents_and_refuses_commands():
 
     runner = LoopRunner(ScriptedTransport(script), [hang])
     door = Door(AgentHost(runner, stagger=FAST, collector=None))
+    published = []
+    publish = door._bus.publish
+
+    async def spy(update):
+        published.append((update.uri, door.status()["last_event"]))
+        await publish(update)
+
+    door._bus.publish = spy
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["go"])
         await hanging.wait()
         async with client.listen(resource_subscriptions=[STATUS_URI]) as sub:
             await door.stop()
+            # Published before stop returned: the update of its last event.
+            assert (STATUS_URI, door.status()["last_event"]) in published
 
             async def first():
                 async for event in sub:
@@ -442,6 +477,94 @@ def test_a_door_needs_a_loop_runner_without_an_inbox_and_a_ceiling_above_the_cap
     with pytest.raises(ValueError, match="below the host's"):
         Door(AgentHost(LoopRunner(ScriptedTransport(answers_its_inputs)), max_live_agents=4),
              max_live_agents_ceiling=2)
+    with pytest.raises(ValueError, match="max_model_calls"):
+        Door(AgentHost(LoopRunner(ScriptedTransport(answers_its_inputs))), max_model_calls=0)
+    runner = LoopRunner(ScriptedTransport(answers_its_inputs), max_model_calls=7)
+    assert Door(AgentHost(runner)).max_model_calls == 7  # the runner's, by default
+
+
+async def test_one_runner_takes_one_door_and_a_door_that_cannot_start_gives_its_inbox_back():
+    runner = LoopRunner(ScriptedTransport(answers_its_inputs))
+    host = AgentHost(runner, stagger=FAST, collector=None)
+    first, second = Door(host), Door(host)  # neither has started
+    async with first:
+        with pytest.raises(RuntimeError, match="inbox already"):
+            await second.start()
+        first.start_agents(["fold 1abc"])
+        await until(lambda: first.agent("agent-0")["status"] == "done")
+        first.message_agent("agent-0", "now 2xyz")  # the first door still reads its inbox
+        await until(lambda: first.agent("agent-0")["runs"] == 2 and first.agent("agent-0")["status"] == "done")
+        agent = first.agent("agent-0")
+        assert agent["answer"] == "answer: now 2xyz" and agent["messages"][0]["delivered"] is True
+    assert runner.inbox is None
+
+    # A host that runs already: the door cannot start it, and gives the runner
+    # back its inbox.
+    runner = LoopRunner(ScriptedTransport(answers_its_inputs))
+    host = AgentHost(runner, stagger=FAST, collector=None)
+    door = Door(host)
+    await host.start()
+    try:
+        with pytest.raises(RuntimeError, match="running already"):
+            await door.start()
+        assert runner.inbox is None
+    finally:
+        await host.stop()
+
+
+async def test_a_door_whose_runner_lost_its_inbox_does_not_start_an_agent_without_end():
+    """Someone takes the runner's inbox while the door runs. The agent's run
+    finishes with a message unread, and goes on once with it; that run never
+    asks the door's inbox, so the agent stays done, rather than going on again
+    and again. The door's stop leaves the other inbox in place."""
+    release, holding = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> str:
+        """Wait for the test."""
+        holding.set()
+        await release.wait()
+        return "released"
+
+    def script(messages):
+        if not tool_results(messages):
+            return reply(calls=[("c1", "hold", {})])
+        return reply("read: " + " / ".join(users(messages)))
+
+    runner = LoopRunner(ScriptedTransport(script), [hold])
+    door = Door(AgentHost(runner, stagger=FAST, collector=None))
+
+    def other(agent_id):
+        return []
+
+    async with door:
+        door.start_agents(["go"])
+        await holding.wait()
+        runner.inbox = other
+        door.message_agent("agent-0", "steer")
+        release.set()
+        # A run that goes on starts as the last one's end is recorded.
+        await until(lambda: [e["kind"] for e in door.events()["events"]].count("agent_ended") == 2)
+        agent = door.agent("agent-0")
+        assert (agent["status"], agent["runs"]) == ("done", 2)
+        assert agent["messages"][0]["delivered"] is False
+    assert runner.inbox is other
+
+
+async def test_a_message_the_host_cannot_run_is_not_kept_and_changes_nothing():
+    """The host is stopped behind the door's back: a message to an agent that
+    finished cannot make it go on, so the door keeps neither the message nor
+    any change to the agent."""
+    door = door_for(ScriptedTransport(answers_its_inputs))
+    await door.start()
+    door.start_agents(["go"])
+    await until(lambda: door.agent("agent-0")["status"] == "done")
+    await door.host.stop()
+    with pytest.raises(RuntimeError, match="the message was not sent"):
+        door.message_agent("agent-0", "more")
+    agent = door.agent("agent-0")
+    assert (agent["status"], agent["answer"], agent["messages"]) == ("done", "answer: go", [])
+    with pytest.raises(RuntimeError):  # its host has stopped already
+        await door.stop()
 
 
 async def test_the_demo_campaign_serves_its_door_over_stdio():
@@ -456,8 +579,8 @@ async def test_the_demo_campaign_serves_its_door_over_stdio():
     async with Client(params) as client:
         await call(client, "start_agents", inputs=["screen NaCl"])
         event, _ = await until_event(client, "escalation")
-        assert event["request"]["action"] == "run the full study of NaCl on 16 nodes for 12 hours"
-        await call(client, "decide", escalation_id=event["escalation"], approve=True, note="go")
+        assert event["detail"]["request"]["action"] == "run the full study of NaCl on 16 nodes for 12 hours"
+        await call(client, "decide", escalation_id=event["detail"]["escalation"], approve=True, note="go")
         await until_event(client, "agent_ended")
         agent = await call(client, "get_agent", agent_id="agent-0")
     assert agent["answer"] == "NaCl: the full study goes ahead (Approved by the user. go)"
@@ -485,11 +608,14 @@ class FailsOnCall:
 
 
 async def test_a_message_to_a_failed_agent_starts_it_again_with_what_it_had_read():
-    ran = []
+    ran, holding, release = [], asyncio.Event(), asyncio.Event()
 
     async def expensive() -> str:
         """An HPC task."""
         ran.append(1)
+        if len(ran) == 1:  # the first run waits in it until the message is in
+            holding.set()
+            await release.wait()
         return "ok"
 
     # Call 1 asks for the tool; call 2, with the first message read, fails.
@@ -497,36 +623,41 @@ async def test_a_message_to_a_failed_agent_starts_it_again_with_what_it_had_read
     door = door_for(model, [expensive])
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["go"])
+        await holding.wait()
         await call(client, "message_agent", agent_id="agent-0", text="first")
+        release.set()
         ended, last = await until_event(client, "agent_ended")
-        assert ended["outcome"] == "failed" and "model down at call 2" in ended["error"]
-        assert ended["unread"] == 1  # read by the failed run, back in the inbox
+        assert ended["detail"]["outcome"] == "failed" and "model down at call 2" in ended["detail"]["error"]
+        assert users(model.calls[1]) == ["go", "first"]  # the run that failed read it
+        assert ended["detail"]["unread"] == 1  # back in the inbox
         agent = await call(client, "get_agent", agent_id="agent-0")
         assert agent["status"] == "failed" and agent["messages"][0]["delivered"] is False
+        assert agent["model_calls"] == 2  # the failed run's calls count
 
         sent = await call(client, "message_agent", agent_id="agent-0", text="second")
         assert sent["delivery"] == "it starts again from its input, and calls its tools again"
         await until_event(client, "agent_ended", after=last)
         agent = await call(client, "get_agent", agent_id="agent-0")
-    assert agent["status"] == "done" and agent["runs"] == 2
+    assert agent["status"] == "done" and agent["runs"] == 2 and agent["model_calls"] == 4
     assert agent["answer"] == "read: go / first / second"  # nothing lost
     assert [m["delivered"] for m in agent["messages"]] == [True, True]
     assert len(ran) == 2  # it said so: its tool ran again
 
 
 async def test_a_message_it_finished_before_reading_makes_an_agent_go_on():
-    model = ScriptedTransport(answers_its_inputs, latency_s=0.3)
+    model = Gated(answers_its_inputs, gate="fold 1abc")
     door = door_for(model)
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["fold 1abc"])
-        await until(lambda: len(model.calls) == 1)  # its only model call is on its way
+        await model.entered.wait()  # its only model call has asked the inbox
         await call(client, "message_agent", agent_id="agent-0", text="and 2xyz")
+        model.release.set()
         resumed, _ = await until_event(client, "agent_resumed")
         assert resumed["actor"] == "campaign"
         await until(lambda: door.agent("agent-0")["runs"] == 2 and door.agent("agent-0")["status"] == "done")
         agent = await call(client, "get_agent", agent_id="agent-0")
     assert agent["answer"] == "answer: and 2xyz"
-    assert [m["content"] for m in model.calls[-1][0]] == ["fold 1abc", "answer: fold 1abc", "and 2xyz"]
+    assert [m["content"] for m in model.calls[-1]] == ["fold 1abc", "answer: fold 1abc", "and 2xyz"]
 
 
 async def test_a_message_to_an_agent_waiting_for_a_human_is_read_after_the_decision():
@@ -620,11 +751,11 @@ async def test_an_agent_that_asks_twice_with_the_same_call_id_gets_two_escalatio
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["go"])
         first, last = await until_event(client, "escalation")
-        assert first["escalation"] == "agent-0:1:call-0"
+        assert first["detail"]["escalation"] == "agent-0:1:call-0"
         await call(client, "decide", escalation_id="agent-0:1:call-0", approve=True)
         second, last = await until_event(client, "escalation", after=last)
-        assert second["escalation"] == "agent-0:2:call-0"
-        assert second["request"]["action"] == "step 2"
+        assert second["detail"]["escalation"] == "agent-0:2:call-0"
+        assert second["detail"]["request"]["action"] == "step 2"
         await call(client, "decide", escalation_id="agent-0:2:call-0", approve=False, note="stop")
         await until_event(client, "agent_ended", after=last)
         agent = await call(client, "get_agent", agent_id="agent-0")
@@ -671,38 +802,182 @@ async def test_event_numbers_out_of_range_are_read_as_the_nearest_in_range():
         assert page["events"][0]["seq"] == last + 1
 
 
-async def test_a_decision_the_host_has_no_room_for_is_kept_and_a_message_resumes_it():
-    release = asyncio.Event()
+def holds_b(messages):
+    """Agent ``b`` holds its slot in ``hold``; any other answers with what it
+    read, after asking first if its input is ``ask``."""
+    if messages[0]["content"] == "b":
+        return reply("b done") if tool_results(messages) else reply(calls=[("c1", "hold", {})])
+    if messages[0]["content"] == "ask":
+        return asks_first(messages)
+    return reply("read: " + " / ".join(users(messages)))
+
+
+def full_host(model, release, **kwargs):
+    """A host of one slot and no queue, whose agent ``b`` waits for ``release``."""
 
     async def hold() -> str:
         """Wait for the test."""
         await release.wait()
         return "released"
 
-    def script(messages):
-        if messages[0]["content"] == "b":
-            return reply("done") if tool_results(messages) else reply(calls=[("c1", "hold", {})])
-        return asks_first(messages)
-
-    host = AgentHost(
-        LoopRunner(ScriptedTransport(script), [request_approval, hold]),
-        max_live_agents=1, max_queued=0, stagger=FAST, collector=None,
+    kwargs.setdefault("max_live_agents", 1)
+    return AgentHost(
+        LoopRunner(model, [request_approval, hold]),
+        max_queued=0, stagger=FAST, collector=None, **kwargs,
     )
-    door = Door(host)
+
+
+async def test_a_message_to_a_done_agent_when_the_host_is_full_waits_and_is_read_once():
+    release = asyncio.Event()
+    door = Door(full_host(ScriptedTransport(holds_b), release))
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["a"])
+        await until(lambda: door.agent("agent-0")["status"] == "done")
+        await call(client, "start_agents", inputs=["b"])  # takes the one slot
+        await until(lambda: door.status()["now"]["working"] == 1)
+
+        sent = await call(client, "message_agent", agent_id="agent-0", text="go on")
+        assert sent["delivery"] == "it goes on from its history"
+        assert sent["when"].startswith("once the host has room")
+        held, last = await until_event(client, "agent_held")
+        assert held["agent"] == "agent-0" and held["detail"]["reason"].startswith("QueueFull")
+        agent = await call(client, "get_agent", agent_id="agent-0")
+        assert (agent["status"], agent["state"], agent["answer"]) == ("running", "queued", "read: a")
+        status = await call(client, "status")
+        assert status["agents"]["failed"] == 0 and status["now"]["queued"] == 1
+
+        release.set()  # b ends: agent-0 takes its slot
+        resumed, _ = await until_event(client, "agent_resumed", after=last)
+        assert resumed["actor"] == "campaign"
+        await until(lambda: door.agent("agent-0")["status"] == "done")
+        agent = await call(client, "get_agent", agent_id="agent-0")
+        events = await call(client, "wait_events", after=0, timeout_s=0)
+    assert agent["answer"] == "read: a / go on" and agent["runs"] == 2  # read once
+    assert [m["delivered"] for m in agent["messages"]] == [True]
+    ended = [e["detail"]["outcome"] for e in events["events"] if e["kind"] == "agent_ended" and e["agent"] == "agent-0"]
+    assert ended == ["done", "done"]
+
+
+async def test_a_decision_the_host_has_no_room_for_waits_for_room():
+    release = asyncio.Event()
+    door = Door(full_host(ScriptedTransport(holds_b), release))
+    async with door, Client(door.server) as client:
+        await call(client, "start_agents", inputs=["ask"])
         await until_event(client, "escalation")
         await call(client, "start_agents", inputs=["b"])  # takes the one slot
         await until(lambda: door.status()["now"]["working"] == 1)
-        error = await refused(client, "decide", escalation_id="agent-0:1:c-approve", approve=True)
-        assert "the decision is recorded, but agent agent-0 could not go on: QueueFull" in error
+        decided = await call(client, "decide", escalation_id="agent-0:1:c-approve", approve=True)
+        assert decided["decision"] == "approved"
+        assert decided["agent"].startswith("goes on once the host has room")
         agent = await call(client, "get_agent", agent_id="agent-0")
-        assert agent["status"] == "failed" and agent["escalations"][0]["status"] == "approved"
+        assert (agent["status"], agent["state"]) == ("running", "queued")
+        assert agent["escalations"][0]["status"] == "approved"
 
         release.set()
-        await until(lambda: door.agent("agent-1")["status"] == "done")
-        sent = await call(client, "message_agent", agent_id="agent-0", text="go on")
-        assert sent["delivery"].startswith("it starts again from its last decision")
         await until(lambda: door.agent("agent-0")["status"] == "done")
         agent = await call(client, "get_agent", agent_id="agent-0")
-    assert agent["answer"] == "Approved by the user. / go on"
+    assert agent["answer"] == "Approved by the user." and agent["runs"] == 2
+
+
+async def test_an_agent_that_goes_on_by_itself_when_the_host_is_full_waits_for_room():
+    """A message lands during an agent's last model call, and the cap drops
+    meanwhile: the agent finished, and goes on with the message once there
+    is room again."""
+    release = asyncio.Event()
+    model = Gated(holds_b, gate="a")
+    door = Door(full_host(model, release, max_live_agents=2))
+    async with door, Client(door.server) as client:
+        await call(client, "start_agents", inputs=["b"])
+        await until(lambda: door.status()["now"]["working"] == 1)
+        await call(client, "start_agents", inputs=["a"])
+        await model.entered.wait()  # a's only model call has asked the inbox
+        await call(client, "message_agent", agent_id="agent-1", text="and more")
+        await call(client, "set_limits", max_live_agents=1)
+        model.release.set()
+        held, _ = await until_event(client, "agent_held")
+        assert held["agent"] == "agent-1" and held["actor"] == "campaign"
+        release.set()
+        await until(lambda: door.agent("agent-1")["runs"] == 2 and door.agent("agent-1")["status"] == "done")
+        agent = await call(client, "get_agent", agent_id="agent-1")
+        events = await call(client, "wait_events", after=0, timeout_s=0)
+    assert agent["answer"] == "read: a / and more"
+    ended = [e["detail"]["outcome"] for e in events["events"] if e["kind"] == "agent_ended" and e["agent"] == "agent-1"]
+    assert ended == ["done", "done"]
+
+
+async def test_a_door_cancels_the_agents_that_wait_for_room_when_it_stops():
+    release = asyncio.Event()
+    door = Door(full_host(ScriptedTransport(holds_b), release))
+    async with door:
+        door.start_agents(["a"])
+        await until(lambda: door.agent("agent-0")["status"] == "done")
+        door.start_agents(["b"])
+        await until(lambda: door.status()["now"]["working"] == 1)
+        door.message_agent("agent-0", "go on")
+        assert door.agent("agent-0")["state"] == "queued"
+    assert door.agent("agent-0")["status"] == "cancelled"
+    assert door.agent("agent-0")["answer"] == "read: a"
+
+
+# --- what an agent may spend, and what the door keeps ------------------------------------
+
+
+async def test_an_agent_s_model_calls_are_bounded_across_its_runs_and_counted_when_they_fail():
+    """A runner counts each run's model calls from 0; the door counts them
+    across runs, failed ones included, and stops the agent at its bound."""
+
+    async def probe() -> str:
+        """Look around."""
+        return "nothing yet"
+
+    def script(messages):
+        return reply(calls=[(f"c{len(messages)}", "probe", {})])  # never answers
+
+    model = ScriptedTransport(script)
+    runner = LoopRunner(model, [probe], max_model_calls=2)
+    door = Door(AgentHost(runner, stagger=FAST, collector=None), max_model_calls=3)
+    async with door, Client(door.server) as client:
+        await call(client, "start_agents", inputs=["go"])
+        ended, last = await until_event(client, "agent_ended")
+        assert "limit of 2 model calls" in ended["detail"]["error"]  # the runner's, for a run
+        assert (await call(client, "get_agent", agent_id="agent-0"))["model_calls"] == 2
+
+        await call(client, "message_agent", agent_id="agent-0", text="try again")
+        ended, _ = await until_event(client, "agent_ended", after=last)
+        assert "3 model calls in all its runs" in ended["detail"]["error"]  # the door's
+        agent = await call(client, "get_agent", agent_id="agent-0")
+        assert agent["model_calls"] == 3 and agent["runs"] == 2
+
+        error = await refused(client, "message_agent", agent_id="agent-0", text="once more")
+        assert "has made 3 model calls" in error
+        agent = await call(client, "get_agent", agent_id="agent-0")
+    assert len(model.calls) == 3
+    assert [m["text"] for m in agent["messages"]] == ["try again"]  # the refused one is not kept
+
+
+async def test_notes_messages_and_requests_are_bounded():
+    def script(messages):
+        if not tool_results(messages):
+            args = {"action": "a" * 20_000, "reason": "r"}
+            return reply(calls=[("c1", "request_approval", args)])
+        return reply(f"read {len(users(messages)) - 1} messages")
+
+    door = door_for(ScriptedTransport(script), [request_approval])
+    async with door, Client(door.server) as client:
+        await call(client, "start_agents", inputs=["go"])
+        event, _ = await until_event(client, "escalation")
+        request = event["detail"]["request"]
+        assert isinstance(request, str) and len(request) == 1_000 and request.endswith("…")
+        [pending] = (await call(client, "status"))["escalations"]
+        assert isinstance(pending["request"], str) and len(pending["request"]) == 10_000
+
+        assert "a note is at most 100000 characters" in await refused(
+            client, "decide", escalation_id="agent-0:1:c1", approve=True, note="x" * 100_001
+        )
+        for i in range(100):
+            door.message_agent("agent-0", f"m{i}")
+        assert "sent 100 messages" in await refused(client, "message_agent", agent_id="agent-0", text="m100")
+        await call(client, "decide", escalation_id="agent-0:1:c1", approve=True)
+        await until(lambda: door.agent("agent-0")["status"] == "done")
+        agent = await call(client, "get_agent", agent_id="agent-0")
+    assert agent["answer"] == "read 100 messages"

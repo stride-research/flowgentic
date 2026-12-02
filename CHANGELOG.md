@@ -19,12 +19,16 @@ predate this changelog, so their changes are not listed here.
   events; resources that publish updates when they change; and a prompt on
   how to drive the campaign. An agent escalates with `request_approval`, or any
   inline tool that raises `Interrupt`; it holds no slot while it waits, and
-  goes on with the decision as its tool's result. Every command is an event,
-  with its actor. `examples/campaign-door/campaign.py` is a demo that Claude
-  Code can drive.
+  goes on with the decision as its tool's result. An agent's model calls are
+  bounded across all its runs (`Door(..., max_model_calls=...)`, the
+  runner's limit by default), and an agent that should go on when the host's
+  queue is full waits in the door for room. Every command is an event, with
+  its actor. `examples/campaign-door/campaign.py` is a demo that Claude Code
+  can drive.
 - `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
   the agent's history before its next model call.
-- `AgentHost.max_live_agents` may change while the host runs.
+- `AgentHost.max_live_agents` may change while the host runs, on its event
+  loop.
 - **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
   the model calls as `call_agent(agent_id, message)`. It runs on
   `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent
@@ -101,7 +105,8 @@ agent sooner than 0.7.1 did.
   still running, unseen. The agent suspends on them first; once they have
   ended, the interrupting tool is called again and stops it, with their
   results in its history. A tool that raises `Interrupt` beside task tools
-  should be safe to call twice.
+  should be safe to call twice. `GraphRunner` still ends such an agent as
+  interrupted with its tasks running.
 
 ## [0.7.1] - 2026-11-30
 
