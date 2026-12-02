@@ -228,6 +228,13 @@ ids, contexts and the report, is on the
 example with `--arrivals` in one and two processes, on the loop and on
 LangGraph (`tests/integration/test_agents_at_scale.py`).
 
+A server whose agents call one another, as a campaign's agents over A2A do,
+needs two more settings. Its called runs get a group of slots of their own,
+so that they never wait behind the batch, and its suspended agents give back
+their slots, so that calls that call in turn never fill the slots with
+callers. Both are on the [Agent host](../features/agent-host.md#agents-that-call-agents)
+page.
+
 ## Choosing the limits
 
 The host's report says where the agents spent their time, and what running

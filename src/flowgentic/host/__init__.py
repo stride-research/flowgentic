@@ -20,12 +20,26 @@ what makes thousands of agents in one Python process work:
   a live one ends, in the order they came. The cap bounds the event loop's lag
   and the collector's pauses. ``max_queued`` bounds the agents ``submit``
   accepts beyond it.
+- **Groups of slots.** ``groups={"called": 64}`` gives the agents submitted
+  with ``group="called"`` 64 slots and a queue of their own, beside the
+  ``max_live_agents`` of the default group: they never wait for the default
+  group's slots, behind its queue or its stagger. A server whose agents call
+  one another puts the called runs in a group of their own, so that callers
+  that fill the cap never wait for runs that cannot start.
+- **Suspended agents may give back their slots.** With
+  ``count_suspended=False``, an agent that suspends holds no slot while its
+  tasks run. Once its tasks have ended, it takes the next free slot of its
+  group, before any agent starts. So agents that call agents that call in
+  turn never fill the slots with callers. At most ``max_suspended`` agents
+  hold no slot at once: one that suspends past that keeps its slot, as with
+  the defaults, so calls can deadlock again, and the host logs a warning.
 - **Staggered starts.** ``run`` and ``run_indexed`` start their first wave,
   up to the cap, in batches, so its agents do not all reach their first model
   call or their first suspension at the same moment. Later agents are not
   staggered. A started host starts each agent as it comes, unless it is given
   a ``Stagger``: a server's messages come when they come, and the fleet's
-  admission, set, keeps every burst's model calls under the servers' caps.
+  admission, set, keeps every burst's model calls under the servers' caps. The
+  stagger is the default group's; the other groups' agents start as they come.
 - **Suspension.** When an agent's runner reports that the agent waits on tasks,
   the host holds no state of the agent's, only its id and the tasks' futures:
   the framework keeps the state in its checkpoint. The host awaits the tasks and
@@ -50,10 +64,11 @@ import asyncio
 import contextvars
 import gc
 import logging
+import operator
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -86,6 +101,7 @@ __all__ = [
 	"Interrupted",
 	"QueueFull",
 	"Runner",
+	"Slots",
 	"Stagger",
 	"Suspended",
 	"activity",
@@ -195,6 +211,8 @@ class AgentResult:
 
 	``error`` is the agent's own error. ``callback_error`` is the error
 	``on_done`` raised for this agent, which also makes the agent ``failed``.
+	``group`` is the group of slots the agent ran in: ``None`` for the
+	default group.
 	"""
 
 	id: str
@@ -205,6 +223,26 @@ class AgentResult:
 	suspensions: int = 0
 	interrupts: tuple[Any, ...] = ()
 	callback_error: str | None = None
+	group: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Slots:
+	"""A group's slots and its agents, as ``AgentHost.slots`` reads them.
+
+	``live`` agents hold a slot: working, or suspended while they keep it; there
+	are at most ``cap``. ``suspended`` agents gave back their slots and wait on
+	their tasks, and ``resuming`` ones, whose tasks have ended, wait for a slot
+	to resume in: both stay 0 unless the host has ``count_suspended=False``.
+	``waiting`` agents have not started yet. Each agent counts in one of them
+	at a time: a resuming agent given a slot is ``live`` from then on.
+	"""
+
+	cap: int
+	live: int
+	suspended: int
+	resuming: int
+	waiting: int
 
 
 @dataclass(slots=True)
@@ -227,26 +265,114 @@ class HostReport:
 
 
 class QueueFull(Exception):  # noqa: N818  # as asyncio.QueueFull
-	"""``AgentHost.submit`` refused an agent: the host holds
-	``max_live_agents + max_queued`` agents already, live or waiting to start.
-	A server answers "busy, retry later" rather than pile the work up."""
+	"""``AgentHost.submit`` refused an agent: its group holds its cap plus
+	``max_queued`` agents already, live or waiting to start
+	(``max_live_agents + max_queued`` for the default group). A server answers
+	"busy, retry later" rather than pile the work up."""
 
 
 class _Submitted:
-	"""An agent given to ``submit``: its future and the context it runs in, and
-	its task and result once it starts. ``agent`` is ``None`` once it is
-	withdrawn."""
+	"""An agent given to ``submit``: its future, the context it runs in and its
+	group, and its task and result once it starts. ``agent`` is ``None`` once it
+	is withdrawn."""
 
-	__slots__ = ("agent", "context", "future", "result", "task")
+	__slots__ = ("agent", "context", "future", "group", "result", "task")
 
 	def __init__(
-		self, agent: Agent, future: asyncio.Future, context: contextvars.Context
+		self,
+		agent: Agent,
+		future: asyncio.Future,
+		context: contextvars.Context,
+		group: _Group,
 	) -> None:
 		self.agent: Agent | None = agent
 		self.future = future
 		self.context: contextvars.Context | None = context
+		self.group = group
 		self.result: AgentResult | None = None
 		self.task: asyncio.Task | None = None
+
+
+class _Group:
+	"""One group of a period's slots: its cap, the agents submitted to it that
+	wait to start, and how many of its agents hold a slot or gave theirs back."""
+
+	__slots__ = (
+		"admitted",
+		"cap",
+		"last_admit",
+		"live",
+		"name",
+		"queue",
+		"resumers",
+		"resuming",
+		"suspended",
+	)
+
+	def __init__(self, name: str | None, cap: int) -> None:
+		self.name = name
+		self.cap = cap
+		# Submitted agents waiting to start, by id, in the order they came: one
+		# withdrawn leaves at once.
+		self.queue: OrderedDict[str, _Submitted] = OrderedDict()
+		self.live = 0  # agents that hold a slot, suspended ones that kept it too
+		self.suspended = 0  # agents that gave back their slot, their tasks running
+		self.resuming = 0  # agents whose tasks have ended, waiting for a slot
+		# The resuming agents' turns, by task, in the order their tasks ended: a
+		# slot that frees passes to the first, through its future, before any
+		# agent starts. One cancelled leaves at once.
+		self.resumers: OrderedDict[asyncio.Task, asyncio.Future] = OrderedDict()
+		self.admitted = 0  # agents started, for the stagger
+		self.last_admit = 0.0
+
+
+def _whole(value: object, what: str) -> int:
+	"""``value`` as an ``int``: any integer type, ``numpy``'s too, but not a
+	``bool``, a float or a string."""
+	if not isinstance(value, bool):
+		try:
+			return operator.index(value)
+		except TypeError:
+			pass
+	raise TypeError(f"{what} is a whole number, not {value!r}")
+
+
+def _checked_groups(groups: Mapping[str, int] | None) -> dict[str, int]:
+	"""``groups`` as a dict, once its names and caps are checked."""
+	if groups is None:
+		return {}
+	# A dict first: an ABC's first isinstance check frees objects of its caches,
+	# which a frozen generation may hold.
+	if not isinstance(groups, dict) and not isinstance(groups, Mapping):
+		raise TypeError(
+			f"groups maps each group's name to its cap, as a dict, not {groups!r}"
+		)
+	out: dict[str, int] = {}
+	for name, cap in groups.items():
+		if not isinstance(name, str):
+			raise TypeError(f"a group's name is a string, not {name!r}")
+		if not name:
+			raise ValueError("a group's name must not be empty")
+		n = _whole(cap, f"group {name!r}'s cap")
+		if n < 1:
+			raise ValueError(f"group {name!r} needs at least 1 slot, not {n}")
+		out[name] = n
+	return out
+
+
+def _checked_bound(count_suspended: bool, max_suspended: int | None) -> int | None:
+	"""``max_suspended``, once checked against ``count_suspended``."""
+	if max_suspended is None:
+		return None
+	if count_suspended:
+		raise ValueError(
+			"max_suspended bounds the suspended agents that give back their "
+			"slots: it needs count_suspended=False"
+		)
+	n = _whole(max_suspended, "max_suspended")
+	if n < 0:
+		raise ValueError("max_suspended must be None or at least 0")
+	return n
 
 
 # Where a period's agents come from: run's list, run_indexed's range, submit.
@@ -260,9 +386,10 @@ class _Session:
 	"""One period of a host's work: from ``start``, or ``run``, to its end."""
 
 	__slots__ = (
-		"admitted",
+		"bounded",
 		"closed",
 		"collect",
+		"default",
 		"dispatcher",
 		"dispatching",
 		"draining",
@@ -270,16 +397,16 @@ class _Session:
 		"errors",
 		"finished",
 		"freeze",
+		"groups",
 		"ids",
 		"lag",
-		"last_admit",
 		"left",
 		"loop",
 		"mode",
+		"named",
 		"outcomes",
 		"owner",
 		"pauses",
-		"queue",
 		"report",
 		"results",
 		"source",
@@ -288,6 +415,7 @@ class _Session:
 		"t0",
 		"tasks",
 		"token",
+		"unslotted",
 		"wake",
 	)
 
@@ -297,6 +425,8 @@ class _Session:
 		mode: str,
 		source: Iterator[Agent] | None,
 		count: int,
+		cap: int,
+		groups: Mapping[str, int],
 	) -> None:
 		self.loop = loop
 		self.mode = mode
@@ -304,9 +434,15 @@ class _Session:
 		# run's and run_indexed's agents, taken as slots free, and how many are left
 		self.source = source
 		self.left = count
-		# Submitted agents waiting to start, by id, in the order they came: one
-		# withdrawn leaves at once. The ids of the agents live or waiting.
-		self.queue: OrderedDict[str, _Submitted] = OrderedDict()
+		# The default group, whose agents run takes too, and the named ones.
+		self.default = _Group(None, cap)
+		self.named = tuple(_Group(name, n) for name, n in groups.items())
+		self.groups: dict[str | None, _Group] = {None: self.default}
+		self.groups.update((g.name, g) for g in self.named)
+		# The agents' tasks that hold no slot: suspended, or waiting to resume.
+		self.unslotted: set[asyncio.Task] = set()
+		self.bounded = False  # max_suspended has made an agent keep its slot
+		# The ids of the agents live or waiting, in every group.
 		self.ids: set[str] = set()
 		# The live agents' tasks, each with its result, or its submission.
 		self.tasks: dict[asyncio.Task, AgentResult | _Submitted] = {}
@@ -325,8 +461,6 @@ class _Session:
 		# Every agent has ended, or the error that stops the host.
 		self.finished: asyncio.Future = loop.create_future()
 		self.report: asyncio.Future = loop.create_future()  # for a second stop
-		self.admitted = 0
-		self.last_admit = 0.0
 		self.freeze: dict | None = None
 		self.token: object | None = None
 		self.lag = LoopLag()
@@ -338,8 +472,8 @@ class _Session:
 		self.owner = object()
 
 	def waiting(self) -> bool:
-		"""Whether an agent waits to start."""
-		return bool(self.queue or self.left)
+		"""Whether an agent waits to start, in any group."""
+		return bool(self.left or self.default.queue) or any(g.queue for g in self.named)
 
 
 # CPython shares its thresholds and permanent generation across event loops.
@@ -358,6 +492,22 @@ class AgentHost:
 	each agent as it comes. A ``Stagger`` given applies in every mode, and
 	``None`` starts every agent as it comes in every mode. ``host.stagger``
 	holds what was given; each run, or each ``start``, reads it as it begins.
+
+	``max_live_agents`` is the default group's cap. ``groups`` names more
+	groups of slots, each with its cap: ``submit(agent, group=name)`` gives an
+	agent to one, and its agents never wait for another group's slots. Each
+	group's agents start in the order they came; the stagger is the default
+	group's alone. ``host.groups`` holds the groups given; each run, or each
+	``start``, reads it as it begins.
+
+	``count_suspended`` is ``True`` by default: a suspended agent keeps its
+	slot. With ``False``, it gives the slot back while its tasks run, and
+	takes its group's next free slot once they have ended, before any agent
+	starts. ``max_suspended`` bounds the agents of every group that hold no
+	slot at once, those waiting to resume included; past it, an agent that
+	suspends keeps its slot, and the host logs a warning, once each run or
+	``start``. ``None``, the default, sets no bound. Both are read as each
+	agent suspends, and checked as each run, or each ``start``, begins.
 	"""
 
 	def __init__(
@@ -370,6 +520,9 @@ class AgentHost:
 		on_done: Callable[[AgentResult, Any], None] | None = None,
 		states: AgentStates | None = None,
 		max_queued: int | None = None,
+		groups: Mapping[str, int] | None = None,
+		count_suspended: bool = True,
+		max_suspended: int | None = None,
 	) -> None:
 		if max_live_agents < 1:
 			raise ValueError("max_live_agents must be at least 1")
@@ -384,6 +537,9 @@ class AgentHost:
 		# the application may pass its own, to sample it while agents run
 		self.states = states if states is not None else AgentStates()
 		self.max_queued = max_queued
+		self.groups = _checked_groups(groups)
+		self.count_suspended = count_suspended
+		self.max_suspended = _checked_bound(count_suspended, max_suspended)
 		self._session: _Session | None = None
 
 	async def run(self, agents: Iterable[Agent]) -> HostReport:
@@ -445,22 +601,26 @@ class AgentHost:
 		if s is not None and s.mode == _SERVED:
 			await self.stop(drain=exc_type is None)
 
-	def submit(self, agent: Agent) -> asyncio.Future[tuple[AgentResult, Any]]:
+	def submit(
+		self, agent: Agent, *, group: str | None = None
+	) -> asyncio.Future[tuple[AgentResult, Any]]:
 		"""Give the started host one more agent, and return at once.
 
 		The future resolves to ``(result, output)``, what ``on_done``
 		receives, when the agent ends, whether it finished, failed, was
 		interrupted or was cancelled: an agent's error is in ``result.error``,
-		never raised. The agent starts as soon as a slot is free, after the
-		agents submitted before it. It runs in a copy of the caller's context,
-		as a task ``asyncio.create_task`` makes there.
+		never raised. The agent starts as soon as a slot of its ``group`` is
+		free (``None``, the default group, or one named in ``groups``), after
+		the agents submitted to that group before it. It runs in a copy of the
+		caller's context, as a task ``asyncio.create_task`` makes there.
 
 		Cancelling the future cancels the agent: one still waiting never
 		starts, and one live ends as ``cancelled``. Call ``submit`` on the
 		host's event loop. It raises ``RuntimeError`` before ``start`` and once
-		``stop`` is called, ``ValueError`` if an agent with the same id is live
-		or waiting (an id may be used again once its agent has ended), and
-		``QueueFull`` when ``max_queued`` agents already wait for a slot.
+		``stop`` is called, ``ValueError`` for a group the host does not have,
+		or if an agent with the same id is live or waiting in any group (an id
+		may be used again once its agent has ended), and ``QueueFull`` when
+		``max_queued`` agents already wait for a slot of the group.
 		While ``stop()`` drains, the host's own agents may still submit, so
 		that an agent that delegates to another ends as it would have."""
 		s = self._session
@@ -480,27 +640,53 @@ class AgentHost:
 		loop = asyncio.get_running_loop()
 		if loop is not s.loop:
 			raise RuntimeError("submit agents on the event loop the host runs on")
+		g = s.groups.get(group)
+		if g is None:
+			raise ValueError(f"this host has no group {group!r}")
 		if agent.id in s.ids:
 			raise ValueError(
 				f"agent {agent.id!r} is live or waiting in this host already"
 			)
 		if (
 			self.max_queued is not None
-			and len(s.queue) + len(s.tasks) >= self.max_live_agents + self.max_queued
+			and len(g.queue) + g.live >= g.cap + self.max_queued
 		):
 			raise QueueFull(
-				f"{len(s.tasks)} agents live and {len(s.queue)} waiting: the host "
-				f"holds at most max_live_agents + max_queued = "
-				f"{self.max_live_agents + self.max_queued}"
+				f"{g.live} agents live and {len(g.queue)} waiting: the host holds "
+				f"at most max_live_agents + max_queued = {g.cap + self.max_queued}"
+				if g is s.default
+				else f"{g.live} agents live and {len(g.queue)} waiting in group "
+				f"{g.name!r}: it holds at most its {g.cap} slots + max_queued = "
+				f"{g.cap + self.max_queued}"
 			)
 		future = loop.create_future()
-		entry = _Submitted(agent, future, contextvars.copy_context())
+		entry = _Submitted(agent, future, contextvars.copy_context(), g)
 		future.add_done_callback(partial(self._cancelled, s, entry))
-		s.queue[agent.id] = entry
+		g.queue[agent.id] = entry
 		s.ids.add(agent.id)
 		self.states.add(agent.id)
 		s.wake.set()
 		return future
+
+	def slots(self, group: str | None = None) -> Slots:
+		"""``group``'s slots now: ``None`` for the default group, whose cap is
+		``max_live_agents``, or a group named in ``groups``. Its agents live,
+		suspended with no slot, waiting to resume, and waiting to start: those
+		of ``run`` and ``run_indexed`` not started yet too. All but ``cap`` are
+		0 while the host does not run. Read on the host's event loop, the
+		counts agree with one another; read from another thread, each is a
+		recent value. ``ValueError`` for a group the host does not have."""
+		s = self._session
+		if s is None:
+			cap = self.max_live_agents if group is None else self.groups.get(group)
+			if cap is None:
+				raise ValueError(f"this host has no group {group!r}")
+			return Slots(cap, 0, 0, 0, 0)
+		g = s.groups.get(group)
+		if g is None:
+			raise ValueError(f"this host has no group {group!r}")
+		waiting = len(g.queue) + (s.left if g is s.default else 0)
+		return Slots(g.cap, g.live, g.suspended, g.resuming, waiting)
 
 	async def stop(self, *, drain: bool = True) -> HostReport:
 		"""Stop taking agents, end the host, and report.
@@ -548,13 +734,16 @@ class AgentHost:
 		if self._session is not None:
 			raise RuntimeError("this host is running already")
 		stagger = self._stagger_for(mode)
+		groups = _checked_groups(self.groups)
+		# Read as each agent suspends; checked here, if set since __init__.
+		_checked_bound(self.count_suspended, self.max_suspended)
 		loop = asyncio.get_running_loop()
 		if mode == _INDEXED:
 			self.states._begin_run((), pending=count)
 		else:
 			self.states._begin_run(ids)
 		_agents.begin_host_run()
-		s = _Session(loop, mode, source, count)
+		s = _Session(loop, mode, source, count, self.max_live_agents, groups)
 		s.stagger = stagger
 		s.collect = partial(self._collect, s)
 		# A server freezes now, before its first request, not inside it. What
@@ -602,57 +791,54 @@ class AgentHost:
 		return self._end(s)
 
 	async def _dispatch(self, s: _Session) -> None:
-		"""Start the agents in the order they came, as slots free; stagger the
-		first wave, if the period has a stagger, and, for ``run`` and
-		``run_indexed``, freeze once it has started (a started host froze in
-		``start``)."""
-		cap = self.max_live_agents
+		"""Start the agents of each group in the order they came, as its slots
+		free; stagger the default group's first wave, if the period has a
+		stagger, and, for ``run`` and ``run_indexed``, freeze once it has
+		started (a started host froze in ``start``). The other groups' agents
+		start as they come, during the stagger's pauses too."""
+		g = s.default
+		cap = g.cap
+		named = s.named
 		# Without a stagger, no batch boundary: no sleep, not even sleep(0).
 		batch = s.stagger.batch if s.stagger is not None else 0
 		interval = s.stagger.interval_s if s.stagger is not None else 0.0
 		loop = s.loop
 		try:
 			while True:
-				while len(s.tasks) >= cap or not s.waiting():
+				while True:
+					if named:
+						self._start_named(s)
+					if g.live < cap and (s.left or g.queue):
+						break
 					# While a stop drains, a live agent may still submit one.
 					if s.closed and not s.waiting() and not (s.draining and s.tasks):
 						return
 					s.wake.clear()
 					await s.wake.wait()
-				i = s.admitted
+				i = g.admitted
 				if batch and i and i < cap and i % batch == 0:
 					# The first wave starts batch at a time, interval_s apart.
-					await asyncio.sleep(max(0.0, s.last_admit + interval - loop.time()))
-					if not s.waiting():
+					due = g.last_admit + interval
+					if named:
+						await self._pause(s, due)
+					else:
+						await asyncio.sleep(max(0.0, due - loop.time()))
+					# A resuming agent may have taken the slot meanwhile.
+					if g.live >= cap or not (s.left or g.queue):
 						continue
 				if s.left:
 					s.left -= 1
 					agent = next(s.source)
 					entry = context = None
 				else:
-					_, entry = s.queue.popitem(last=False)
+					_, entry = g.queue.popitem(last=False)
 					if entry.future.cancelled():  # its callback has not run yet
 						self._withdraw(s, entry)
 						continue
 					agent, context = entry.agent, entry.context
 					entry.context = None
-				result = AgentResult(agent.id)
-				if s.mode == _RUN:
-					s.results.append(result)
-				elif s.mode == _INDEXED:
-					self.states._admit(agent.id)
-				task = loop.create_task(
-					self._run_agent(s, agent, result), context=context
-				)
-				if entry is None:
-					s.tasks[task] = result
-				else:
-					entry.task, entry.result = task, result
-					s.tasks[task] = entry
-				task.add_done_callback(s.collect)
-				s.admitted += 1
-				s.last_admit = loop.time()
-				if s.freeze is None and (s.admitted >= cap or not s.waiting()):
+				self._admit(s, g, agent, entry, context)
+				if s.freeze is None and (g.admitted >= cap or not s.waiting()):
 					# The first wave has started: freeze what is alive now.
 					await asyncio.sleep(0)
 					s.freeze = self._collector_started(s.token, s.t0)
@@ -660,6 +846,96 @@ class AgentHost:
 			raise
 		except BaseException as exc:  # as run_indexed's input_for may raise
 			self._fail(s, exc)
+
+	def _admit(
+		self,
+		s: _Session,
+		g: _Group,
+		agent: Agent,
+		entry: _Submitted | None,
+		context: contextvars.Context | None,
+	) -> None:
+		"""Start ``agent`` in a slot of ``g``."""
+		result = AgentResult(agent.id, group=g.name)
+		if s.mode == _RUN:
+			s.results.append(result)
+		elif s.mode == _INDEXED:
+			self.states._admit(agent.id)
+		# Before the task: an eager task may suspend, and give the slot back,
+		# before create_task returns.
+		g.live += 1
+		task = s.loop.create_task(self._run_agent(s, g, agent, result), context=context)
+		if entry is None:
+			s.tasks[task] = result
+		else:
+			entry.task, entry.result = task, result
+			s.tasks[task] = entry
+		task.add_done_callback(s.collect)
+		g.admitted += 1
+		g.last_admit = s.loop.time()
+
+	def _start_named(self, s: _Session) -> None:
+		"""Start what the named groups' free slots can take."""
+		for g in s.named:
+			queue = g.queue
+			while queue and g.live < g.cap:
+				_, entry = queue.popitem(last=False)
+				if entry.future.cancelled():  # its callback has not run yet
+					self._withdraw(s, entry)
+					continue
+				agent, context = entry.agent, entry.context
+				entry.context = None
+				self._admit(s, g, agent, entry, context)
+
+	async def _pause(self, s: _Session, due: float) -> None:
+		"""The default group's stagger, until ``due``, while the named groups'
+		agents start as they come."""
+		while True:
+			self._start_named(s)
+			delay = due - s.loop.time()
+			if delay <= 0:
+				await asyncio.sleep(0)  # as the stagger's sleep yields, due or not
+				return
+			s.wake.clear()
+			try:
+				async with asyncio.timeout(delay):
+					await s.wake.wait()
+			except TimeoutError:
+				return
+
+	def _release(self, s: _Session, g: _Group) -> None:
+		"""A slot of ``g`` frees: it passes to the agent that has waited longest
+		to resume, if one waits, or is free for the next agent to start."""
+		resumers = g.resumers
+		while resumers:
+			_, turn = resumers.popitem(last=False)
+			g.resuming -= 1  # live from now on, with the slot it is given
+			if not turn.done():  # one cancelled may still be there
+				turn.set_result(None)
+				return
+		g.live -= 1
+		s.wake.set()
+
+	async def _slot(self, s: _Session, g: _Group, task: asyncio.Task) -> None:
+		"""Take a slot of ``g`` for ``task``'s agent, which resumes: one free
+		now, or the next that frees, before any agent starts; it counts as
+		resuming meanwhile. Cancelled once given a slot, the agent keeps it
+		until it ends."""
+		if g.live < g.cap:  # then no agent waits to resume: it would hold it
+			g.live += 1
+		else:
+			turn = s.loop.create_future()
+			g.resumers[task] = turn
+			g.resuming += 1
+			try:
+				await turn
+			except BaseException:
+				if turn.done() and not turn.cancelled():
+					s.unslotted.discard(task)  # given the slot: _collect frees it
+				elif g.resumers.pop(task, None) is not None:
+					g.resuming -= 1  # unless _release has dropped its turn already
+				raise
+		s.unslotted.discard(task)
 
 	def _dispatched(self, s: _Session, _task: asyncio.Task) -> None:
 		"""The host's own task has ended: no agent will start any more. If it
@@ -688,9 +964,13 @@ class AgentHost:
 		# track: a run's heap is large, and its scans grow with what is tracked.
 		held = s.tasks.pop(task)
 		if type(held) is _Submitted:
-			result, future = held.result, held.future
+			result, future, g = held.result, held.future, held.group
 		else:
-			result, future = held, None
+			result, future, g = held, None, s.default
+		if task in s.unslotted:  # it ended with no slot: suspended, or resuming
+			s.unslotted.discard(task)
+		else:
+			self._release(s, g)
 		agent_id = result.id
 		output: Any = None
 		exc: BaseException | None = None
@@ -742,23 +1022,27 @@ class AgentHost:
 		s.wake.set()
 
 	def _withdraw_waiting(self, s: _Session) -> None:
-		while s.queue:
-			_, entry = s.queue.popitem(last=False)
-			self._withdraw(s, entry)
+		for g in s.groups.values():
+			queue = g.queue
+			while queue:
+				_, entry = queue.popitem(last=False)
+				self._withdraw(s, entry)
 
 	def _withdraw(self, s: _Session, entry: _Submitted) -> None:
 		"""End a submitted agent that never started, as ``cancelled``: it
-		leaves the queue at once, with its future and its context."""
+		leaves its group's queue at once, with its future and its context."""
 		agent = entry.agent
 		entry.agent = entry.context = None
-		if s.queue.get(agent.id) is entry:
-			del s.queue[agent.id]
+		queue = entry.group.queue
+		if queue.get(agent.id) is entry:
+			del queue[agent.id]
 		s.ids.discard(agent.id)
 		self.states.enter(agent.id, AgentState.DONE)
 		self.states._retire(agent.id)
 		s.outcomes["cancelled"] += 1
 		if not entry.future.done():
-			entry.future.set_result((AgentResult(agent.id, status="cancelled"), None))
+			result = AgentResult(agent.id, status="cancelled", group=entry.group.name)
+			entry.future.set_result((result, None))
 
 	def _cancelled(
 		self, s: _Session, entry: _Submitted, future: asyncio.Future
@@ -811,6 +1095,7 @@ class AgentHost:
 	async def _run_agent(
 		self,
 		s: _Session,
+		g: _Group,
 		agent: Agent,
 		result: AgentResult,
 	) -> Any:  # noqa: ANN401  # the agent's output, whatever its framework returns
@@ -835,7 +1120,7 @@ class AgentHost:
 				stalled, last = 0, None
 				while isinstance(step, Suspended):
 					result.suspensions += 1
-					done, waited = await self._wait(agent, step)
+					done, waited = await self._wait(s, g, agent, step)
 					# A runner that suspends again on the same tasks, all ended,
 					# makes no progress: resumed at once each time, it would
 					# keep the event loop busy for good.
@@ -887,9 +1172,13 @@ class AgentHost:
 			raise cancelled
 		return output
 
-	async def _wait(self, agent: Agent, step: Suspended) -> tuple[dict[str, Any], bool]:
+	async def _wait(
+		self, s: _Session, g: _Group, agent: Agent, step: Suspended
+	) -> tuple[dict[str, Any], bool]:
 		"""Wait for the step's tasks; their results for the runner, and whether
-		any had not ended yet."""
+		any had not ended yet. With ``count_suspended=False``, and under
+		``max_suspended``, the agent gives back its slot while it waits, and
+		takes one again to resume."""
 		self.states.enter(agent.id, AgentState.TOOL_WAIT)
 		_telemetry.emit_suspend(agent.id, len(step.waits))
 		futures = []
@@ -902,10 +1191,36 @@ class AgentHost:
 				)
 			futures.append(future)
 		waited = not all(f.done() for f in futures)
+		task = None
+		if waited and not self.count_suspended:
+			bound = self.max_suspended
+			if bound is None or len(s.unslotted) < bound:
+				task = asyncio.current_task()
+				s.unslotted.add(task)
+				g.suspended += 1
+				self._release(s, g)
+			elif not s.bounded:
+				s.bounded = True
+				log.warning(
+					"max_suspended=%d agents hold no slot: agent %s keeps its slot "
+					"while it is suspended, as will others until some resume, so "
+					"agents that call agents may wait for good (logged once per "
+					"run or start)",
+					bound,
+					agent.id,
+				)
 		try:
 			# A stopped host withdraws the tasks that their order has not
 			# admitted yet, when no other call waits for them.
-			await _agents.wait(futures)
+			if task is None:
+				await _agents.wait(futures)
+			else:
+				try:
+					await _agents.wait(futures)
+				finally:
+					g.suspended -= 1
+				# Still TOOL_WAIT, as far as the accounting goes, until it resumes.
+				await self._slot(s, g, task)
 		finally:
 			self.states.enter(agent.id, AgentState.WORKING)
 		return {rid: {"flowgentic_done": key} for rid, key in step.waits}, waited
