@@ -1,0 +1,861 @@
+"""A campaign's front door: an MCP server through which the user's harness,
+such as Claude Code, starts, steers, inspects and approves a campaign's agents.
+
+``Door(host)`` serves one campaign: the agents of an ``AgentHost`` whose runner
+is a ``LoopRunner``. ``door.server`` is the MCP server (the ``mcp`` extra), and
+``await door.run_stdio()`` serves it over stdio, as a harness starts a local
+MCP server. Its tools:
+
+- ``start_agents``: start agents, one for each input; their ids.
+- ``status``: the agents by outcome and by what they are doing now, the slots,
+  the escalations that wait for a decision, and the last event's number.
+- ``get_agent``: one agent: its state, its answer or error, its escalations,
+  and the messages it was sent.
+- ``message_agent``: steer an agent. A live agent reads the message before its
+  next model call. One that has ended goes on from its history with it.
+- ``set_limits``: change the cap on live agents, up to the door's ceiling.
+- ``decide``: approve or deny an escalation.
+- ``wait_events``: the campaign's events after a number, waiting for the next
+  one if there is none yet. It reads the door's own log, never the scheduler.
+
+Its resources: ``flowgentic://campaign/status``, ``.../escalations``,
+``.../events``, and ``.../agents/{agent_id}``. When an event changes one, the
+door publishes an update to the clients that listen for it (MCP's
+``subscriptions/listen``). Its prompt, ``drive_campaign``, and the server's
+instructions tell the harness's model how to drive the campaign.
+
+**Escalations.** An agent asks a human with an inline tool that raises
+``flowgentic.loop.Interrupt``, such as ``request_approval``. The host ends it
+as interrupted, so it holds no slot while it waits. The door records an
+escalation for each interrupted call. Once each is decided, the agent starts
+again from its history, with each decision as its call's result. Its count of
+model calls starts again too.
+
+**Steering.** The door gives the runner its inbox (``LoopRunner.inbox``): a
+message to a live agent joins its history before its next model call. A
+message that an agent did not read before it finished makes it go on.
+
+**Provenance.** Every start, end, escalation, decision, message and change of
+limits is an event, numbered, with its time and its actor: ``harness`` for what
+came through the door, ``campaign`` for what the agents did.
+
+The door keeps the campaign in memory: its record ends when the door stops.
+Starting the door starts the host; stopping it stops the host and cancels the
+agents still live.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+from flowgentic._agents import CATEGORY, AgentState
+from flowgentic.host import Agent, AgentHost, AgentResult, HostReport
+from flowgentic.loop import Interrupt, Interruption, LoopOutput, LoopRunner
+
+try:
+	from mcp.server.mcpserver import MCPServer
+	from mcp.server.mcpserver.exceptions import ToolError
+	from mcp.server.subscriptions import InMemorySubscriptionBus, ResourceUpdated
+	from mcp_types import ToolAnnotations
+except ModuleNotFoundError as exc:
+	if exc.name not in {"mcp", "mcp_types"}:
+		raise
+	raise ModuleNotFoundError(
+		"flowgentic.door needs the MCP SDK: install flowgentic[mcp]",
+		name=exc.name,
+	) from exc
+
+if TYPE_CHECKING:
+	from types import TracebackType
+
+__all__ = [
+	"AGENT_URI",
+	"ESCALATIONS_URI",
+	"EVENTS_URI",
+	"STATUS_URI",
+	"Door",
+	"Escalation",
+	"Event",
+	"request_approval",
+]
+
+STATUS_URI = "flowgentic://campaign/status"
+ESCALATIONS_URI = "flowgentic://campaign/escalations"
+EVENTS_URI = "flowgentic://campaign/events"
+AGENT_URI = "flowgentic://campaign/agents/{agent_id}"
+
+# What an agent's status may be: running (queued or live), waiting for a human,
+# or ended.
+STATUSES = ("running", "waiting_for_human", "done", "failed", "cancelled")
+_ENDED = frozenset({"done", "failed", "cancelled"})
+
+HARNESS = "harness"
+CAMPAIGN = "campaign"
+
+# The most events one call of wait_events returns, and the longest it waits.
+_PAGE = 100
+_MAX_WAIT_S = 300.0
+
+INSTRUCTIONS = """\
+This server is the front door of one Flowgentic campaign: agents that run on \
+HPC resources. Through it you start agents, read their status and results, \
+steer them, and bring their escalations to the user.
+
+- Read `status` when the user asks, or after an event. To wait for something \
+to happen, call `wait_events` with the last event's number: never call \
+`status` in a loop.
+- An escalation is an agent's question to the user. Show it to the user word \
+for word, with the agent's id.
+- Call `decide` only on the user's explicit word for that escalation. Never \
+approve or deny one on your own, even when the answer seems clear.
+- `message_agent` steers one agent; `set_limits` changes how many agents run \
+at once. Tell the user what you changed."""
+
+DRIVE = """\
+You drive the Flowgentic campaign "{name}" for the user, through this \
+server's tools.
+
+1. Start agents with `start_agents` when the user asks, one input each.
+2. Report with `status` and `get_agent`: agents by outcome and by what they \
+are doing now, their answers and errors.
+3. Wait with `wait_events(after=<last event>)`: it returns when something \
+happens. Do not poll `status`.
+4. When an agent escalates, show the user its request word for word. Call \
+`decide` only with the user's own decision; add their words as the note.
+5. Steer with `message_agent` and `set_limits` only when the user asks, and \
+say what you changed."""
+
+APPROVED = "Approved by the user."
+DENIED = "Denied by the user."
+
+
+async def request_approval(action: str, reason: str) -> str:
+	"""Ask the user to approve an action before you take it: say what you want
+	to do, and why. Their decision comes back as this tool's result. Go on
+	with the action only if it says it is approved."""
+	raise Interrupt({"action": action, "reason": reason})
+
+
+@dataclass(slots=True)
+class Event:
+	"""Something that happened in the campaign: its number, its time (seconds
+	since the epoch), its kind, who did it, the agent, and what else it says."""
+
+	seq: int
+	at: float
+	kind: str
+	actor: str
+	agent: str | None = None
+	detail: dict = field(default_factory=dict)
+
+	def view(self) -> dict:
+		return {
+			"seq": self.seq,
+			"at": _iso(self.at),
+			"kind": self.kind,
+			"actor": self.actor,
+			"agent": self.agent,
+			**self.detail,
+		}
+
+
+@dataclass(slots=True)
+class Escalation:
+	"""An agent's question to a human: the interrupted tool call, what its tool
+	raised ``Interrupt`` with, and the decision once there is one."""
+
+	id: str
+	agent: str
+	call_id: str
+	tool: str
+	request: Any
+	at: float
+	status: str = "pending"  # approved or denied once decided
+	note: str = ""
+	decided_at: float | None = None
+	decided_by: str | None = None
+
+	def view(self) -> dict:
+		return {
+			"id": self.id,
+			"agent": self.agent,
+			"tool": self.tool,
+			"request": self.request,
+			"at": _iso(self.at),
+			"status": self.status,
+			"note": self.note,
+			"decided_at": None if self.decided_at is None else _iso(self.decided_at),
+			"decided_by": self.decided_by,
+		}
+
+
+@dataclass(slots=True, eq=False)
+class _Record:
+	"""What the door knows of one agent."""
+
+	id: str
+	input: Any
+	status: str = "running"
+	runs: int = 0
+	answer: Any = None
+	error: str | None = None
+	history: list[dict] | None = None  # the messages it goes on from
+	inbox: list[str] = field(default_factory=list)  # sent, not read yet
+	sent: list[dict] = field(default_factory=list)
+	waiting: list[Escalation] = field(default_factory=list)  # this stop's
+	escalations: list[str] = field(default_factory=list)
+	future: asyncio.Future | None = None
+
+
+class Door:
+	"""One campaign's MCP server, over an ``AgentHost``; see the module's
+	docstring.
+
+	``host``: a host that is not running yet, whose runner is a ``LoopRunner``
+	with no inbox: the door gives it its own. ``name`` names the campaign.
+	``max_live_agents_ceiling`` bounds what ``set_limits`` may set; it is the
+	host's ``max_live_agents`` by default, so that the harness can lower the
+	cap and raise it back, but never above what the campaign's author chose.
+	``max_events``: how many events the door keeps, the latest.
+	"""
+
+	def __init__(
+		self,
+		host: AgentHost,
+		*,
+		name: str = "campaign",
+		max_live_agents_ceiling: int | None = None,
+		max_events: int = 10_000,
+	) -> None:
+		runner = host.runner
+		if not isinstance(runner, LoopRunner):
+			raise TypeError(
+				"a door serves the agents of a LoopRunner, not of "
+				f"{type(runner).__name__}"
+			)
+		if runner.inbox is not None:
+			raise ValueError("the runner has an inbox already: a door gives it its own")
+		ceiling = (
+			host.max_live_agents
+			if max_live_agents_ceiling is None
+			else max_live_agents_ceiling
+		)
+		if ceiling < host.max_live_agents:
+			raise ValueError(
+				f"max_live_agents_ceiling ({ceiling}) is below the host's "
+				f"max_live_agents ({host.max_live_agents})"
+			)
+		if max_events < 1:
+			raise ValueError("max_events must be at least 1")
+		self.host = host
+		self.name = name
+		self.ceiling = ceiling
+		self._runner = runner
+		self._agents: dict[str, _Record] = {}
+		self._prefixes: Counter[str] = Counter()
+		self._escalations: dict[str, Escalation] = {}
+		self._n_escalations = 0
+		self._events: deque[Event] = deque(maxlen=max_events)
+		self._seq = 0
+		self._tick = asyncio.Event()  # set, and replaced, at each event
+		self._bus = InMemorySubscriptionBus()
+		self._dirty: set[str] = set()  # resources changed, not published yet
+		self._flush: asyncio.Task | None = None
+		self._open = False
+		self._closed = False
+		self._stopped = False
+		self.server = self._make_server()
+
+	# --- the door's life -----------------------------------------------------------
+
+	async def start(self) -> None:
+		"""Start the host, and take commands."""
+		if self._open or self._closed:
+			raise RuntimeError("a door starts once")
+		self._runner.inbox = self._inbox
+		try:
+			await self.host.start()
+		except BaseException:
+			self._runner.inbox = None
+			raise
+		self._open = True
+		self._event("campaign_started", actor=CAMPAIGN, name=self.name)
+
+	async def stop(self) -> HostReport:
+		"""Stop the host, cancelling the agents still live, and take no more
+		commands; the host's report."""
+		if not self._open:
+			raise RuntimeError("this door is not running")
+		self._closed = True
+		try:
+			report = await self.host.stop(drain=False)
+			await asyncio.sleep(0)  # the agents' futures' callbacks run
+		finally:
+			self._open = False
+			self._runner.inbox = None
+			self._event("campaign_stopped", actor=CAMPAIGN)
+			self._stopped = True
+			self._dirty.clear()
+			flush, self._flush = self._flush, None
+			if flush is not None:
+				flush.cancel()
+				await asyncio.gather(flush, return_exceptions=True)
+		return report
+
+	async def __aenter__(self) -> Door:
+		await self.start()
+		return self
+
+	async def __aexit__(
+		self,
+		exc_type: type[BaseException] | None,
+		exc: BaseException | None,
+		tb: TracebackType | None,
+	) -> None:
+		if self._open:
+			await self.stop()
+
+	async def run_stdio(self) -> None:
+		"""Start the door, serve it over stdin and stdout until the harness
+		closes them, then stop it. Nothing else may write to stdout."""
+		async with self:
+			await self.server.run_stdio_async()
+
+	# --- commands --------------------------------------------------------------------
+
+	def start_agents(
+		self, inputs: list[str], *, id_prefix: str = "agent", actor: str = HARNESS
+	) -> dict:
+		"""Start one agent for each input; their ids, and the inputs the host
+		refused, with why."""
+		self._check_open()
+		if not inputs:
+			raise ValueError("give at least one input")
+		started, refused = [], []
+		for i, text in enumerate(inputs):
+			agent_id = self._new_id(id_prefix)
+			rec = _Record(agent_id, text)
+			try:
+				self._submit(rec, text)
+			except Exception as exc:  # QueueFull, or a host that stops
+				refused.append({"input": i, "reason": f"{type(exc).__name__}: {exc}"})
+				continue
+			self._agents[agent_id] = rec
+			started.append(agent_id)
+			self._event(
+				"agent_started", actor=actor, agent=agent_id, input=_short(text)
+			)
+		return {"started": started, "refused": refused}
+
+	def message_agent(self, agent_id: str, text: str, *, actor: str = HARNESS) -> dict:
+		"""Send ``text`` to an agent; how it reaches the agent."""
+		self._check_open()
+		rec = self._record(agent_id)
+		rec.inbox.append(text)
+		rec.sent.append(
+			{"at": _iso(time.time()), "by": actor, "text": text, "delivered": False}
+		)
+		self._event("message", actor=actor, agent=agent_id, text=_short(text))
+		if rec.status == "running":
+			return {"agent": agent_id, "delivery": "before its next model call"}
+		if rec.status == "waiting_for_human":
+			return {"agent": agent_id, "delivery": "when its escalations are decided"}
+		# It has ended: it goes on, from its history, or from its input if it
+		# failed with none. The runner reads the inbox before its model call.
+		start = rec.history if rec.history is not None else rec.input
+		if not self._go_on(rec, start, actor):
+			raise RuntimeError(f"agent {agent_id} {rec.error}")
+		return {"agent": agent_id, "delivery": "it goes on from its history"}
+
+	def set_limits(self, max_live_agents: int, *, actor: str = HARNESS) -> dict:
+		"""Change the cap on live agents, within 1 and the ceiling."""
+		self._check_open()
+		if not 1 <= max_live_agents <= self.ceiling:
+			raise ValueError(
+				f"max_live_agents must be between 1 and {self.ceiling}, the "
+				"ceiling the campaign's author set"
+			)
+		before = self.host.max_live_agents
+		self.host.max_live_agents = max_live_agents
+		self._event(
+			"limits_changed",
+			actor=actor,
+			max_live_agents=max_live_agents,
+			was=before,
+		)
+		return {"max_live_agents": max_live_agents, "was": before}
+
+	def decide(
+		self,
+		escalation_id: str,
+		approve: bool,
+		note: str = "",
+		*,
+		actor: str = HARNESS,
+	) -> dict:
+		"""Approve or deny an escalation. Once all of its agent's escalations
+		are decided, the agent goes on, with each decision as its call's
+		result."""
+		self._check_open()
+		esc = self._escalations.get(escalation_id)
+		if esc is None:
+			raise KeyError(f"no escalation {escalation_id!r}")
+		if esc.status != "pending":
+			raise ValueError(f"escalation {escalation_id} is {esc.status} already")
+		rec = self._agents[esc.agent]
+		esc.status = "approved" if approve else "denied"
+		esc.note = note
+		esc.decided_at = time.time()
+		esc.decided_by = actor
+		self._event(
+			"decision",
+			actor=actor,
+			agent=esc.agent,
+			escalation=esc.id,
+			decision=esc.status,
+			note=_short(note),
+		)
+		left = [e.id for e in rec.waiting if e.status == "pending"]
+		if left:
+			return {"escalation": esc.id, "decision": esc.status, "waiting_for": left}
+		results = {e.call_id: _decision(e) for e in rec.waiting}
+		rec.waiting = []
+		if not self._go_on(rec, _answered(rec.history or [], results), actor):
+			raise RuntimeError(
+				f"the decision is recorded, but agent {rec.id} {rec.error}: "
+				"message it to try again"
+			)
+		return {"escalation": esc.id, "decision": esc.status, "agent": "goes on"}
+
+	# --- views -----------------------------------------------------------------------
+
+	def status(self) -> dict:
+		"""The campaign now: its agents by outcome and by what they do, the
+		slots, the escalations that wait, and the last event's number."""
+		counts = self.host.states.counts()
+		now = {"queued": counts[AgentState.PENDING]}
+		for category in ("working", "waiting", "model_request"):
+			now[category] = 0
+		for state, n in counts.items():
+			category = CATEGORY.get(state)
+			if category is not None:
+				now[category] += n
+		slots = self.host.slots()  # the default group's, where the door's agents run
+		outcomes = Counter(rec.status for rec in self._agents.values())
+		return {
+			"campaign": self.name,
+			"open": self._open,
+			"agents": {
+				"total": len(self._agents),
+				**{s: outcomes[s] for s in STATUSES},
+			},
+			"now": now,
+			"slots": {
+				"max_live_agents": slots.cap,
+				"ceiling": self.ceiling,
+				"live": slots.live,
+				"suspended": slots.suspended,
+				"resuming": slots.resuming,
+				"waiting": slots.waiting,
+			},
+			"escalations": [e.view() for e in self._pending()],
+			"last_event": self._seq,
+		}
+
+	def agent(self, agent_id: str) -> dict:
+		"""One agent: its status and state, its answer or error, its
+		escalations and the messages it was sent."""
+		rec = self._record(agent_id)
+		state = None
+		if rec.status == "running":
+			try:
+				state = self.host.states.state(agent_id)
+			except KeyError:  # it has just ended
+				state = None
+		return {
+			"id": rec.id,
+			"status": rec.status,
+			"state": None if state is None else _state_name(state),
+			"runs": rec.runs,
+			"input": _short(rec.input),
+			"answer": rec.answer,
+			"error": rec.error,
+			"escalations": [self._escalations[e].view() for e in rec.escalations],
+			"messages": list(rec.sent),
+			"history_length": len(rec.history or ()),
+		}
+
+	def escalations(self) -> dict:
+		"""The escalations that wait for a decision, and the decided ones."""
+		pending = [e.view() for e in self._pending()]
+		decided = [
+			e.view() for e in self._escalations.values() if e.status != "pending"
+		]
+		return {"pending": pending, "decided": decided}
+
+	def events(self, after: int = 0, limit: int = _PAGE) -> dict:
+		"""The events after number ``after``, at most ``limit``, oldest first."""
+		kept_from = self._events[0].seq if self._events else self._seq + 1
+		out = [e.view() for e in self._events if e.seq > after][:limit]
+		return {
+			"events": out,
+			"last_event": self._seq,
+			"more": bool(out) and out[-1]["seq"] < self._seq,
+			# events after `after` that the door no longer keeps
+			"missed": max(0, kept_from - after - 1),
+		}
+
+	async def wait_events(self, after: int = 0, timeout_s: float = 60.0) -> dict:
+		"""The events after number ``after``, waiting up to ``timeout_s`` (at
+		most 300 s) for one if there is none yet."""
+		timeout_s = min(max(0.0, timeout_s), _MAX_WAIT_S)
+		if self._seq <= after and timeout_s > 0:
+			tick = self._tick
+			try:
+				await asyncio.wait_for(tick.wait(), timeout_s)
+			except TimeoutError:
+				pass
+		return self.events(after)
+
+	# --- agents through the host ---------------------------------------------------
+
+	def _submit(self, rec: _Record, agent_input: object) -> None:
+		future = self.host.submit(Agent(rec.id, agent_input))
+		rec.runs += 1
+		rec.status = "running"
+		rec.future = future
+		future.add_done_callback(partial(self._ended, rec))
+
+	def _go_on(self, rec: _Record, agent_input: object, actor: str) -> bool:
+		"""Run an agent that has stopped again, from ``agent_input``; whether
+		the host took it. If not, the agent has failed, and says why."""
+		if isinstance(agent_input, list):
+			rec.history = agent_input
+		try:
+			self._submit(rec, agent_input)
+		except Exception as exc:  # QueueFull, or a host that stops
+			rec.status = "failed"
+			rec.error = f"could not go on: {type(exc).__name__}: {exc}"
+			self._event(
+				"agent_ended",
+				actor=CAMPAIGN,
+				agent=rec.id,
+				outcome="failed",
+				error=rec.error,
+			)
+			return False
+		self._event("agent_resumed", actor=actor, agent=rec.id, run=rec.runs)
+		return True
+
+	def _ended(self, rec: _Record, future: asyncio.Future) -> None:
+		"""An agent's run has ended: record how, and escalate or go on."""
+		if rec.future is not future:
+			return
+		rec.future = None
+		if future.cancelled():
+			result, output = AgentResult(rec.id, status="cancelled"), None
+		elif (exc := future.exception()) is not None:  # it stopped the host
+			error = f"{type(exc).__name__}: {exc}"
+			result, output = AgentResult(rec.id, status="failed", error=error), None
+		else:
+			result, output = future.result()
+		if result.status == "interrupted" and result.interrupts:
+			self._escalate(rec, result.interrupts)
+			return
+		if result.status == "done":
+			rec.status = "done"
+			rec.error = None
+			if isinstance(output, LoopOutput):
+				rec.history = output.messages
+				rec.answer = _answer(output)
+			else:
+				rec.answer = output
+		elif result.status == "cancelled":
+			rec.status = "cancelled"
+		else:
+			rec.status = "failed"
+			rec.error = result.error or result.callback_error or result.status
+		self._event(
+			"agent_ended",
+			actor=CAMPAIGN,
+			agent=rec.id,
+			outcome=rec.status,
+			**({"error": rec.error} if rec.status == "failed" else {}),
+		)
+		if rec.status == "done" and rec.inbox and not self._closed:
+			# Messages it finished before reading: it goes on with them.
+			self._go_on(rec, rec.history or rec.input, CAMPAIGN)
+
+	def _escalate(self, rec: _Record, stops: tuple[Any, ...]) -> None:
+		rec.waiting = []
+		for stop in stops:
+			if not isinstance(stop, Interruption):  # a LoopRunner gives these only
+				continue
+			rec.history = stop.messages
+			self._n_escalations += 1
+			call = stop.tool_call
+			esc = Escalation(
+				id=f"esc-{self._n_escalations}",
+				agent=rec.id,
+				call_id=call.get("id", ""),
+				tool=(call.get("function") or {}).get("name", ""),
+				request=_jsonable(stop.value),
+				at=time.time(),
+			)
+			self._escalations[esc.id] = esc
+			rec.waiting.append(esc)
+			rec.escalations.append(esc.id)
+			self._event(
+				"escalation",
+				actor=CAMPAIGN,
+				agent=rec.id,
+				escalation=esc.id,
+				request=esc.request,
+			)
+		if rec.waiting:
+			rec.status = "waiting_for_human"
+			return
+		rec.status = "failed"  # interrupted, with nothing to ask
+		rec.error = "interrupted without an Interruption to escalate"
+		self._event(
+			"agent_ended",
+			actor=CAMPAIGN,
+			agent=rec.id,
+			outcome="failed",
+			error=rec.error,
+		)
+
+	def _inbox(self, agent_id: str) -> list[str]:
+		"""The runner's inbox: the messages an agent has not read yet, once."""
+		rec = self._agents.get(agent_id)
+		if rec is None or not rec.inbox:
+			return []
+		out, rec.inbox = rec.inbox, []
+		for sent in rec.sent:
+			sent["delivered"] = True
+		self._event("message_read", actor=CAMPAIGN, agent=agent_id, count=len(out))
+		return out
+
+	# --- events and their notifications ----------------------------------------------
+
+	def _event(
+		self, kind: str, *, actor: str, agent: str | None = None, **detail: object
+	) -> Event:
+		self._seq += 1
+		event = Event(self._seq, time.time(), kind, actor, agent, detail)
+		self._events.append(event)
+		tick, self._tick = self._tick, asyncio.Event()
+		tick.set()
+		self._dirty.update((STATUS_URI, EVENTS_URI))
+		if agent is not None:
+			self._dirty.add(AGENT_URI.format(agent_id=agent))
+		if kind in ("escalation", "decision"):
+			self._dirty.add(ESCALATIONS_URI)
+		self._schedule_flush()
+		return event
+
+	def _schedule_flush(self) -> None:
+		"""Publish what changed once the current burst of events is over."""
+		if self._stopped or (self._flush is not None and not self._flush.done()):
+			return
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:  # no loop: no listener either
+			self._dirty.clear()
+			return
+		self._flush = loop.create_task(self._publish(), name="flowgentic-door")
+
+	async def _publish(self) -> None:
+		await asyncio.sleep(0)  # let a burst of events end first
+		while self._dirty:
+			uris, self._dirty = self._dirty, set()
+			for uri in sorted(uris):
+				await self._bus.publish(ResourceUpdated(uri=uri))
+
+	# --- helpers ---------------------------------------------------------------------
+
+	def _check_open(self) -> None:
+		if not self._open:
+			raise RuntimeError("the campaign is not running")
+
+	def _record(self, agent_id: str) -> _Record:
+		rec = self._agents.get(agent_id)
+		if rec is None:
+			raise KeyError(f"no agent {agent_id!r} in this campaign")
+		return rec
+
+	def _new_id(self, prefix: str) -> str:
+		while True:
+			agent_id = f"{prefix}-{self._prefixes[prefix]}"
+			self._prefixes[prefix] += 1
+			if agent_id not in self._agents:
+				return agent_id
+
+	def _pending(self) -> list[Escalation]:
+		return [e for e in self._escalations.values() if e.status == "pending"]
+
+	# --- the MCP server --------------------------------------------------------------
+
+	def _make_server(self) -> MCPServer:
+		server = MCPServer(
+			name="flowgentic",
+			title=f"Flowgentic campaign {self.name}",
+			instructions=INSTRUCTIONS,
+			subscriptions=self._bus,
+		)
+		read_only = ToolAnnotations(read_only_hint=True)
+		door = self
+		# Every function is async: the server runs a sync one on a worker thread,
+		# and the door's state and its host belong to the event loop.
+
+		@server.tool(annotations=ToolAnnotations(destructive_hint=False))
+		async def start_agents(inputs: list[str], id_prefix: str = "agent") -> dict:
+			"""Start one agent of the campaign for each input: the task you give
+			it, in words. Returns the new agents' ids."""
+			return _as_tool(door.start_agents, inputs, id_prefix=id_prefix)
+
+		@server.tool(annotations=read_only)
+		async def status() -> dict:
+			"""The campaign now: agents by outcome (running, waiting for a human,
+			done, failed, cancelled) and by what they do (queued, working,
+			waiting, model request), the slots, the escalations waiting for the
+			user, and the last event's number."""
+			return door.status()
+
+		@server.tool(annotations=read_only)
+		async def get_agent(agent_id: str) -> dict:
+			"""One agent: its status, its answer or error, its escalations and
+			their decisions, and the messages it was sent."""
+			return _as_tool(door.agent, agent_id)
+
+		@server.tool(annotations=ToolAnnotations(destructive_hint=False))
+		async def message_agent(agent_id: str, text: str) -> dict:
+			"""Send a message to one agent, to steer it. A running agent reads it
+			before its next model call; one that has ended goes on with it."""
+			return _as_tool(door.message_agent, agent_id, text)
+
+		@server.tool(annotations=ToolAnnotations(idempotent_hint=True))
+		async def set_limits(max_live_agents: int) -> dict:
+			"""Change how many agents may run at once, from 1 up to the ceiling
+			the campaign's author set. Lowering it stops no running agent."""
+			return _as_tool(door.set_limits, max_live_agents)
+
+		@server.tool(annotations=ToolAnnotations(destructive_hint=True))
+		async def decide(escalation_id: str, approve: bool, note: str = "") -> dict:
+			"""Approve or deny an agent's escalation, ONLY on the user's explicit
+			decision for it: never on your own. Put the user's words in the note;
+			the agent reads them with the decision."""
+			return _as_tool(door.decide, escalation_id, approve, note)
+
+		@server.tool(annotations=read_only)
+		async def wait_events(after: int = 0, timeout_s: float = 60.0) -> dict:
+			"""The campaign's events after number `after`, waiting up to
+			`timeout_s` seconds (at most 300) for the next one if there is none
+			yet. Use it, not repeated status calls, to wait for something to
+			happen."""
+			return await door.wait_events(after, timeout_s)
+
+		@server.resource(STATUS_URI, mime_type="application/json")
+		async def status_resource() -> str:
+			"""The campaign's status, as the status tool returns it."""
+			return _json(door.status())
+
+		@server.resource(ESCALATIONS_URI, mime_type="application/json")
+		async def escalations_resource() -> str:
+			"""The escalations waiting for the user, and those decided."""
+			return _json(door.escalations())
+
+		@server.resource(EVENTS_URI, mime_type="application/json")
+		async def events_resource() -> str:
+			"""The campaign's latest events."""
+			return _json(door.events(max(0, door._seq - _PAGE)))
+
+		@server.resource(AGENT_URI, mime_type="application/json")
+		async def agent_resource(agent_id: str) -> str:
+			"""One agent, as get_agent returns it."""
+			return _json(door.agent(agent_id))
+
+		@server.prompt()
+		def drive_campaign() -> str:
+			"""How to drive this campaign for the user."""
+			return DRIVE.format(name=door.name)
+
+		return server
+
+
+def _as_tool(fn: Callable[..., dict], *args: object, **kwargs: object) -> dict:
+	"""Call a command; its refusals become tool errors the model can read."""
+	try:
+		return fn(*args, **kwargs)
+	except (KeyError, ValueError, RuntimeError) as exc:
+		message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+		raise ToolError(str(message)) from exc
+
+
+def _decision(esc: Escalation) -> str:
+	text = APPROVED if esc.status == "approved" else DENIED
+	return f"{text} {esc.note}".strip()
+
+
+def _answered(history: list[dict], results: dict[str, str]) -> list[dict]:
+	"""``history`` with a tool result for each call in ``results``, the
+	results after its last reply in the order of that reply's calls."""
+	answers = (
+		{"role": "tool", "tool_call_id": c, "content": r} for c, r in results.items()
+	)
+	out = [*history, *answers]
+	for i in range(len(out) - 1, -1, -1):
+		if out[i].get("role") == "assistant":
+			order = {
+				c.get("id"): n for n, c in enumerate(out[i].get("tool_calls") or ())
+			}
+			last = len(order)
+			out[i + 1 :] = sorted(
+				out[i + 1 :], key=lambda m: order.get(m.get("tool_call_id"), last)
+			)
+			break
+	return out
+
+
+def _answer(output: LoopOutput) -> Any:  # noqa: ANN401  # the agent's answer
+	if output.structured_response is not None:
+		answer = output.structured_response
+		dump = getattr(answer, "model_dump", None)
+		return dump(mode="json") if callable(dump) else _jsonable(answer)
+	for message in reversed(output.messages):
+		if message.get("role") == "assistant":
+			return message.get("content")
+	return None
+
+
+def _state_name(state: AgentState) -> str:
+	return "queued" if state == AgentState.PENDING else state.name.lower()
+
+
+def _short(value: object, limit: int = 500) -> str:
+	text = value if isinstance(value, str) else repr(value)
+	return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _jsonable(value: object) -> Any:  # noqa: ANN401
+	"""``value`` as JSON reads it, or its text."""
+	try:
+		return json.loads(json.dumps(value, default=str))
+	except (TypeError, ValueError):
+		return str(value)
+
+
+def _json(value: object) -> str:
+	return json.dumps(value, default=str, ensure_ascii=False)
+
+
+def _iso(t: float) -> str:
+	return datetime.fromtimestamp(t, UTC).isoformat(timespec="seconds")

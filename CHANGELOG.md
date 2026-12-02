@@ -11,6 +11,20 @@ predate this changelog, so their changes are not listed here.
 
 ### Added
 
+- **The front door: a campaign as an MCP server** (`flowgentic.door`, the
+  `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
+  `LoopRunner` to a harness such as Claude Code: tools to start agents, read
+  their status and results, message them, change the cap on live agents
+  within a ceiling, decide their escalations, and wait for the campaign's
+  events; resources that publish updates when they change; and a prompt on
+  how to drive the campaign. An agent escalates with `request_approval`, or any
+  inline tool that raises `Interrupt`; it holds no slot while it waits, and
+  goes on with the decision as its tool's result. Every command is an event,
+  with its actor. `examples/campaign-door/campaign.py` is a demo that Claude
+  Code can drive.
+- `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
+  the agent's history before its next model call.
+- `AgentHost.max_live_agents` may change while the host runs.
 - **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
   the model calls as `call_agent(agent_id, message)`. It runs on
   `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent

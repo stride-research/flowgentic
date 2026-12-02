@@ -1,0 +1,133 @@
+# Front door
+
+A scientist works in a harness: Claude Code, or another client that speaks
+the Model Context Protocol (MCP). They tell their agent what they want. With
+Flowgentic's front door, that agent can start a campaign of Flowgentic agents,
+see what they are doing, steer them, and bring their questions back to the
+scientist. `flowgentic.door.Door` is the campaign's MCP server.
+
+```python
+from flowgentic.door import Door, request_approval
+from flowgentic.host import AgentHost
+from flowgentic.loop import LoopRunner
+
+runner = LoopRunner(model, [simulate, request_approval], system_prompt=SYSTEM)
+door = Door(AgentHost(runner, max_live_agents=4), name="screening")
+await door.run_stdio()   # serves until the harness closes stdin
+```
+
+`flowgentic.door` needs the `mcp` extra (or `agents`, which includes it).
+A door serves the agents of one `AgentHost` whose runner is a `LoopRunner`.
+
+## What the harness sees
+
+The server exposes the campaign's verbs and nothing else: no shell, no job
+submission, no code from the harness. What the harness sends is data: inputs,
+messages, decisions and limits.
+
+| Tool | What it does |
+| --- | --- |
+| `start_agents(inputs, id_prefix)` | Starts one agent for each input; returns their ids. |
+| `status()` | Agents by outcome (running, waiting for a human, done, failed, cancelled) and by what they do now (queued, working, waiting, model request); the slots, as `AgentHost.slots()` reads them, with the ceiling; the escalations that wait; the last event's number. |
+| `get_agent(agent_id)` | One agent: its answer or error, its escalations and their decisions, the messages it was sent. |
+| `message_agent(agent_id, text)` | Steers an agent. A running agent reads the message before its next model call. One that has ended goes on from its history with it. |
+| `set_limits(max_live_agents)` | Changes how many agents run at once, up to a ceiling the campaign's author sets in code (`Door(..., max_live_agents_ceiling=8)`). |
+| `decide(escalation_id, approve, note)` | Approves or denies an escalation. The agent goes on with the decision, and the note, as its question's answer. |
+| `wait_events(after, timeout_s)` | The campaign's events after number `after`, waiting up to `timeout_s` (at most 300 s) for the next one. |
+
+Resources: `flowgentic://campaign/status`, `flowgentic://campaign/escalations`,
+`flowgentic://campaign/events`, and `flowgentic://campaign/agents/{agent_id}`.
+When an event changes one, the door publishes an update to the clients that
+listen for it (`subscriptions/listen`, MCP 2026-07-28). The prompt
+`drive_campaign`, and the server's instructions, tell the harness's model how
+to drive the campaign: wait on events rather than poll, show escalations word
+for word, and never decide one without the user.
+
+## Escalations
+
+An agent asks a human with an inline tool that raises
+`flowgentic.loop.Interrupt`. `request_approval(action, reason)` is one: the
+agent says what it wants to do and why. The host ends the agent as
+interrupted, so it holds no slot while a human thinks. The door records an
+escalation and publishes the change. Once the user decides, the door starts
+the agent again from its history, with "Approved by the user." or "Denied by
+the user.", and the note, as the tool's result. An agent that asked several
+questions in one reply goes on once all of them are decided. Its count of
+model calls starts again when it goes on.
+
+The human gate is the harness's own. Claude Code asks before each MCP tool
+call that its settings do not allow, so leave `decide` out of your allowed
+tools: each decision is then your click, not the model's choice.
+
+## Steering, events and provenance
+
+The door gives the runner its inbox (`LoopRunner(inbox=...)`): a message to a
+running agent joins its history before its next model call. A message the
+agent finished before reading makes it go on.
+
+Every start, end, escalation, decision, message and change of limits is an
+event, numbered, with its time and its actor: `harness` for what came through
+the door, `campaign` for what the agents did. `wait_events` reads this log;
+it never asks the batch scheduler anything.
+
+## Where it runs
+
+The door runs in the campaign's own process, and the harness starts that
+process as a local MCP server over stdio. The campaign lives in memory: it
+ends when the harness closes the server. Run it where the campaign may run.
+On a cluster's login node, that means light campaigns only: facilities keep
+login nodes for light work.
+
+The door holds no credentials. The campaign runs as you, and its model and
+service credentials stay in its own environment. What a harness can do
+through the door is steer this campaign, within the limits its author set.
+
+## Demo: Claude Code drives a screening campaign
+
+`examples/campaign-door/campaign.py` is a small campaign: each agent screens
+one target with a simulation, and asks approval before a full study, which
+would cost 16 nodes for 12 hours. Its model is scripted, so it needs no model
+server; set `FLOWGENTIC_MODEL` and `FLOWGENTIC_BASE_URL` to use an
+OpenAI-compatible one.
+
+Add it to Claude Code, from the repository's root:
+
+```bash
+claude mcp add flowgentic-demo -- uv run --directory "$PWD" --extra mcp python examples/campaign-door/campaign.py
+```
+
+Then, in Claude Code, ask for a campaign. In this session, Claude called
+`start_agents` with the three targets, then `wait_events` once, rather than
+polling `status`, and `get_agent` for each agent:
+
+> **You:** Use the flowgentic-demo campaign. Start one agent per target:
+> LiFePO4, NaCl and MgB2. Wait until each has either finished or escalated to
+> me, then tell me the results and show me any escalation word for word.
+>
+> **Claude:** All three agents have reached a stopping point.
+> LiFePO4 (agent-0) is done: "LiFePO4 scored 0.38: below 0.5, no full study."
+> NaCl (agent-1) escalated (esc-1): action "run the full study of NaCl on 16
+> nodes for 12 hours", reason "its screening score is 0.86". MgB2 (agent-2)
+> escalated (esc-2): action "run the full study of MgB2 on 16 nodes for 12
+> hours", reason "its screening score is 0.8". Both escalations are pending
+> your decision.
+>
+> **You:** Approve the NaCl escalation with the note 'use 8 nodes, not 16'.
+> Deny the other one: 'not this quarter'. Then wait for both agents to finish
+> and give me the final answers.
+>
+> **Claude:** All three are done. NaCl: "the full study goes ahead (Approved
+> by the user. use 8 nodes, not 16)". MgB2: "no full study (Denied by the
+> user. not this quarter)".
+
+For the second turn Claude called `decide` twice, with your words as the
+notes, then `wait_events` and `get_agent`. Interactive Claude Code asks you
+before each `decide`, unless you allowed it.
+
+## What comes next
+
+The door is the first part of a campaign that outlives the harness and the
+batch job: a campaign record that keeps agents, escalations and events across
+allocations, a thin door that attaches to a campaign running in a batch job,
+decisions asked of the user directly through the harness (MCP elicitation),
+and LangGraph agents.
