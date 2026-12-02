@@ -150,7 +150,10 @@ on a laptop.
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
   that call has no result. Nothing stays in the store, but in a
-  [conversation](#conversations), whose next message is the answer.
+  [conversation](#conversations), whose next message is the answer. When the
+  same reply's task tools suspend, the agent suspends on them first; once
+  they have ended, the tool that interrupts is called again, and stops the
+  agent then, with the tasks' results in its history.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
 `messages`, `structured_response` (or `None`) and `model_calls`. An agent's
@@ -229,9 +232,10 @@ under its run's id, as any agent does.
 - **An answer resumes the step.** If the last turn ended on an `Interrupt`,
   the message is the answer: it becomes the result of the tool call that
   raised it, and the turn goes on from there, with that turn's count of model
-  calls. The reply's other calls with no result are made again under the
-  keys of the run that made them, so a task or a call to another agent still
-  running is found, not run again. A call that asked too asks again.
+  calls. The reply's other calls have their results by then: when a reply's
+  task tools or calls to other agents suspend beside an `Interrupt`, the agent
+  suspends on them first, and the tool that interrupts runs again, and asks,
+  once they have ended. Another call that asked asks again.
 - **A failed or cancelled turn saves nothing.** The next message goes on from
   the last turn that ended, without the failed message. A next turn waits for
   a cancelled turn's run to end, and for a put it left on its way.

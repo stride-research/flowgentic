@@ -6,7 +6,7 @@ import asyncio
 import math
 from typing import Annotated
 
-from _support import Scripted, react_graph
+from _support import Scripted, react_graph, thread_session
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolCallId, tool
@@ -14,9 +14,9 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 from flowgentic.host import AgentHost, Stagger, register_pending
-from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, record_interrupt
+from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, bind_tools, record_interrupt
 from flowgentic.store import MemoryStore
-from flowgentic.tools import AgentCall, Conversations, InProcessAgents
+from flowgentic.tools import AgentCall, Conversations, InProcessAgents, ToolRuntime, task_tool
 
 SERVE = Stagger(batch=1_000, interval_s=0.0)
 NEVER: dict[str, asyncio.Future] = {}
@@ -32,6 +32,16 @@ def echo(messages):
         raise RuntimeError("the model is down")
     if said[-1] == "wait" and messages[-1].type == "human":
         return AIMessage("", tool_calls=[{"name": "stuck", "args": {}, "id": "w1"}])
+    if said[-1] == "two things" and messages[-1].type == "human":
+        return AIMessage(
+            "",
+            tool_calls=[
+                {"name": "slow_simulation", "args": {"x": 1.5}, "id": "s1"},
+                {"name": "ask", "args": {"question": "which size?"}, "id": "q1"},
+            ],
+        )
+    if said[-1] == "two things":
+        return AIMessage(" + ".join(m.content for m in messages if m.type == "tool"))
     if said[-1] == "a shirt" and messages[-1].type == "human":
         return AIMessage("", tool_calls=[{"name": "ask", "args": {"question": "which size?"}, "id": "q1"}])
     if messages[-1].type == "tool":
@@ -61,12 +71,20 @@ async def stuck(config: RunnableConfig, call_id: Annotated[str, InjectedToolCall
     return str(await future)
 
 
+def slow_simulation(x: float) -> float:
+    """A simulation that takes a while."""
+    import time
+
+    time.sleep(0.3)
+    return 2 * x
+
+
 class Served:
-    def __init__(self, *, idle_s=60.0, max_saved=100, delete_finished=False):
+    def __init__(self, *, idle_s=60.0, max_saved=100, delete_finished=False, tools=()):
         self.model = Scripted(script=echo)
         self.store = MemoryStore()
         self.runner = GraphRunner(
-            react_graph(self.model, [ask, stuck], KeyValueSaver(self.store)),
+            react_graph(self.model, [ask, stuck, *tools], KeyValueSaver(self.store)),
             delete_finished=delete_finished,
         )
         self.host = AgentHost(self.runner, stagger=SERVE)
@@ -178,3 +196,19 @@ async def test_a_turn_input_is_the_graphs_input():
     async with served.host:
         out = await served.say("hello")
     assert out.text == "seen: HELLO"
+
+
+async def test_an_answer_waits_for_a_task_of_the_reply_that_asked():
+    """A reply that asks a question while its task runs: the turn ends on the
+    question, and the answer's run finds the task by its key, still running,
+    suspends on it and goes on; the task runs once."""
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    served = Served(tools=bind_tools(runtime, [task_tool(slow_simulation, suspend=True)]))
+    async with served.host:
+        asked = await served.say("two things")
+        answered = await served.say("large", asked.conversation)
+    assert asked.status == "input_required" and asked.text == "which size?"
+    assert answered.status == "completed", answered.text
+    assert answered.text == "3.0 + large"
+    assert runtime.stats()["submitted"] == 1

@@ -80,7 +80,10 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
   the value, the call and the history. The store keeps nothing of it, but in
-  a conversation.
+  a conversation. When
+  the same reply's task tools suspend, the agent suspends first; once the
+  tasks have ended, the interrupting tool is called again, and stops it then,
+  with the tasks' results in the history.
 - **Conversations.** An agent whose input is a ``Turn``
   (``flowgentic.tools.conversations``), as a transport that keeps
   conversations gives a called run, runs one message of a conversation. The
@@ -94,9 +97,11 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   answer: it becomes the result of the tool call that raised ``Interrupt``,
   and the turn goes on from there, with that turn's count of model calls,
   rather than a new user message, which a server would refuse while a call
-  has no result. Other calls of that reply with no result run again, under
-  their keys. ``max_model_calls`` counts over each message, its answers
-  included. ``forget(agent, conversation)`` deletes the state.
+  has no result. The reply's other calls all have their results by then, as
+  an agent suspends on its tasks before an interrupt stops it; another call
+  that raised ``Interrupt`` runs again, and asks again. ``max_model_calls``
+  counts over each message, its answers included.
+  ``forget(agent, conversation)`` deletes the state.
 - **Accounting and telemetry.** The agent's states are counted as the host's
   other parts count them: model calls (through the fleet, or around a
   transport's call), waits on tasks, calls to the tool service, inline tools
@@ -433,22 +438,16 @@ class LoopRunner:
 		if not asking:
 			messages.extend(_answer_skipped(_messages(said)))
 			return await self._run(agent_id, messages, 0, token, turn=turn)
-		# The answer: the result of the call that asked. The turn goes on with
-		# its token and count, and the reply's other calls with no result, if
-		# any, are made again under the keys of the run that made them: found,
-		# not sent again. Other calls that asked ask again.
+		# The answer: the result of the call that asked, and the turn goes on
+		# with its count of model calls. The reply's other calls have their
+		# results, but those that asked too, which run again and ask.
 		messages.append(
 			{"role": "tool", "tool_call_id": asking[0], "content": _text(turn.message)}
 		)
 		i, made, _ = _pending(messages)
 		_order(messages, i, made)
 		return await self._run(
-			agent_id,
-			messages,
-			state["model_calls"],
-			state["token"],
-			turn=turn,
-			keyed=state.get("run"),
+			agent_id, messages, state["model_calls"], token, turn=turn
 		)
 
 	async def forget(self, agent_id: str, conversation: str) -> None:
@@ -481,7 +480,6 @@ class LoopRunner:
 			token,
 			state.get("agent_tasks") or {},
 			agent.input if isinstance(agent.input, Turn) else None,
-			state.get("keyed"),
 		)
 
 	def close(self) -> None:
@@ -625,23 +623,11 @@ class LoopRunner:
 		token: str,
 		tasks: Mapping[str, dict] | None = None,
 		turn: Turn | None = None,
-		keyed: str | None = None,
 	) -> Step:
 		try:
-			step = await self._loop(
-				agent_id, messages, calls, token, tasks or {}, keyed
-			)
+			step = await self._loop(agent_id, messages, calls, token, tasks or {})
 			if turn is not None and not isinstance(step, Suspended):
-				# Whose keys the calls of the reply that asked carry: those of
-				# the run that made them, if it is the reply this run resumed.
-				asker = agent_id
-				if (
-					keyed is not None
-					and isinstance(step, Interrupted)
-					and step.interrupts[0].model_calls == calls
-				):
-					asker = keyed
-				await self._keep(turn, step, token, asker)
+				await self._keep(turn, step)
 		except Exception:
 			await self._finish(agent_id)
 			raise
@@ -660,18 +646,14 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		tasks: Mapping[str, dict],
-		keyed: str | None = None,
 	) -> Step:
-		"""``keyed``: the agent id the pending calls were made under, if not
-		this run's, as for the calls an answer resumes."""
 		i, made, pending = _pending(messages)
 		while True:
 			if pending:
 				step = await self._tools_turn(
-					agent_id, messages, calls, token, i, made, pending, tasks, keyed
+					agent_id, messages, calls, token, i, made, pending, tasks
 				)
 				tasks = {}  # the task ids saved for the calls that suspended
-				keyed = None  # the next reply's calls are this run's
 				if step is not None:
 					return step
 			if calls >= self.max_model_calls:
@@ -749,16 +731,14 @@ class LoopRunner:
 		made: list[_Call],
 		pending: list[_Call],
 		saved: Mapping[str, dict],
-		keyed: str | None = None,
 	) -> Step | None:
 		scope = f"{token}-{calls}"  # the same when the agent resumes
 		alone = len(made) == 1
-		caller = keyed or agent_id  # whose keys the calls are made under
 		if len(pending) == 1:
-			results = [await self._call(caller, scope, pending[0], alone, saved)]
+			results = [await self._call(agent_id, scope, pending[0], alone, saved)]
 		else:
 			tasks = [
-				asyncio.ensure_future(self._call(caller, scope, call, alone, saved))
+				asyncio.ensure_future(self._call(agent_id, scope, call, alone, saved))
 				for call in pending
 			]
 			try:
@@ -790,12 +770,15 @@ class LoopRunner:
 			if result.answer is not None:
 				answer = result.answer
 		_order(messages, i, made)
+		if waits:
+			# Tasks first: an agent never ends interrupted with tasks in flight.
+			# Its interrupted calls have no result yet, so they run again once
+			# the tasks have ended, and stop it then.
+			await self._save(agent_id, messages, calls, token, sent)
+			return Suspended(tuple(waits))
 		if stops:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
-		if waits:
-			await self._save(agent_id, messages, calls, token, sent, keyed)
-			return Suspended(tuple(waits))
 		if answer is not None:
 			return Finished(LoopOutput(messages, answer, calls))
 		return None
@@ -1025,14 +1008,9 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		sent: Mapping[str, dict] | None = None,
-		keyed: str | None = None,
 	) -> None:
 		await self._settled(agent_id)
 		state = {"messages": messages, "model_calls": calls, "token": token}
-		if keyed is not None:
-			# The calls it waits on were made under another run's keys, as an
-			# answer's are: a resume makes them again under those.
-			state["keyed"] = keyed
 		if sent:
 			# The calls to other agents, by key: the callee's task id and the
 			# seconds left. A resume that finds no reply in the runtime fetches
@@ -1057,19 +1035,17 @@ class LoopRunner:
 		# here: its state goes when the host ends it.
 		_agents.at_agent_end(agent_id, partial(self._abandoned, agent_id))
 
-	async def _keep(self, turn: Turn, step: Step, token: str, asker: str) -> None:
+	async def _keep(self, turn: Turn, step: Step) -> None:
 		"""Put a conversation's state as its turn ended: its messages, and, for
-		a turn interrupted, the calls that asked and the turn's token and model
-		calls, which the answer goes on with. A put left on its way by a cancel
-		lands: a later turn, and ``forget``, wait for it."""
+		a turn interrupted, the calls that asked and the turn's model calls,
+		which the answer goes on with. A put left on its way by a cancel lands:
+		a later turn, and ``forget``, wait for it."""
 		if isinstance(step, Interrupted):
 			stops = step.interrupts
 			state = {
 				"messages": stops[0].messages,
 				"model_calls": stops[0].model_calls,
-				"token": token,
 				"asking": [stop.tool_call.get("id") for stop in stops],
-				"run": asker,  # whose keys its calls have
 			}
 		else:
 			out = step.output

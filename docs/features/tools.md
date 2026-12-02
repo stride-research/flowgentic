@@ -571,9 +571,10 @@ await conversations.aclose()  # the campaign's end: every conversation's state g
   ends its turn as interrupted, and the reply is `input_required`. The next
   message of the conversation is the answer: it becomes the result of the tool
   call that asked, and the turn goes on, rather than arriving as a new user
-  message, which a model server refuses while a call has no result. Other
-  calls of the reply that asked, still running, are found again by their
-  keys, not sent again.
+  message, which a model server refuses while a call has no result. A task or
+  a call of the reply that asked is never made twice: the agent loop waits
+  for them before it asks, and on LangGraph the answer's run finds a task
+  still running by its key and waits for it.
 - **One message at a time.** A message to a conversation whose turn is
   running gets `busy`: nothing runs, and the caller sends it again once it has
   the first's reply. The lock is in the serving process, since a transport

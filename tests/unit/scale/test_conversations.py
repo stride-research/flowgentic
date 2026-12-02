@@ -267,10 +267,10 @@ class Slow(ScriptedTransport):
         return await super().complete(messages, tools, **kwargs)
 
 
-async def test_an_answer_finds_the_other_calls_of_the_reply_that_asked():
-    """A reply that asks a question and calls another agent at once: the
-    answer's turn finds that call, still out, by the key the run that asked made
-    it under, waits for it, and sends nothing again."""
+async def test_a_reply_that_asks_and_calls_waits_for_its_call_first():
+    """A reply that asks a question and calls another agent at once: the turn
+    suspends on the call first, then asks, with the call's reply in its
+    history; the answer goes on from there, and the call is sent once."""
 
     def both(messages):
         said, last = users(messages)[-1], messages[-1]
@@ -292,8 +292,9 @@ async def test_an_answer_finds_the_other_calls_of_the_reply_that_asked():
     assert asked.status == "input_required" and asked.text == "which?"
     assert answered.text == "slow done + big"
     assert served.runtime.stats()["agent_calls"] == 1  # c got one message
-    assert served.runtime.stats()["agent_repeats"] >= 1
-    assert served.runner.suspensions == 1  # the answer's run waited on the call
+    assert served.runner.suspensions == 1  # the asking turn waited on the call
+    asked_with = served.store.get(f"conversation/b/{asked.conversation}")  # gone: answered
+    assert asked_with is None or "asking" not in asked_with
     assert sorted(served.store.keys()) == served.store.conversations()
 
 

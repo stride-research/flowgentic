@@ -59,7 +59,7 @@ import logging
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
@@ -499,6 +499,10 @@ def incoming() -> Incoming | None:
 
 # --- the in-process transport ----------------------------------------------------
 
+# The key of a Flowgentic task's interrupt value in a LangGraph run
+# (``flowgentic.langgraph.PENDING_KEY``), which this module does not import.
+_PENDING = "flowgentic_pending"
+
 
 def output_text(output: Any) -> str:
 	"""A finished agent's answer as text: a string as it is; the last
@@ -685,9 +689,10 @@ class InProcessAgents:
 			)
 		task_id = uuid.uuid4().hex
 		agent = self._agent(f"{call.agent_id}:{task_id}", message)
-		came = Incoming.of(call)
-		kwargs = {} if self.group is None else {"group": self.group}
 		named = None if conversation is None else conversation[1]
+		# The run's call names its conversation, a new one's id included.
+		came = Incoming.of(call if named is None else replace(call, conversation=named))
+		kwargs = {} if self.group is None else {"group": self.group}
 		try:
 			future = came.context().run(self.host.submit, agent, **kwargs)
 		except (self._queue_full, RuntimeError, ValueError) as exc:
@@ -780,6 +785,9 @@ class InProcessAgents:
 			return reply("completed", text)
 		if result.status == "interrupted":
 			values = [getattr(i, "value", i) for i in result.interrupts]
+			# A LangGraph run that asks while its tasks run stops on both: the
+			# tasks' interrupts are Flowgentic's, not questions.
+			values = [v for v in values if not (isinstance(v, dict) and _PENDING in v)]
 			question = " | ".join(v if isinstance(v, str) else repr(v) for v in values)
 			return reply("input_required", question)
 		if result.status == "cancelled":

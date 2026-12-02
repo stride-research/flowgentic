@@ -49,8 +49,9 @@ predate this changelog, so their changes are not listed here.
   - An agent that asks a question mid-tool-call (`Interrupt`, or
     LangGraph's `interrupt()`) ends its turn as `input_required`; the next
     message of the conversation is the answer, given to the tool call that
-    asked as its result, not as a new user message. Other calls of the reply
-    that asked, still running, are found by their keys, not sent again.
+    asked as its result, not as a new user message. On LangGraph, a task of
+    the reply that asked, still running, is found by its key and waited for,
+    not run again.
   - One message at a time per conversation: a second one while a turn runs
     gets `busy`, and nothing runs. The next turn after a cancelled one waits
     for the cancelled run to end.
@@ -66,6 +67,10 @@ predate this changelog, so their changes are not listed here.
 - `ToolRuntime.submit` and `call_agent`: a run that finds a running task or
   call by its key, made by another run, registers it, so that it can suspend
   on it.
+- The agent loop: an inline tool that raises `Interrupt` beside task tools or
+  calls that suspend no longer ends the agent with them in flight. The agent
+  suspends on them first; once they have ended, the interrupting tool is
+  called again, and stops the agent then, with their results in its history.
 - **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
   saved interrupt value, read from its checkpoint. An agent tool reads its
   callee's task id from it when its runtime does not know the call.
