@@ -83,7 +83,10 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   person steers an agent while it runs. It returns each message once.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
-  the value, the call and the history. The store keeps nothing of it.
+  the value, the call and the history. The store keeps nothing of it. When
+  the same reply's task tools suspend, the agent suspends first; once the
+  tasks have ended, the interrupting tool is called again, and stops it then,
+  with the tasks' results in the history.
 - **Accounting and telemetry.** The agent's states are counted as the host's
   other parts count them: model calls (through the fleet, or around a
   transport's call), waits on tasks, calls to the tool service, inline tools
@@ -705,12 +708,15 @@ class LoopRunner:
 			if result.answer is not None:
 				answer = result.answer
 		_order(messages, i, made)
+		if waits:
+			# Tasks first: an agent never ends interrupted with tasks in flight.
+			# Its interrupted calls have no result yet, so they run again once
+			# the tasks have ended, and stop it then.
+			await self._save(agent_id, messages, calls, token, sent)
+			return Suspended(tuple(waits))
 		if stops:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
-		if waits:
-			await self._save(agent_id, messages, calls, token, sent)
-			return Suspended(tuple(waits))
 		if answer is not None:
 			return Finished(LoopOutput(messages, answer, calls))
 		return None

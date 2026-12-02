@@ -1387,6 +1387,42 @@ async def test_a_tool_that_interrupts_ends_its_agent_as_interrupted():
     assert runner.stats()["interrupts"] == 2
 
 
+async def test_an_interrupt_beside_a_suspending_task_waits_for_the_task_first():
+    """A reply that runs a task and asks a human at once: the agent suspends on
+    the task, then the question stops it, with the task's result in its
+    history. The task runs once, and no task is left running for an agent
+    that has ended."""
+    session = await thread_session()
+    store = CountingStore()
+    asked = []
+
+    def ask(question: str) -> str:
+        """Ask a human."""
+        asked.append(question)
+        raise Interrupt({"question": question})
+
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0}), ("ask", {"question": "go on?"})),
+        [task_tool(simulate, suspend=True), ask],
+        runtime=ToolRuntime(session),
+        store=store,
+    )
+    report = await AgentHost(runner, stagger=FAST).run(inputs(1))
+    await session.close()
+
+    (agent,) = report.agents
+    assert agent.status == "interrupted" and agent.suspensions == 1
+    (stop,) = agent.interrupts
+    assert stop.value == {"question": "go on?"}
+    assert [m["role"] for m in stop.messages] == ["user", "assistant", "tool"]
+    assert stop.messages[-1]["tool_call_id"] == "call-0"  # the task's result
+    assert json.loads(stop.messages[-1]["content"]) == {"y": 2.0}
+    assert RUNS == {"simulate": 1}
+    assert asked == ["go on?", "go on?"]  # asked again once the task ended
+    assert store.keys() == []  # nothing stays in the store
+    assert runner.stats()["interrupts"] == 1
+
+
 # --- models, accounting, telemetry -------------------------------------------------
 
 

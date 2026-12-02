@@ -154,7 +154,12 @@ on a laptop.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
-  that call has no result. Nothing stays in the store.
+  that call has no result. Nothing stays in the store. When task tools of the
+  same reply suspend, the agent suspends first, so that no task is left
+  running for an agent that has ended: once they have ended, the interrupting
+  tool is called again and stops the agent, with the tasks' results in the
+  history. Such a tool should be safe to call twice, as one that only raises
+  `Interrupt` is.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
 `messages`, `structured_response` (or `None`) and `model_calls`. An agent's
