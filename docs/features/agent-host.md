@@ -177,7 +177,11 @@ when the conversation expires (`forget`). If the thread's last turn stopped
 on a question (`interrupt()` in a tool), the next message is the answer,
 given with `Command(resume=...)`, so that `interrupt()` returns it. Any other
 message is the run's input: the `Turn`'s `input`, or the text as a user
-message in `messages`. A turn that failed or was cancelled leaves the thread
+message in `messages`; so is a message the transport says is not the answer
+(`Turn.answers=False`), after a result for the question. The runner reads
+the thread before the run only when the last turn asked, or failed or was
+cancelled, so a conversation's other messages cost what LangGraph's own run
+reads and writes. A turn that failed or was cancelled leaves the thread
 as LangGraph saved it, its message included; the next message goes on from
 there, after a result for each tool call left without one, saying it was not
 run. The graph needs a checkpointer. Flowgentic's tools key a turn's tasks and

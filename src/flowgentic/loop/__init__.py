@@ -434,8 +434,10 @@ class LoopRunner:
 		key = self.conversation_key(turn.agent_id, turn.conversation)
 		await self._turns.enter(key, agent_id)  # a cancelled turn's run ends first
 		await self._settled(_conversation(key))  # and a put it left on its way
-		state = await self._stored("get", key, None)
-		self.store_gets += 1
+		state = None
+		if turn.last != "new":  # a new one has nothing saved
+			state = await self._stored("get", key, None)
+			self.store_gets += 1
 		said = turn.message if turn.input is None else turn.input
 		token = f"{self._token}-{next(self._runs)}"
 		if state is None:
@@ -444,6 +446,13 @@ class LoopRunner:
 			)
 		messages = state["messages"]
 		asking = state.get("asking") or ()
+		if asking and not turn.answers:
+			# A new request, not the answer: each question goes unanswered.
+			messages.extend(
+				{"role": "tool", "tool_call_id": call_id, "content": NOT_ANSWERED}
+				for call_id in asking
+			)
+			asking = ()
 		if not asking:
 			messages.extend(_answer_skipped(_messages(said)))
 			return await self._run(agent_id, messages, 0, token, turn=turn)
@@ -1001,7 +1010,7 @@ class LoopRunner:
 		if error is not None:  # pragma: no cover - a call ends with a reply
 			return _error(call, f"{tool.name} failed: {type(error).__name__}: {error}")
 		try:
-			ok, value = tool.reads(job.result())
+			ok, value = tool.reads(job.result(), args)
 		except Exception as exc:
 			return _error(call, ERROR.format(error=repr(exc)))
 		return _ok(call, value) if ok else _error(call, value)
@@ -1227,6 +1236,11 @@ class LoopRunner:
 			type(exc).__name__,
 			exc,
 		)
+
+
+NOT_ANSWERED = (
+	"not answered: the caller sent a new request in this conversation instead"
+)
 
 
 def _conversation(key: str) -> Any:

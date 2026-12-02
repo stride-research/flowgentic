@@ -73,12 +73,7 @@ from pydantic import BaseModel, Field
 
 from flowgentic import _agents, _telemetry
 from flowgentic._agents import _incoming
-
-from flowgentic.tools.conversations import (
-	ConversationRefused,
-	Conversations,
-	Turn,
-)
+from flowgentic.tools.conversations import ConversationRefused, Conversations
 
 if TYPE_CHECKING:
 	from flowgentic.tools import TaskInfo
@@ -311,20 +306,30 @@ class AgentTool:
 			return bool(self.suspend(agent_id, args))
 		return self.suspend
 
-	def reads(self, reply: AgentReply) -> tuple[bool, Any]:
+	def reads(
+		self, reply: AgentReply, args: Mapping[str, Any] | None = None
+	) -> tuple[bool, Any]:
 		"""What the model reads of ``reply``, and whether it is the call's
-		result (``True``) or its failure. ``output`` may raise, as for a
-		task tool: the model then reads its error."""
+		result (``True``) or its failure. ``args``: the call's arguments, by
+		which a model that named a conversation the callee did not go on with
+		is told so. ``output`` may raise, as for a task tool: the model then
+		reads its error."""
 		note = ""
+		named = (args or {}).get("conversation") if self.conversations else None
 		if self.conversations and reply.conversation is not None:
 			note = f"\n(conversation: {reply.conversation})"
+		elif named and reply.status in ("completed", "input_required"):
+			note = (
+				f"\n(conversation {named} was not kept there: the agent started "
+				"afresh, with no conversation)"
+			)
 		if reply.ok:
 			if self.output is not None:
 				return True, self.output(reply)
 			return True, reply.text + note
 		said = f": {reply.text}" if reply.text else ""
 		if reply.status == "input_required":
-			if note:
+			if self.conversations and reply.conversation is not None:
 				note = (
 					f"\n(conversation: {reply.conversation}; answer in this "
 					"conversation)"
@@ -764,7 +769,7 @@ class InProcessAgents:
 				named = await self.conversations.begin(call.agent_id, call.conversation)
 			except ConversationRefused as exc:
 				return AgentReply(exc.status, exc.text, conversation=call.conversation)
-			turn = Turn(
+			turn = self.conversations.turn(
 				call.agent_id,
 				named,
 				call.message,
@@ -856,12 +861,13 @@ class InProcessAgents:
 		task.future = task.came = None  # keeps the reply, not the run's output
 		if task.conversation is not None and self.conversations is not None:
 			# The runner saved the turn's state if the run ended done or
-			# interrupted.
-			kept = not future.cancelled() and future.result()[0].status in (
-				"done",
-				"interrupted",
+			# interrupted, asking.
+			status = None if future.cancelled() else future.result()[0].status
+			self.conversations.end(
+				*task.conversation,
+				kept=status in ("done", "interrupted"),
+				asked=status == "interrupted",
 			)
-			self.conversations.end(*task.conversation, kept=kept)
 		self._ended[task_id] = None
 		while len(self._ended) > self.retained:
 			old, _ = self._ended.popitem(last=False)

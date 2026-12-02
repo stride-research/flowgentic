@@ -232,8 +232,9 @@ runs each message as a turn of its conversation: its input is a `Turn`. The
 loop reads the conversation's messages from its store, under
 `conversation_key(agent, conversation)` (`conversation_prefix`,
 `conversation/` by default, then the agent's id and the conversation's), with
-one get. With none saved, it starts from the message, as from any input;
-otherwise the message follows the saved history as a user message. When the
+one get, none for a new conversation. With none saved, it starts from the
+message, as from any input; otherwise the message follows the saved history
+as a user message. When the
 turn ends, finished or interrupted, the loop puts the history back with one
 put, before the run ends. A turn that suspends saves its own state between,
 under its run's id, as any agent does.
@@ -246,6 +247,9 @@ under its run's id, as any agent does.
   tool that interrupts runs again, and asks, once they have ended. A reply
   with several questions takes one answer a message: the answer is the first
   question's result, and each other tool that asked runs again and asks again.
+  A turn whose transport says the message is not the answer
+  (`Turn.answers=False`) closes each question with a result that says it was
+  not answered (`NOT_ANSWERED`), then takes the message as a user message.
 - **A failed or cancelled turn saves nothing, unless its put has begun.** The
   next message goes on from the last turn that ended, without the failed
   message. A turn cancelled while its put is under way is saved: the put

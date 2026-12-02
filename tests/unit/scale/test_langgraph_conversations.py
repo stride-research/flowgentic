@@ -15,7 +15,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 from flowgentic.fleet import Fleet
-from flowgentic.host import AgentHost, Stagger, register_pending
+from flowgentic.host import Agent, AgentHost, Stagger, register_pending
 from flowgentic.langchain import FleetChatModel
 from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, bind_tools, record_interrupt
 from flowgentic.loop import LoopRunner
@@ -327,3 +327,47 @@ async def test_an_answer_after_the_reply_call_has_ended():
     assert answered.status == "completed", answered.text
     assert answered.text == "from c + large"
     assert to_c.sent == 1
+
+
+async def serve(host, conversations, message, conversation=None, *, answers=True):
+    """One message, served by the registry's protocol: begin, turn, run, end."""
+    named = await conversations.begin("b", conversation)
+    turn = conversations.turn("b", named, message, answers=answers)
+    result, _ = await host.submit(Agent(f"b:{message}", turn))
+    conversations.end("b", named, kept=result.status in ("done", "interrupted"), asked=result.status == "interrupted")
+    return named, result.status
+
+
+async def test_a_turn_reads_the_thread_only_after_a_question():
+    """After a turn that ended done, or for a new conversation, the runner
+    does not read the thread itself before LangGraph's run does: only after a
+    question, to answer it."""
+    served = Served()
+    reads = []
+    aget_state = served.runner.graph.aget_state
+
+    async def counted(config, *args, **kwargs):
+        reads.append(config["configurable"]["thread_id"])
+        return await aget_state(config, *args, **kwargs)
+
+    served.runner.graph.aget_state = counted
+    async with served.host:
+        first = await served.say("hello")
+        await served.say("again", first.conversation)
+        assert reads == []
+        asked = await served.say("a shirt", first.conversation)
+        answered = await served.say("large", first.conversation)
+    assert asked.status == "input_required" and answered.text == "made it large"
+    assert len(reads) == 1
+
+
+async def test_a_message_that_is_not_the_answer_closes_the_question():
+    served = Served()
+    async with served.host:
+        named, asked = await serve(served.host, served.conversations, "a shirt")
+        _, status = await serve(served.host, served.conversations, "hello", named, answers=False)
+        messages = await served.messages(named)
+    assert asked == "interrupted" and status == "done"
+    assert [m.type for m in messages] == ["human", "ai", "tool", "human", "ai"]
+    assert messages[2].tool_call_id == "q1" and "was not run" in messages[2].content
+    assert messages[-1].content == "seen: a shirt | hello"

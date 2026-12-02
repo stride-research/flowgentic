@@ -85,7 +85,15 @@ predate this changelog, so their changes are not listed here.
     calls still name the agent.
   - A transport without a registry runs every call afresh, as before: a
     conversation the call names labels its lineage only, and the reply names
-    no conversation.
+    no conversation; a model that named one reads that the agent started
+    afresh.
+  - A transport across processes uses the registry: `begin` (with
+    `new=True`, under a conversation id of its own, as A2A's context id),
+    `turn` for the run's `Turn`, which says how the last turn ended, `end`
+    and `release`. A new conversation's turn reads nothing from the store;
+    on LangGraph, a turn reads the thread itself only after a question or a
+    turn that stopped. A `Turn` with `answers=False`, a new request rather
+    than the answer, closes a pending question as not answered.
 - `ToolRuntime.submit` and `call_agent`: a run that finds a task or call by
   its key, running or ended, made by another run, registers it, so that it
   can suspend on it or take its result.

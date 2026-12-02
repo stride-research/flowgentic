@@ -263,22 +263,25 @@ class GraphRunner:
 	async def _turn(self, turn: Turn, config: dict) -> Any:
 		"""What a conversation's next message runs with: the answer to the
 		question its last turn asked, or the message as input, after results
-		for the calls a turn left mid-way did not answer."""
+		for the calls a turn left mid-way did not answer. The thread is read
+		only when the last turn asked, stopped, or is not known."""
 		if self._saver() is None:
 			raise RuntimeError(
 				"a conversation keeps its state in the graph's checkpointer: compile "
 				"the graph with one"
 			)
-		state = await self.graph.aget_state(config)
-		asking = [i for i in state.interrupts if _foreign(i)]
-		if asking:
-			# The first question only: the tools that asked the others ask
-			# again.
-			return Command(resume={asking[0].id: turn.message})
 		value = turn.input
 		if value is None:
 			value = {"messages": [("user", turn.message)]}
-		if state.next:  # a turn left mid-way: it failed, or was cancelled
+		if turn.last in ("new", "done"):  # nothing asked, nothing left mid-way
+			return value
+		state = await self.graph.aget_state(config)
+		asking = [i for i in state.interrupts if _foreign(i)]
+		if asking and turn.answers:
+			# The first question only: the tools that asked the others ask
+			# again.
+			return Command(resume={asking[0].id: turn.message})
+		if state.next:  # left mid-way: it failed, was cancelled, or asked
 			value = _closed(state.values, value)
 		return value
 
