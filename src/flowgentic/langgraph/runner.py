@@ -20,7 +20,10 @@ killed between the two finds one or the other.
 later process from the thread its checkpointer kept, for a host with a
 campaign (``AgentHost(campaign=...)``): ``saved`` reads the thread, and
 ``resume`` runs it on from its last checkpoint, as LangGraph's own fault
-tolerance does. A run that stopped on task tools' interrupts runs the calls
+tolerance does. Each checkpoint names the campaign that saved it
+(``CAMPAIGN_KEY`` in its metadata): a thread another campaign saved, as on a
+checkpointer two campaigns share, is deleted, and the agent starts from its
+input. A run that stopped on task tools' interrupts runs the calls
 that interrupted again, under the same keys: LangGraph gives a step's tasks
 the same ids from the same checkpoint. Each such task call has the runtime
 read back what its campaign kept of the call's task (``ToolRuntime.recall``):
@@ -31,10 +34,17 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. A run that left its process mid-way, as by
 ``stop(leave=True)``, goes on from the last step it finished. A thread
 whose run finished, or stopped on another interrupt, ends the agent as it
-did, without running: the host's record of the end was lost. The model calls
-since the last checkpoint are made again. A graph prunes the history it
-resumes with in its own nodes: a change of state would make a new
-checkpoint, whose tasks have new ids, and so new keys.
+did, without running: the host's record of the end was lost. One whose run
+failed runs its failed step again. The model calls since the last
+checkpoint are made again, and so are the tasks of the steps after it: a
+step made again from an earlier checkpoint gives its tasks new ids. With
+``durability="exit"``, the default, a run saves its thread only when it
+stops: a process killed in a run that resumed after a suspension goes back
+to that suspension, and its later steps' tasks run again. ``"sync"`` or
+``"async"`` saves each step, for campaigns whose tasks that do not suspend
+are costly. A graph prunes the history it resumes with in its own nodes: a
+change of state would make a new checkpoint, whose tasks have new ids, and
+so new keys.
 
 An agent that starts again from its input, as one with no thread kept, runs
 its tasks again: a new run's tasks have new ids.
@@ -124,6 +134,7 @@ except ImportError:  # pragma: no cover - a LangGraph that moved it
 	_DEFAULT_LIMIT = 10_000
 
 __all__ = [
+	"CAMPAIGN_KEY",
 	"GraphRunner",
 	"PENDING_KEY",
 	"recall_pending",
@@ -136,6 +147,11 @@ log = logging.getLogger(__name__)
 
 PENDING_KEY = "flowgentic_pending"
 """The key of the interrupt value a task tool raises: the task's key."""
+
+CAMPAIGN_KEY = "flowgentic_campaign"
+"""The key of the campaign's uid in the metadata of each checkpoint of a
+thread that an agent of a campaign runs on: ``saved`` resumes only a thread
+of the host's campaign."""
 
 _DONE_KEY = "flowgentic_done"  # the key in the agent host's resume values
 
@@ -310,6 +326,10 @@ class GraphRunner:
 			"thread_id": thread,
 		}
 		config["configurable"] = configurable
+		uid = _campaign_uid()
+		if uid is not None and not isinstance(turn, Turn):
+			# LangGraph keeps it in each checkpoint the run saves (``saved``).
+			config["metadata"] = {**(config.get("metadata") or {}), CAMPAIGN_KEY: uid}
 		return config
 
 	def _limit(self, config: dict) -> int:
@@ -375,9 +395,15 @@ class GraphRunner:
 		(``AgentHost(campaign=...)``), which then resumes the agent rather than
 		start it. It reads the thread, and the ``resume`` that follows in the
 		same task takes it: a checkpointer that fails, fails here, before the
-		agent runs. Without a checkpointer, nothing is kept."""
+		agent runs. Without a checkpointer, nothing is kept.
+
+		A thread whose last checkpoint another campaign saved, or no campaign,
+		as on a checkpointer two campaigns share, or one that keeps finished
+		threads, is not this agent's: it is deleted, with a warning, and the
+		agent starts from its input on a new thread."""
 		_READ.set(None)
-		if self._saver() is None:
+		saver = self._saver()
+		if saver is None:
 			return False
 		configurable = {
 			**self.config.get("configurable", {}),
@@ -386,6 +412,18 @@ class GraphRunner:
 		config = {**self.config, "configurable": configurable}
 		state = await self.graph.aget_state(config, subgraphs=True)
 		if state.created_at is None:  # no checkpoint
+			return False
+		uid = _campaign_uid()
+		if uid is not None and (state.metadata or {}).get(CAMPAIGN_KEY) != uid:
+			log.warning(
+				"the checkpointer keeps a thread for agent %s that campaign %s did "
+				"not save: deleting it, and the agent starts from its input; give "
+				"each campaign a checkpointer of its own, as KeyValueSaver on the "
+				"campaign's store",
+				agent_id,
+				getattr(_agents.campaign(), "name", None),
+			)
+			await saver.adelete_thread(agent_id)
 			return False
 		_READ.set((self, asyncio.current_task(), agent_id, state))
 		return True
@@ -535,6 +573,12 @@ class GraphRunner:
 				exc,
 				exc_info=self.delete_failures == 1,
 			)
+
+
+def _campaign_uid() -> str | None:
+	"""The uid of the campaign whose host runs the current agent, if any."""
+	uid = getattr(_agents.campaign(), "uid", None)
+	return uid if isinstance(uid, str) else None
 
 
 def _task_ids(state: StateSnapshot) -> set[str]:

@@ -509,12 +509,13 @@ async def test_a_suspension_leaves_nothing_for_the_collector(calls):
     assert left_at_end == []
 
 
-async def test_a_campaigns_host_resumes_a_graph_agent_from_its_thread(tmp_path):
-    """A campaign's host resumes a graph agent from the thread a durable
-    checkpointer kept (``saved`` is True): the tool that suspended runs again,
-    and the model is asked only for the answer. Started on the thread
-    instead, LangGraph would add the input to the suspended run's messages,
-    after a tool call with no result."""
+async def test_a_campaigns_host_deletes_a_thread_no_campaign_saved(tmp_path, caplog):
+    """A campaign's host resumes a graph agent only from a thread its
+    campaign saved: one that a run outside the campaign left, as on a
+    checkpointer that outlives it, is deleted, and the agent starts from its
+    input. Started on the thread instead, LangGraph would add the input to
+    the old run's messages, after a tool call with no result. (Resumes from
+    a campaign's own threads: ``test_campaign_graphs.py``.)"""
     from flowgentic.campaign import Campaign
     from flowgentic.langgraph import KeyValueSaver
     from flowgentic.store import FileStore
@@ -540,11 +541,14 @@ async def test_a_campaigns_host_resumes_a_graph_agent_from_its_thread(tmp_path):
 
     outputs = {}
     host = AgentHost(runner(), stagger=FAST, campaign=Campaign(store, "c"), on_done=collect_outputs(outputs))
-    report = await host.run([agent])
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await host.run([agent])
     assert report.outcomes == {"done": 1}
-    assert seen == [["human", "ai", "tool"]]
-    assert RUNS == {"submitted": 2}  # this test's task is not a runtime's: no recall
+    assert "keeps a thread for agent agent-0 that campaign c did not save" in caplog.text
+    assert seen == [["human"], ["human", "ai", "tool"]]
+    assert RUNS == {"submitted": 2}
     assert "result 2.0" in outputs["agent-0"]["messages"][-1].content
+    assert [m.type for m in outputs["agent-0"]["messages"]] == ["human", "ai", "tool", "ai"]
 
 
 def collect_outputs(outputs: dict):

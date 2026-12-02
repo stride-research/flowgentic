@@ -897,8 +897,8 @@ async def test_a_resumed_agents_turns_take_its_campaign_token(tmp_path):
     (later,) = second.tasks  # the second turn's task: the first was recalled
     token = second.campaign.token("a")
     assert token == first.campaign.token("a") and len(token) == 32
-    assert kept == f"campaign/screen/tasks/a/{token}-1/call-0"
-    assert later.info.key == f"a/{token}-2/call-1"
+    assert kept == f"campaign/screen/tasks/a/{token}.1-1/call-0"
+    assert later.info.key == f"a/{token}.2-2/call-1"
     assert second.runner._token not in later.info.key
 
 
@@ -1360,7 +1360,10 @@ async def test_an_agent_whose_state_cannot_be_saved_leaves_and_runs_again_later(
     await end(first)
     assert report.outcomes == {"left": 1} and report.agents[0].error is None
     assert "agent agent-0 leaves: could not save agent agent-0's state (OSError" in caplog.text
-    assert await first.campaign.record("agent-0") is None and first.campaign.store.keys() == []
+    # Its record holds only its model call; no state was saved.
+    record = await first.campaign.record("agent-0")
+    assert (record.status, record.model_calls, record.suspensions) == ("queued", 1, 0)
+    assert first.campaign.store.keys() == [] and first.campaign.agent_key("agent-0") in store.keys()
 
     second = await allocation(store, transport(("long_sim", {"x": 1.0})), [tool])
     report = await second.host.run(inputs(1))
@@ -1620,7 +1623,7 @@ async def test_a_second_run_of_an_agent_in_one_process_takes_its_own_token(tmp_p
     assert report.outcomes == {"done": 1}
     assert '{"y": 6.0}' in answer(outputs["a"]) and RUNS["simulate"] == 2
     first_key, second_key = (t.info.key for t in first.tasks)
-    assert first_key == f"a/{first.campaign.token('a')}-1/call-0"
+    assert first_key == f"a/{first.campaign.token('a')}.1-1/call-0"
     assert second_key.startswith(f"a/{first.runner._token}-") and second_key.endswith("-1/call-0")
 
 
@@ -1676,12 +1679,13 @@ async def suspended_twice(tmp_path, **runner_kwargs):
 
 
 async def test_rebuild_drops_older_results_once_when_another_process_resumes_the_agent(tmp_path):
-    """No KV cache outlives the wait: by default, the first model call after a
-    resume elsewhere sees the task and every reply, but only the results of
-    the calls it resumed on. The pruned history is the agent's from then on."""
-    from flowgentic.loop import DROPPED
+    """No KV cache outlives the wait: with ``prune_results``, the first model
+    call after a resume elsewhere sees the task and every reply, but only the
+    results of the calls it resumed on. The pruned history is the agent's
+    from then on."""
+    from flowgentic.loop import DROPPED, prune_results
 
-    second = await suspended_twice(tmp_path)
+    second = await suspended_twice(tmp_path, rebuild=prune_results)
     assert len(second.model.calls) == 1
     assert kept_results(second.model) == [DROPPED, '{"y": 4.0}']
     messages = second.outputs["a"].messages
@@ -1689,8 +1693,9 @@ async def test_rebuild_drops_older_results_once_when_another_process_resumes_the
     assert messages[2]["content"] == DROPPED
 
 
-async def test_rebuild_none_keeps_the_history_and_a_rebuild_runs_once_per_resume_elsewhere(tmp_path):
-    second = await suspended_twice(tmp_path, rebuild=None)
+async def test_no_rebuild_by_default_and_a_rebuild_runs_once_per_resume_elsewhere(tmp_path):
+    second = await suspended_twice(tmp_path)
+    assert second.runner.rebuild is None
     assert kept_results(second.model) == ['{"y": 2.0}', '{"y": 4.0}']
 
     seen = []
@@ -1708,7 +1713,7 @@ async def test_records_count_model_calls_over_every_process(tmp_path):
     """The record keeps the agent's model calls over all its runs and
     processes: those before its last write in a process killed after it, and
     every one made since. The result carries the count too."""
-    second = await suspended_twice(tmp_path, rebuild=None)
+    second = await suspended_twice(tmp_path)
     (record,) = await second.campaign.agents()
     # Two in the first process (one per task), one in the second (the answer).
     assert record.model_calls == 3 and second.results["a"].model_calls == 3
@@ -1751,30 +1756,63 @@ async def test_open_gives_a_campaign_a_uid_and_keeps_its_limits(tmp_path):
 
 async def test_recall_turn_matches_calls_to_kept_tasks_by_tool_and_arguments(tmp_path):
     """Each call this process does not know gets a kept task of the same tool
-    and arguments, the same call id first; each kept task answers one call."""
+    and arguments, one with the same call id first; each kept task answers
+    one call. The kept tasks of a turn are listed over every epoch."""
     from flowgentic.tools import TaskInfo
 
     campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
     await campaign.open()
     sim, other = task_tool(simulate), task_tool(broken)
 
-    def keep(call_id, x, tool=sim):
-        key = ToolRuntime.key("a", call_id, "t-1")
+    def keep(call_id, x, tool=sim, scope="t.1-1"):
+        key = ToolRuntime.key("a", call_id, scope)
         info = TaskInfo(key=key, agent_id="a", call_id=call_id, tool=tool.name, args={"x": x}, kwargs={"x": x})
         return campaign.keep_task(key, info, None, value={"y": 2 * x, "from": call_id})
 
-    await asyncio.gather(keep("k0", 1.0), keep("k1", 1.0), keep("k2", 2.0), keep("k3", 3.0, other))
+    await asyncio.gather(
+        keep("k0", 1.0),
+        keep("k1", 1.0, scope="t.2-1"),
+        keep("k2", 2.0),
+        keep("k3", 3.0, other),
+        keep("k4", 2.0, scope="t.2-2"),
+        keep("k5", 2.0, scope="tt.1-1"),  # another token's
+        keep("k6", 2.0, scope="t-1"),  # no epoch
+    )
     runtime = ToolRuntime(campaign=campaign)
+    turns = await runtime.kept_turns("a", "t")
+    assert sorted(turns) == [1, 2] and len(turns[1]) == 4 and len(turns[2]) == 1
+    # The call with id k1 comes second, and still gets k1's task.
     calls = [(sim, "n0", {"x": 1.0}), (sim, "k1", {"x": 1.0}), (sim, "n2", {"x": 1.0}), (other, "n3", {"x": 2.0}), (sim, "n4", {"x": 3.0})]
-    assert await runtime.recall_turn("a", "t-1", calls) == 2
-    assert runtime._ended[ToolRuntime.key("a", "k1", "t-1")]["from"] == "k1"  # its own first
-    assert runtime._ended[ToolRuntime.key("a", "n0", "t-1")]["from"] == "k0"
-    assert ToolRuntime.key("a", "n2", "t-1") not in runtime._ended  # no third kept
+    assert await runtime.recall_turn("a", "t.3-1", calls, turns[1]) == 2
+    assert runtime._ended[ToolRuntime.key("a", "k1", "t.3-1")]["from"] == "k1"  # its own first
+    assert runtime._ended[ToolRuntime.key("a", "n0", "t.3-1")]["from"] == "k0"
+    assert ToolRuntime.key("a", "n2", "t.3-1") not in runtime._ended  # no third kept
     assert runtime.stats()["recalled"] == 2
     # Another turn's kept tasks never answer this one's calls.
-    assert await runtime.recall_turn("a", "t-2", [(sim, "m", {"x": 2.0})]) == 0
+    assert await runtime.recall_turn("a", "t.3-3", [(sim, "m", {"x": 2.0})], turns.get(3, [])) == 0
+    # Given no keys, it lists those under its own scope.
+    assert await runtime.recall_turn("a", "t.1-1", [(sim, "m", {"x": 2.0})]) == 1
+    assert runtime._ended[ToolRuntime.key("a", "m", "t.1-1")]["from"] == "k2"
+
+
+async def test_recall_turn_matches_by_call_id_before_order(tmp_path):
+    """A call whose id a kept task had gets that task, though another call
+    with the same tool and arguments comes first."""
+    from flowgentic.tools import TaskInfo
+
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
+    await campaign.open()
+    sim = task_tool(simulate)
+    for call_id in ("k0", "k1"):
+        key = ToolRuntime.key("a", call_id, "t.1-1")
+        info = TaskInfo(key=key, agent_id="a", call_id=call_id, tool=sim.name, args={"x": 1.0}, kwargs={})
+        await campaign.keep_task(key, info, None, value={"from": call_id})
+    runtime = ToolRuntime(campaign=campaign)
     turns = await runtime.kept_turns("a", "t")
-    assert sorted(turns) == [1] and len(turns[1]) == 4
+    calls = [(sim, "n0", {"x": 1.0}), (sim, "k0", {"x": 1.0})]
+    assert await runtime.recall_turn("a", "t.2-1", calls, turns[1]) == 2
+    assert runtime._ended[ToolRuntime.key("a", "k0", "t.2-1")]["from"] == "k0"
+    assert runtime._ended[ToolRuntime.key("a", "n0", "t.2-1")]["from"] == "k1"
 
 
 async def test_recall_turn_logs_an_outcome_it_cannot_read_and_the_call_runs(tmp_path, caplog):
@@ -1796,3 +1834,214 @@ async def test_recall_turn_logs_an_outcome_it_cannot_read_and_the_call_runs(tmp_
     with caplog.at_level("WARNING", logger="flowgentic.tools"):
         assert await runtime.recall_turn("a", "t-1", [(tool, "n0", {"x": 1.0})]) == 0
     assert "could not read task a/t-1/k0's outcome" in caplog.text
+
+
+# --- one key, one call ----------------------------------------------------------------
+
+
+def measure_x(x: float) -> dict:
+    """A measurement that does not suspend its agent, counted by argument."""
+    count(f"measure {x}")
+    return {"m": x}
+
+
+def numbered(*turns):
+    """A model server that numbers each reply's calls call-0, call-1, ..., as
+    some do: turn ``i`` makes the calls ``turns[i]``; then it answers with
+    the tools' results."""
+
+    def script(messages):
+        done = sum(1 for m in messages if m["role"] == "assistant")
+        if done < len(turns):
+            return reply(calls=[(f"call-{i}", n, a) for i, (n, a) in enumerate(turns[done])])
+        return reply(" | ".join(str(m["content"]) for m in tool_results(messages)))
+
+    return script
+
+
+async def test_a_call_id_numbered_again_never_names_two_tasks(tmp_path):
+    """A server that numbers its calls gives a remade turn's other call the id
+    of the first process's call. Each process keys its turns by its epoch: the
+    two tasks have two keys and two uids, the first one's outcome stays kept,
+    and a third process finds it rather than run it again."""
+    tool = task_tool(measure_x, name="measure")
+    one = [[("measure", {"x": 1.0})]]
+    first = await allocation(FileStore(tmp_path, fsync=False), PauseAt(numbered(*one), 1), [tool])
+    await leave_in_a_model_call(first, [Agent("a", "go")])
+    token = first.campaign.token("a")
+    kept_key = f"a/{token}.1-1/call-0"
+    assert RUNS == {"measure 1.0": 1}
+
+    two = [[("measure", {"x": 2.0}), ("measure", {"x": 1.0})]]
+    second = await allocation(FileStore(tmp_path, fsync=False), PauseAt(numbered(*two), 2), [tool])
+    await leave_in_a_model_call(second, [Agent("a", "go")])
+    assert RUNS == {"measure 1.0": 1, "measure 2.0": 1} and second.runtime.stats()["recalled"] == 1
+    (ran,) = second.tasks
+    assert ran.info.key == f"a/{token}.2-1/call-0" and ran.uid != first.tasks[0].uid
+    assert (await second.campaign.task_outcome(kept_key)).args == {"x": 1.0}
+
+    third = await allocation(FileStore(tmp_path, fsync=False), ScriptedTransport(numbered(*two)), [tool])
+    report = await third.host.run([Agent("a", "go")])
+    await third.session.close()
+    assert report.outcomes == {"done": 1} and third.tasks == []
+    assert RUNS == {"measure 1.0": 1, "measure 2.0": 1} and third.runtime.stats()["recalled"] == 2
+
+
+async def test_a_new_runner_in_one_process_never_takes_the_first_runs_token(tmp_path):
+    """The campaign gives an agent's token to one run per process: a new
+    runner on the same runtime, after the agent left the first, keys its
+    turns by a token of its own, and its call with other arguments runs."""
+    tool = task_tool(simulate)
+    first = await allocation(FileStore(tmp_path, fsync=False), Paused(("simulate", {"x": 1.0})), [tool])
+    await first.host.start()
+    first.host.submit(Agent("a", "go"))
+    await until(lambda: first.model.waiting == 1)
+    await first.host.stop(leave=True)
+    first.model.answer.set()
+    runner = LoopRunner(ScriptedTransport(dict_calls_then_answer(("simulate", {"x": 3.0}))), [tool], runtime=first.runtime, store=first.campaign.store)
+    outputs = {}
+    host = AgentHost(runner, stagger=FAST, campaign=first.campaign, on_done=collect(outputs))
+    report = await host.run([Agent("a", "go")])
+    await first.session.close()
+    assert report.outcomes == {"done": 1}
+    assert '{"y": 6.0}' in answer(outputs["a"]) and RUNS["simulate"] == 2
+    assert first.tasks[1].info.key.startswith(f"a/{runner._token}-")
+
+
+@pytest.mark.parametrize("campaign_first", [True, False], ids=["campaign first", "other first"])
+async def test_an_agent_its_host_does_not_record_never_takes_the_campaigns_token(tmp_path, campaign_first):
+    """A host without the campaign, whose runner shares the runtime, keys its
+    agents' turns by its runner's token: its agent ``a`` never meets the
+    campaign's agent ``a``, and leaves it the campaign's token."""
+    tool = task_tool(simulate)
+    first = await allocation(FileStore(tmp_path, fsync=False), transport(("simulate", {"x": 1.0})), [tool])
+    await first.campaign.open()  # as with limits, before either host starts
+    other = LoopRunner(transport(("simulate", {"x": 5.0})), [tool], runtime=first.runtime)
+    outputs = {}
+    runs = [first.host.run([Agent("a", "go")]), AgentHost(other, stagger=FAST, on_done=collect(outputs)).run([Agent("a", "go")])]
+    for run in runs if campaign_first else runs[::-1]:
+        assert (await run).outcomes == {"done": 1}
+    await first.session.close()
+    assert '{"y": 10.0}' in answer(outputs["a"]) and '{"y": 2.0}' in answer(first.outputs["a"])
+    keys = {t.info.args["x"]: t.info.key for t in first.tasks}
+    assert keys[1.0] == f"a/{first.campaign.token('a')}.1-1/call-0"
+    assert keys[5.0].startswith(f"a/{other._token}-")
+
+
+async def test_a_host_warns_when_its_runtime_has_another_campaign_object(tmp_path, caplog):
+    store = FileStore(tmp_path, fsync=False)
+    runtime = ToolRuntime(campaign=Campaign(store, "c"))
+    runner = LoopRunner(transport(), [], runtime=runtime)
+    with caplog.at_level("WARNING", logger="flowgentic.host"):
+        await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run([Agent("a", "go")])
+    assert "the runner's ToolRuntime has a Campaign object other than the host's" in caplog.text
+
+
+async def test_a_saved_agent_run_again_on_the_same_runner_takes_a_token_of_its_own(tmp_path):
+    """An agent that suspended, left, and is resubmitted in the same process,
+    on the same runner, resumes from its state; the turns after its pending
+    call take a token of this run's, so a later call that reuses a call id
+    and turn never gets the first run's outcome."""
+    knob = {"x": 2.0, "pause": True}
+    gate = threading.Event()
+
+    class Model(ScriptedTransport):
+        waiting = 0
+
+        async def complete(self, messages, tools=None, **kwargs):
+            done = sum(1 for m in messages if m["role"] == "assistant")
+            if done == 2 and knob["pause"]:
+                self.waiting = 1
+                while not gate.is_set():
+                    await asyncio.sleep(0.01)
+            return await super().complete(messages, tools, **kwargs)
+
+    def script(messages):
+        done = sum(1 for m in messages if m["role"] == "assistant")
+        if done == 0:
+            return reply(calls=[("call-0", "simulate", {"x": 1.0})])
+        if done == 1:
+            return reply(calls=[("call-0", "measure", {"x": knob["x"]})])
+        return reply(" | ".join(str(m["content"]) for m in tool_results(messages)))
+
+    model = Model(script)
+    tools = [task_tool(simulate, suspend=True), task_tool(measure_x, name="measure")]
+    first = await allocation(FileStore(tmp_path, fsync=False), model, tools)
+    await first.host.start()
+    first.host.submit(Agent("a", "go"))
+    await until(lambda: model.waiting == 1)
+    await first.host.stop(leave=True)
+    knob.update(x=7.0, pause=False)
+    gate.set()
+    outputs = {}
+    host = AgentHost(first.runner, stagger=FAST, campaign=first.campaign, on_done=collect(outputs))
+    await host.run([Agent("a", "go")])
+    await first.session.close()
+    assert '"m": 7.0' in answer(outputs["a"])
+    assert RUNS == {"simulate": 1, "measure 2.0": 1, "measure 7.0": 1}
+
+
+async def test_a_leave_records_the_model_calls_since_the_last_suspension(tmp_path):
+    """A leave is not a kill: the host writes the agent's model calls, and its
+    status, waits and suspensions stay as its last write left them."""
+    tool = task_tool(simulate, suspend=True)
+    first = await allocation(FileStore(tmp_path, fsync=False), Paused(("simulate", {"x": 1.0})), [tool])
+    await first.host.start()
+    future = first.host.submit(Agent("a", "go"))
+    await until(lambda: first.model.waiting == 1)
+    await first.host.stop(leave=True)
+    first.model.answer.set()
+    await end(first)
+    left, _ = await future
+    record = await first.campaign.record("a")
+    assert left.status == "left" and left.model_calls == 2
+    assert (record.status, record.model_calls, record.suspensions) == ("suspended", 2, 1)
+    assert len(record.waits) == 1
+
+
+async def test_left_keeps_an_end_and_makes_a_record_queued(tmp_path):
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
+    await campaign.open()
+    await campaign.ended(Agent("a", "go"), AgentResult("a", status="done", model_calls=4), "out")
+    await campaign.left(Agent("a", "go"), 9)
+    assert (await campaign.record("a")).model_calls == 4
+    await campaign.left(Agent("b", "in"), 3)
+    record = await campaign.record("b")
+    assert (record.status, record.input, record.model_calls) == ("queued", "in", 3)
+
+
+async def test_an_agent_cancelled_unrun_keeps_its_recorded_model_calls(tmp_path):
+    """An agent cancelled as it waits for a slot did not run here: its record
+    keeps the model calls of its earlier processes."""
+    store = FileStore(tmp_path, fsync=False)
+    earlier = Campaign(store, "screen")
+    await earlier.open()
+    await earlier.left(Agent("agent-1", "go"), 3)
+    SLOW["on"] = True
+    first = await allocation(store, transport(("long_sim", {"x": 1.0})), [task_tool(long_sim, suspend=True)], max_live_agents=1)
+    await first.host.start()
+    first.host.submit(Agent("agent-0", "go"))
+    waiting = first.host.submit(Agent("agent-1", None))
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 1)
+    waiting.cancel()
+    await first.host.stop(leave=True)
+    await end(first)
+    record = await first.campaign.record("agent-1")
+    assert (record.status, record.model_calls) == ("cancelled", 3)
+
+
+async def test_a_remade_call_with_arguments_its_schema_refuses_runs_no_task(tmp_path):
+    """A remade turn's call whose arguments the tool's schema refuses gets the
+    error, as any such call does, and is not matched to a kept task; the
+    turn's other calls still find theirs."""
+    tool = task_tool(measure_x, name="measure")
+    turn = [("measure", {"x": 1.0})]
+    first = await allocation(FileStore(tmp_path, fsync=False), PauseAt(new_ids(turn), 1), [tool])
+    await leave_in_a_model_call(first, [Agent("a", "go")])
+    remade = [("measure", {"x": "not a number"}), ("measure", {"x": 1.0})]
+    second = await allocation(FileStore(tmp_path, fsync=False), ScriptedTransport(new_ids(remade)), [tool])
+    report = await second.host.run([Agent("a", "go")])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.tasks == []
+    assert RUNS == {"measure 1.0": 1} and second.runtime.stats()["recalled"] == 1
+    assert "Error" in answer(second.outputs["a"])

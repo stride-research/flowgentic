@@ -15,8 +15,11 @@ from types import SimpleNamespace
 import pytest
 from _basics import FAST, RUNS, count, thread_session, until
 from _support import Scripted, calls_then_answer, react_graph
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
 
 from flowgentic.campaign import Campaign
@@ -61,6 +64,7 @@ def note(text: str) -> str:
 @tool
 def ask_a_human(question: str) -> str:
     """Ask a human."""
+    count("ask")
     return interrupt({"question": question})
 
 
@@ -82,10 +86,10 @@ async def end(allocation) -> None:
         GONE.clear()
 
 
-async def allocation(store, script, tools=(), inline=(), name="g", model=Scripted, **runner_kwargs):
-    """One batch job's Flowgentic: a graph whose checkpointer keeps its
-    threads in the campaign's store. ``seen`` has the kinds of the messages
-    of each model call."""
+async def allocation(store, script, tools=(), inline=(), name="g", model=Scripted, build=react_graph, saver=None, **runner_kwargs):
+    """One batch job's Flowgentic: a graph (``build``) whose checkpointer
+    keeps its threads in the campaign's store, unless ``saver`` is given.
+    ``seen`` has the kinds of the messages of each model call."""
     campaign = Campaign(store, name)
     session = await thread_session()
     runtime = ToolRuntime(session, campaign=campaign)
@@ -98,7 +102,7 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
         return script(messages)
 
     bound = [*bind_tools(runtime, tools), *inline]
-    graph = react_graph(model(script=scripted), bound, KeyValueSaver(campaign.store))
+    graph = build(model(script=scripted), bound, saver or KeyValueSaver(campaign.store))
     runner = GraphRunner(graph, **runner_kwargs)
     outputs, results = {}, {}
 
@@ -274,6 +278,7 @@ async def test_a_thread_stopped_on_a_question_ends_its_agent_interrupted_without
     await second.session.close()
     assert report.outcomes == {"interrupted": 1} and second.seen == []
     assert report.agents[0].interrupts[0].value == {"question": "go on?"}
+    assert RUNS == {"ask": 1}  # the tool that asked does not run again
 
 
 async def test_a_campaign_deletes_a_finished_thread_after_its_end_record(tmp_path):
@@ -358,3 +363,149 @@ async def test_graph_agents_of_a_process_killed_while_they_wait_resume_in_anothe
     assert all("noted hi" in last(out) for out in second.outputs.values())
     assert [r.status for r in await second.campaign.agents()] == ["done"] * n
 
+
+
+# --- other shapes of graph, other checkpointers ---------------------------------------
+
+
+def in_a_subgraph(model, tools, saver):
+    """A graph whose one node is the agent's graph, as a subgraph."""
+    graph = StateGraph(MessagesState)
+    graph.add_node("inner", react_graph(model, tools, None))
+    graph.add_edge(START, "inner")
+    return graph.compile(checkpointer=saver)
+
+
+def with_a_tool_node(model, tools, saver):
+    """LangGraph's own ReAct shape: a reply's calls all in one ``ToolNode``
+    task."""
+
+    async def call_model(state: MessagesState):
+        return {"messages": [await model.ainvoke(state["messages"])]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("model", call_model)
+    graph.add_node("tools", ToolNode(tools, handle_tool_errors=True))
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", tools_condition)
+    graph.add_edge("tools", "model")
+    return graph.compile(checkpointer=saver)
+
+
+async def left_while_it_waits(tmp_path, build, task_ends_after_leave):
+    """An agent left while ``long_sim`` runs; then the next allocation. With
+    ``task_ends_after_leave`` the task ends after the leave, and the
+    campaign keeps its outcome."""
+    store = FileStore(tmp_path, fsync=False)
+    SLOW["on"] = True
+    first = await allocation(store, calls_then_answer(*CALLS), TOOLS, build=build)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    await first.host.stop(leave=True)
+    if task_ends_after_leave:
+        SLOW["on"] = False
+        await until(lambda: any(t.info.tool == "long_sim" for t in first.tasks))
+        await first.campaign.flush()
+        await first.session.close()
+    else:
+        await end(first)
+    SLOW["on"] = False
+    second = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*CALLS), TOOLS, build=build)
+    report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    return first, second
+
+
+@pytest.mark.parametrize("ends", [False, True], ids=["cut off", "ended after the leave"])
+async def test_a_task_in_a_subgraph_runs_again_under_its_uid_or_is_found(tmp_path, ends):
+    """A subgraph's task tools are found again in the parent's thread: one cut
+    off with its allocation runs again under the same uid, and one that ended
+    is found, not run again."""
+    first, second = await left_while_it_waits(tmp_path, in_a_subgraph, ends)
+    uids = lambda tasks: {t.uid for t in tasks if t.info.tool == "long_sim"}  # noqa: E731
+    if ends:
+        assert second.runtime.stats()["recalled"] == 1 and second.tasks == []
+        assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
+    else:
+        assert uids(second.tasks) == uids(first.tasks) and len(uids(first.tasks)) == 1
+        assert RUNS["note"] == 1 and RUNS["long_sim"] == 2
+
+
+async def test_a_tool_node_that_resumes_runs_no_ended_call_again(tmp_path):
+    """With all of a reply's calls in one ``ToolNode`` task, the task runs
+    again from the thread; the call that ended before is found in the
+    campaign, and only the one cut off runs again."""
+    first, second = await left_while_it_waits(tmp_path, with_a_tool_node, False)
+    assert RUNS["note"] == 1 and RUNS["long_sim"] == 2
+
+
+async def test_a_thread_another_campaign_saved_is_deleted_and_the_agent_runs(tmp_path, caplog):
+    """Two campaigns on one checkpointer, as an ``InMemorySaver`` shared in a
+    process: the second campaign's agent ``a`` does not take the first's
+    thread, nor its output; it runs from its input."""
+    saver = InMemorySaver()
+    script = calls_then_answer(*CALLS)
+    first = await allocation(FileStore(tmp_path / "1", fsync=False), script, TOOLS, name="one", saver=saver)
+    await first.host.run([go()])
+    await first.session.close()
+    second = await allocation(FileStore(tmp_path / "2", fsync=False), script, TOOLS, name="two", saver=saver)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([Agent("a", {"messages": [HumanMessage("another task")]})])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    assert "keeps a thread for agent a that campaign two did not save" in caplog.text
+    assert second.seen[0] == ["human"] and second.outputs["a"]["messages"][0].content == "another task"
+    assert RUNS["long_sim"] == 2 and RUNS["note"] == 2
+
+
+class Frozen(FileStore):
+    """A store whose puts of a thread's checkpoints stop landing once
+    ``frozen`` is set: the process is killed then."""
+
+    frozen = threading.Event()
+
+    def put(self, key, value):
+        if self.frozen.is_set() and "/state/" in key:
+            return
+        super().put(key, value)
+
+
+@pytest.mark.parametrize(("durability", "notes"), [("exit", 2), ("sync", 1)])
+async def test_a_kill_runs_again_the_tasks_after_the_last_saved_step(tmp_path, durability, notes):
+    """Killed in the model call after a step that ran a task that does not
+    suspend: with ``exit`` the thread was last saved at the suspension
+    before, so the next process makes that step again, with new task ids,
+    and its task runs again; with ``sync`` each step was saved, and it does
+    not."""
+    Frozen.frozen.clear()
+    gate = threading.Event()
+
+    def turns(messages):
+        made = sum(1 for m in messages if m.type == "ai")
+        if made < len(CALLS):
+            name, args = CALLS[made]
+            return AIMessage("", tool_calls=[{"name": name, "args": args, "id": f"call-{made}"}])
+        return AIMessage(" | ".join(str(m.content) for m in messages if m.type == "tool"))
+
+    def script(messages):
+        if sum(1 for m in messages if m.type == "ai") == 2 and not gate.is_set():
+            Frozen.frozen.set()  # killed here
+            gate.wait(5)
+        return turns(messages)
+
+    first = await allocation(Frozen(tmp_path, fsync=False), script, TOOLS, durability=durability)
+    await first.host.start()
+    first.host.submit(go())
+    await until(Frozen.frozen.is_set)
+    await first.campaign.flush()
+    await first.host.stop(leave=True)
+    gate.set()
+    await end(first)
+    Frozen.frozen.clear()
+    second = await allocation(FileStore(tmp_path, fsync=False), turns, TOOLS, durability=durability)
+    report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    assert RUNS["note"] == notes and RUNS["long_sim"] == 1

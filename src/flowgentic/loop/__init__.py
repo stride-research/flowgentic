@@ -49,22 +49,27 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   with a durable store, as a campaign's (``flowgentic.campaign``), so does an
   agent whose process is killed.
 - **Resuming elsewhere.** A runner resumes an agent another runner saved, in
-  this process or one that has ended: ``rebuild`` first prunes its messages,
-  once; then its pending calls are made again under their saved keys, after
-  the runtime recalls those whose tasks ended (``ToolRuntime.recall``); and
-  the turns after them take a token of this run's.
-- **Ids across processes.** In a campaign (a runtime with ``campaign``), an
-  agent's turns are keyed by the campaign's token for the agent
-  (``Campaign.token``), the same in every process, rather than by a token of
-  the runner's. An agent that starts again from its input in a later
-  process, or resumes from an earlier state than the process before reached,
-  makes its model calls again under the same turns: each reply's task calls
-  find the tasks the same turn ran before, by tool and arguments
+  this process or one that has ended: ``rebuild``, if given, first rebuilds
+  its messages, once; then its pending calls are made again under their
+  saved keys, after the runtime recalls those whose tasks ended
+  (``ToolRuntime.recall``); and the turns after them take a token of this
+  run's.
+- **Ids across processes.** An agent whose host records it in a campaign,
+  on the runtime's own ``Campaign`` object, has its turns keyed by the
+  campaign's token for the agent and the process's epoch
+  (``Campaign.take_token``), rather than by a token of the runner's. An agent
+  that starts again from its input in a later process, or resumes from an
+  earlier state than the process before reached, makes its model calls again
+  under the same turn numbers: each reply's task calls find the tasks the
+  same turn ran in any earlier process, by tool and arguments
   (``ToolRuntime.recall_turn``), whatever ids the model server gives the
-  calls this time, and run only those it does not find. The runner lists the
-  agent's kept tasks once per run, from the campaign's second process on. A
-  second run of an agent id in one process, as one resubmitted after it left
-  a host, takes a token of its own: its calls never meet the first run's.
+  calls this time, and run only those it does not find. The epoch keeps a
+  key from naming two calls of different processes, as one server's call
+  ids, numbered per reply, would. The runner lists the agent's kept tasks
+  once per run, from the campaign's second process on. A second run of an
+  agent id in one process, as one resubmitted after it left a host, takes a
+  token of its own, as does a conversation's turn: its calls never meet
+  another run's, and find nothing kept.
 - **Repeat safety.** A task or MCP call is keyed by the agent, the turn (the
   number of the model call that made it) and the call's id. On resume the
   suspended task is found again, not run again; a later turn that reuses a call
@@ -94,13 +99,15 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   holds. It must keep each tool call with its result.
 - **Rebuilding.** ``rebuild(messages)``, a function or a coroutine function,
   is called once when the runner resumes an agent from a state another
-  runner saved, as in an earlier process: no KV cache survives the wait, so
-  the first model call pays its whole prompt again. What it returns is the
-  agent's history from then on. It must keep each tool call with its result,
-  and the last reply's calls, which the agent resumes on. The default,
-  ``prune_results``, keeps the task, every reply and the last reply's
-  results, and drops the content of older tool results; ``rebuild=None``
-  keeps the history whole.
+  runner saved, in an earlier process or in this one: after a wait across
+  processes no KV cache survives, so the first model call pays its whole
+  prompt again. What it returns is the agent's history from then on: what
+  the model sees, what a suspension saves, what the output holds. It must
+  keep each tool call with its result, and the last reply's calls, which the
+  agent resumes on. None by default: the history stays whole.
+  ``prune_results`` keeps the task, every reply and the last reply's
+  results, and drops the content of older tool results; a tool the model
+  calls again for a dropped result runs again, under its new turn.
 - **Each call's arguments.** ``model_kwargs`` is a dict that goes with every
   model call, or a function, or a coroutine function, of the agent's id and
   its messages that returns one call's: as a thinking budget for an agent's
@@ -211,14 +218,14 @@ Trim = Callable[[list[dict]], Sequence[dict] | Awaitable[Sequence[dict]]]
 Rebuild = Trim
 
 DROPPED = (
-	"[This result was dropped when the agent resumed in a new process. Call the "
-	"tool again if you need it.]"
+	"[This result was left out when the agent resumed in a new process; your "
+	"replies after it used it.]"
 )
 """What ``prune_results`` leaves of an older tool result."""
 
 
 def prune_results(messages: list[dict]) -> list[dict]:
-	"""``LoopRunner``'s default ``rebuild``: ``messages`` with the content of
+	"""A ``rebuild`` for ``LoopRunner``: ``messages`` with the content of
 	each tool result before the last model reply replaced by ``DROPPED``. The
 	task, every reply, and the results of the last reply's calls, which the
 	agent resumes on, are kept whole, and each tool call keeps a result."""
@@ -234,7 +241,6 @@ def prune_results(messages: list[dict]) -> list[dict]:
 	]
 
 
-_DEFAULT_REBUILD: Any = object()
 Inbox = Callable[[str], Sequence[Any] | Awaitable[Sequence[Any]]]
 ModelKwargs = Callable[
 	[str, list[dict]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]
@@ -364,7 +370,7 @@ class LoopRunner:
 		response_format: type[BaseModel] | None = None,
 		max_model_calls: int = 25,
 		trim: Trim | None = None,
-		rebuild: Rebuild | None = _DEFAULT_REBUILD,
+		rebuild: Rebuild | None = None,
 		model_kwargs: Mapping[str, Any] | ModelKwargs | None = None,
 		key_prefix: str = "loop/",
 		store_threads: int = 8,
@@ -393,9 +399,7 @@ class LoopRunner:
 		self.response_format = response_format
 		self.max_model_calls = max_model_calls
 		self.trim = trim
-		self.rebuild: Rebuild | None = (
-			prune_results if rebuild is _DEFAULT_REBUILD else rebuild
-		)
+		self.rebuild = rebuild
 		self.inbox = inbox
 		self.model_kwargs: dict | ModelKwargs = (
 			model_kwargs
@@ -413,9 +417,6 @@ class LoopRunner:
 		# whose agents may share ids too.
 		self._token = uuid.uuid4().hex
 		self._runs = itertools.count()
-		# The agents whose turns took their campaign's token in this runner: a
-		# second run of one, in this process, takes a token of its own.
-		self._stable: set[str] = set()
 		self._system = (
 			None
 			if system_prompt is None
@@ -511,15 +512,14 @@ class LoopRunner:
 		return await self._run(agent.id, messages, 0, token, replay=stable)
 
 	def _stable_token(self, agent_id: str) -> str | None:
-		"""The campaign's token for the agent, for its turns in this run, if
-		the runtime keeps a campaign and no earlier run of the agent in this
-		runner took it."""
-		campaign = getattr(self.runtime, "campaign", None)
-		token = None if campaign is None else campaign.token(agent_id)
-		if token is None or agent_id in self._stable:
+		"""The campaign's token for the agent's turns in this run
+		(``Campaign.take_token``): only if its host records it in the campaign
+		the runtime keeps, and no earlier run of the agent in this process
+		took it."""
+		campaign = _agents.campaign()
+		if campaign is None or campaign is not getattr(self.runtime, "campaign", None):
 			return None
-		self._stable.add(agent_id)
-		return token
+		return campaign.take_token(agent_id)
 
 	async def _turn(self, agent_id: str, turn: Turn) -> Step:
 		"""One message of a conversation: its state read back, the message
@@ -793,10 +793,11 @@ class LoopRunner:
 		"""Run the agent from its messages. ``turn``: a conversation's, whose
 		state is put as the run ends (``_keep``). ``fresh``: for a new run of
 		a saved state, the token of the turns after its pending calls.
-		``other``: another runner saved the state: ``rebuild`` prunes it, and
+		``other``: another runner saved the state: ``rebuild`` rebuilds it, and
 		the runtime recalls its pending calls (``ToolRuntime.recall``).
-		``replay``: the campaign's token for the agent, which its turns take:
-		its model calls find the tasks the same turns ran before."""
+		``replay``: the campaign's token for the agent and this process's
+		epoch, which its turns take: its model calls find the tasks the same
+		turns ran in earlier processes."""
 		try:
 			if other:
 				if self.rebuild is not None:
@@ -806,7 +807,12 @@ class LoopRunner:
 			if replay is not None:
 				campaign = getattr(self.runtime, "campaign", None)
 				if campaign is not None and campaign.epoch > 1:
-					kept = await self.runtime.kept_turns(agent_id, replay) or None
+					kept = (
+						await self.runtime.kept_turns(
+							agent_id, replay.rsplit(".", 1)[0]
+						)
+						or None
+					)
 			step = await self._loop(
 				agent_id, messages, calls, token, tasks or {}, fresh, kept
 			)

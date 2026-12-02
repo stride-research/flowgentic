@@ -190,26 +190,34 @@ agent sooner than 0.7.1 did.
   under the same keys, and have the runtime recall what the campaign kept of
   their tasks: one that ended is not run again, and its tool returns without
   suspending. A thread whose run finished, or stopped on another interrupt,
-  ends its agent so without running. With `delete_finished`, a campaign's
-  thread goes once the host has recorded the agent's end.
+  ends its agent so without running. Each checkpoint names its campaign
+  (`CAMPAIGN_KEY` in its metadata): a thread another campaign saved is
+  deleted with a warning, and the agent starts from its input. With
+  `delete_finished`, a campaign's thread goes once the host has recorded the
+  agent's end.
 - **Ids that outlive the process.** `Campaign.open()` gives a campaign a uid,
-  and `Campaign.token(agent_id)` the token the agent loop keys the agent's
-  turns by in a campaign, the same in every process. A model call made again
-  in a later process, as by an agent restarted from its input, or resumed
-  from an earlier state than the process before reached, finds the tasks the
-  same turn ran before, matched by tool and arguments, whatever ids the
-  model server gives the calls this time (`ToolRuntime.recall_turn`,
-  `ToolRuntime.kept_turns`, `Campaign.task_keys`). A second run of an agent
-  id in one process keys its turns by a token of its own.
+  and `Campaign.token(agent_id)` a token for the agent, the same in every
+  process. The agent loop keys the turns of an agent its host records in the
+  campaign by that token and the process's epoch (`Campaign.take_token`):
+  a model call made again in a later process, as by an agent restarted from
+  its input, or resumed from an earlier state than the process before
+  reached, finds the tasks the same turn ran in earlier processes, matched
+  by tool and arguments, whatever ids the model server gives the calls this
+  time (`ToolRuntime.recall_turn`, `ToolRuntime.kept_turns`,
+  `Campaign.task_keys`); a key never names two calls. A second run of an
+  agent id in one process, and a conversation's turn, key their turns by a
+  token of their own. The host warns when its campaign and its runtime's
+  are two objects.
 - **`LoopRunner(rebuild=...)`**: called once when the runner resumes an agent
   from a state another runner saved, as in an earlier process, to rebuild
-  the history the first model call pays for in full. The default,
-  `prune_results`, drops the content of tool results older than the last
-  reply's (`DROPPED`); `rebuild=None` keeps the history whole.
+  the history the first model call pays for in full; none by default.
+  `prune_results` drops the content of tool results older than the last
+  reply's (`DROPPED`).
 - **Model calls in the record.** `AgentRecord.model_calls` and
   `AgentResult.model_calls` count an agent's model requests, one per
   `MODEL_REQUEST` its runner reports (the agent loop and a fleet do): in a
-  campaign over every run and process, written with each record.
+  campaign over every run and process, written with each record, and when
+  the agent leaves its process (`Campaign.left`).
   `Campaign.open(limits=...)` keeps the campaign's limits in its meta, such
   as a bound on each agent's model calls, for what steers it to check.
 - **`StateNotSaved`** (`flowgentic.host`): in a campaign, `LoopRunner` raises
@@ -229,9 +237,10 @@ agent sooner than 0.7.1 did.
   reach.
 - `LoopRunner.resume` of an agent another runner saved, or a new run of an
   agent this runner saved, gives the turns after its pending calls a token
-  of this run's (in a campaign, the agent's own), so their task keys never
-  meet those of turns an earlier run in the process made after it saved the
-  agent. The state a suspension saves names the runner that saved it.
+  of this run's (in a campaign, the agent's own with the epoch), so their
+  task keys never meet those of turns an earlier run in the process made
+  after it saved the agent. The state a suspension saves names the runner
+  that saved it.
 - `MemoryStore.keys()` returns its keys sorted, not in the order they were
   put, and takes a prefix, as `FileStore.keys()` does.
 

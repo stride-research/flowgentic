@@ -244,6 +244,7 @@ class _Agent:
 		"conversation",
 		"leaving",
 		"durable",
+		"campaign",
 		"model_calls",
 	)
 
@@ -264,8 +265,9 @@ class _Agent:
 		self.at_end: list[Callable[[], None]] = []
 		# Its host stops it to resume elsewhere: not a cancel (``leaving``).
 		self.leaving = False
-		# Its host records its end in a campaign (``durable``).
+		# Its host records its end in a campaign (``durable``), this one.
 		self.durable = False
+		self.campaign: object | None = None
 		# The model requests its runner reported: one per MODEL_REQUEST opened.
 		self.model_calls = 0
 
@@ -327,6 +329,13 @@ def durable() -> bool:
 	killed would find neither the state nor the end."""
 	agent = _current.get()
 	return agent is not None and agent.durable
+
+
+def campaign() -> object | None:
+	"""The campaign whose host runs the current agent and records it
+	(``flowgentic.campaign.Campaign``); ``None`` outside such an agent."""
+	agent = _current.get()
+	return None if agent is None else agent.campaign
 
 
 def agent_of(host: object) -> _Agent | None:

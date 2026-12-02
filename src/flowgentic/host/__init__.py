@@ -748,6 +748,14 @@ class AgentHost:
 	async def _open_campaign(self) -> None:
 		if self.campaign is not None and not self.campaign.opened:
 			await self.campaign.open()
+		kept = getattr(getattr(self.runner, "runtime", None), "campaign", None)
+		if self.campaign is not None and kept is not None and kept is not self.campaign:
+			log.warning(
+				"the runner's ToolRuntime has a Campaign object other than the "
+				"host's: give both the same one, so that the runtime keeps tasks "
+				"under the epoch the host opened, and the agents' calls are keyed "
+				"by the campaign's tokens"
+			)
 
 	async def __aenter__(self) -> AgentHost:
 		"""``start`` the host."""
@@ -1380,6 +1388,7 @@ class AgentHost:
 		if self._leaves(s, _by_caller(s.tasks.get(asyncio.current_task()))):
 			handle.leaving = True
 		handle.durable = self.campaign is not None
+		handle.campaign = self.campaign
 		states = self.states
 		result.t_start = time.time()
 		states.enter(agent.id, AgentState.WORKING)
@@ -1500,6 +1509,12 @@ class AgentHost:
 				if result.status != "left":
 					await self._note(
 						campaign.ended(agent, result, output), agent, ended=True
+					)
+				elif result.model_calls > calls:
+					# Not ended: its model calls in this process count all the
+					# same, toward a bound over all its runs.
+					await self._note(
+						campaign.left(agent, result.model_calls), agent, ended=True
 					)
 		finally:
 			if campaign is not None:

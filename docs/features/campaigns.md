@@ -66,7 +66,23 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. An agent that left in the middle of a step goes
 on from the last step it finished. A thread whose run finished, or stopped
 on another interrupt, ends its agent as it did, without running: the
-process before ended it, but its record lost the end.
+process before ended it, but its record lost the end. One whose run failed
+runs its failed step again.
+
+Each checkpoint names the campaign that saved it, in its metadata
+(`CAMPAIGN_KEY`). A thread another campaign saved, as on a checkpointer two
+campaigns share, or one that keeps finished threads, is deleted with a
+warning, and the agent starts from its input. Give each campaign a
+checkpointer of its own: `KeyValueSaver(campaign.store)`.
+
+The model calls since the last checkpoint are made again, and so are the
+tasks of the steps after it: made again from an earlier checkpoint, a step
+gives its tasks new ids. With `durability="exit"`, `GraphRunner`'s default,
+a run saves its thread only when it stops, as at a suspension or a leave. A
+process killed in a run that resumed after a suspension goes back to that
+suspension, and the tasks of its later steps run again. Give the runner
+`durability="sync"` (or `"async"`), which saves each step, when tasks that do
+not suspend are costly.
 
 With `delete_finished=True`, a finished agent's thread goes once the host
 has recorded its end.
@@ -74,34 +90,45 @@ has recorded its end.
 ## Ids across processes
 
 The agent loop keys each task call by the agent, its turn (the number of the
-model call that made it) and the call's id. In a campaign, the turn is
-named by the agent's token in the campaign (`Campaign.token`), derived from
-the campaign's uid and the agent's id: the same in every process. So when a
+model call that made it) and the call's id. In a campaign, a turn is named
+by the agent's token in the campaign (`Campaign.token`), derived from the
+campaign's uid and the agent's id, the same in every process, and by the
+process's epoch (`Campaign.take_token`): `<token>.<epoch>-<turn>`. So when a
 later process makes a model call again, as for an agent that never
 suspended and starts again from its input, or one resumed from an earlier
-state than the process before reached, its task calls look for what the same
-turn ran before. A model server gives each reply's calls new ids, so the
-calls are matched by tool and arguments: a call with the same tool and
-arguments as a task the turn ran before gets that task's outcome, and runs
-nothing; any other call runs. Each kept task answers one call.
+state than the process before reached, its task calls look for what the
+same turn ran in every earlier process. A model server gives each reply's
+calls new ids, so the calls are matched by tool and arguments: a call with
+the same tool and arguments as a task the turn ran before gets that task's
+outcome, and runs nothing; any other call runs, under a key of this
+process. Each kept task answers one call. The epoch keeps a key, and so a
+task's uid, from naming two calls: a server that numbers its calls per
+reply gives a remade turn's other call the same id.
 
 The runner lists an agent's kept tasks once per run, from the campaign's
 second process on: a directory listing on a `FileStore`.
 
-A second run of an agent id in one process, as one resubmitted after it left
-a host, keys its turns by a token of its own, so that its calls never meet
-the first run's.
+The token goes only to an agent whose host records it in the campaign, the
+runtime's own `Campaign` object: give the host and the `ToolRuntime` the
+same one (the host warns otherwise). A second run of an agent id in one
+process, as one resubmitted after it left a host, keys its turns by a token
+of its own, so that its calls never meet the first run's; so does a
+conversation's turn.
 
 ## Rebuilding the history
 
 No KV cache outlives the wait between allocations: the first model call
 after a resume in a new process pays its whole prompt again.
-`LoopRunner(rebuild=...)` is called once then, with the agent's messages,
-and returns its history from then on. The default, `prune_results`, keeps
-the task, every reply, and the results of the calls the agent resumes on,
-and replaces the content of older tool results with a short note (`DROPPED`):
-the model can call a tool again if it needs a result. `rebuild=None` keeps
-the history whole. A rebuild must keep each tool call with its result.
+`LoopRunner(rebuild=...)`, if given, is called once then, with the agent's
+messages, and returns its history from then on: what the model sees, what
+later suspensions save, and what the output holds. A rebuild must keep each
+tool call with its result. None is the default: the history stays whole.
+
+`prune_results` keeps the task, every reply, and the results of the calls
+the agent resumes on, and replaces the content of older tool results with a
+short note (`DROPPED`). Use it when prompts are long and older results are
+no longer needed: a tool the model calls again for a dropped result runs
+again, under its new turn.
 
 A graph prunes its history in its own nodes, as before a model call:
 `GraphRunner` has no `rebuild`, since a change of a thread's state makes a new
@@ -113,9 +140,11 @@ checkpoint, whose tasks have new ids, and so new keys.
 and processes, failed runs included, as its host counted them: one per
 `MODEL_REQUEST` its runner reports, as the agent loop and a fleet do (a
 LangChain chat model in a graph reports none unless it is the fleet's
-`FleetChatModel`). Each record write stores the total. Requests a killed
-process made after its last write are made again, and count again: they are
-real requests. `AgentResult.model_calls` carries the same count.
+`FleetChatModel`). A fleet reports each request it sends, so a resend after
+an outage counts too. The host writes the total at each suspension, at the
+end, and when the agent leaves its process. Requests a killed process made
+after its last write are made again, and count again: they are real
+requests. `AgentResult.model_calls` carries the same count.
 
 `await campaign.open(limits={...})` before the host starts keeps the
 campaign's limits in its meta, such as a bound on each agent's model calls
