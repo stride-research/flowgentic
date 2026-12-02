@@ -933,9 +933,10 @@ class AgentHost:
 
 	def _release(self, s: _Session, g: _Group) -> None:
 		"""A slot of ``g`` frees: it passes to the agent that has waited longest
-		to resume, if one waits, or is free for the next agent to start."""
+		to resume, if one waits, or is free for the next agent to start. While
+		more agents are live than a lowered cap, it is not passed on."""
 		resumers = g.resumers
-		while resumers:
+		while resumers and g.live <= g.cap:
 			_, turn = resumers.popitem(last=False)
 			g.resuming -= 1  # live from now on, with the slot it is given
 			if not turn.done():  # one cancelled may still be there

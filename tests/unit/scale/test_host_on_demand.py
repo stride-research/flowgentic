@@ -31,6 +31,7 @@ from flowgentic.host import (
     register_pending,
 )
 from flowgentic.host import _freeze_owners
+from _basics import until
 from flowgentic.host._probes import _collector
 
 FAST = Stagger(batch=50, interval_s=0.0)
@@ -130,26 +131,28 @@ async def test_the_cap_changes_while_the_host_runs():
     host = make_host(runner, max_live_agents=1)
     await host.start()
     futures = [host.submit(Agent(f"s{i}", 0)) for i in range(4)]
-    await asyncio.sleep(0.05)
-    assert runner.started == ["s0"]
+    await until(lambda: len(runner.tasks) == 1)
+    assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=0, waiting=3)
 
     host.max_live_agents = 3  # the dispatcher wakes and fills the new slots
-    await asyncio.sleep(0.05)
-    assert runner.started == ["s0", "s1", "s2"] and runner.live() == 3
+    await until(lambda: len(runner.tasks) == 3)
+    assert runner.started == ["s0", "s1", "s2"]
+    assert host.slots() == Slots(cap=3, live=3, suspended=0, resuming=0, waiting=1)
 
     host.max_live_agents = 1  # no live agent ends
+    assert host.slots().live == 3
     for i in (0, 1):
         runner.tasks[f"s{i}"].set_result(i)
-    await asyncio.sleep(0.05)
-    assert runner.started == ["s0", "s1", "s2"]  # 1 live, s3 waits for the cap
+    await until(lambda: futures[0].done() and futures[1].done())
+    # One live, at the new cap: s3 waits.
+    assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=0, waiting=1)
     runner.tasks["s2"].set_result(2)
-    await asyncio.sleep(0.05)
-    assert runner.started == ["s0", "s1", "s2", "s3"]
+    await until(lambda: "s3" in runner.tasks)
     runner.tasks["s3"].set_result(3)
     results = await asyncio.gather(*futures)
     await host.stop()
     assert [r.status for r, _ in results] == ["done"] * 4
-    assert runner.most <= 3
+    assert runner.started == ["s0", "s1", "s2", "s3"]
 
     with pytest.raises(ValueError, match="at least 1"):
         host.max_live_agents = 0
@@ -164,16 +167,13 @@ async def test_a_raised_cap_gives_its_new_slots_to_resuming_agents_first():
     host = make_host(runner, max_live_agents=1, count_suspended=False)
     await host.start()
     suspending = [host.submit(Agent(f"s{i}", 0)) for i in range(2)]
-    for _ in range(100):
-        if len(runner.tasks) == 2:
-            break
-        await asyncio.sleep(0.01)
-    holder = host.submit(Agent("a", 0.3))  # takes the one slot
+    await until(lambda: len(runner.tasks) == 2)  # both suspended, with no slot
+    holder = host.submit(Agent("a", 30))  # takes the one slot
     later = host.submit(Agent("b", 0))  # waits behind it
-    await asyncio.sleep(0.05)
+    await until(lambda: host.slots().live == 1)
     for i in range(2):
         runner.tasks[f"s{i}"].set_result(i)
-    await asyncio.sleep(0.05)
+    await until(lambda: host.slots().resuming == 2)
     assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=2, waiting=1)
 
     host.max_live_agents = 2  # at once: the new slot goes to a resuming agent
@@ -183,9 +183,36 @@ async def test_a_raised_cap_gives_its_new_slots_to_resuming_agents_first():
         {"agent": "s0", "resumed": True}, {"agent": "s1", "resumed": True}
     ]
     assert not holder.done()  # both resumed while the holder kept its slot
-    await asyncio.gather(holder, later)
-    await host.stop()
+    await until(lambda: later.done())  # b took the slot s1 freed
     assert runner.started == ["s0", "s1", "a", "b"]
+    await host.stop(drain=False)
+    assert holder.result()[0].status == "cancelled"
+    assert later.done()
+
+
+async def test_a_lowered_cap_holds_back_resuming_agents_too():
+    """A slot that frees while more agents are live than a lowered cap is not
+    passed to an agent waiting to resume."""
+    runner = Runner(sleep=0.01, release_after=None)
+    host = make_host(runner, max_live_agents=2, count_suspended=False)
+    await host.start()
+    suspending = [host.submit(Agent(f"s{i}", 0)) for i in range(2)]
+    await until(lambda: len(runner.tasks) == 2)
+    holders = [host.submit(Agent(f"a{i}", 30)) for i in range(2)]
+    await until(lambda: host.slots().live == 2)
+    for i in range(2):
+        runner.tasks[f"s{i}"].set_result(i)
+    await until(lambda: host.slots().resuming == 2)
+
+    host.max_live_agents = 1
+    holders[0].cancel()
+    await until(lambda: host.slots().live == 1)
+    assert host.slots() == Slots(cap=1, live=1, suspended=0, resuming=2, waiting=0)
+    holders[1].cancel()  # now the slot passes on, one resuming agent at a time
+    results = await asyncio.gather(*suspending)
+    assert [r.status for r, _ in results] == ["done", "done"]
+    assert host.slots() == Slots(cap=1, live=0, suspended=0, resuming=0, waiting=0)
+    await host.stop()
 
 
 async def test_waiting_agents_start_in_the_order_they_came():
