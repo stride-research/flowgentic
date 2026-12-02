@@ -236,6 +236,14 @@ class _Result:
 		self.call = call  # a call to another agent that suspends: what to save
 
 
+# The state ``LoopRunner.saved`` read, for the resume that follows it in the
+# same task: (runner, task, agent id, state). A task started meanwhile copies
+# the context, but is not the task that read it.
+_READ: contextvars.ContextVar[tuple[Any, Any, str, dict] | None] = (
+	contextvars.ContextVar("flowgentic_loop_read", default=None)
+)
+
+
 class LoopRunner:
 	"""Runs tool-calling agents; see the module's docstring.
 
@@ -348,8 +356,6 @@ class LoopRunner:
 		self.tool_schemas: list[dict] = schemas
 
 		self._saved: set[str] = set()  # agents with an entry in the store
-		# States read by ``saved``, for the resume that follows it.
-		self._read: dict[str, dict] = {}
 		# Sync inline tools run on the runner's own threads: the event loop's
 		# default executor also resolves host names for the model's
 		# connections, which slow tools queued there would hold up.
@@ -385,7 +391,7 @@ class LoopRunner:
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
-		self._read.pop(agent.id, None)
+		self._take_read(agent.id)
 		await self._settled(agent.id)
 		messages = _answer_skipped(_messages(agent.input))
 		token = f"{self._token}-{next(self._runs)}"
@@ -393,7 +399,7 @@ class LoopRunner:
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
-		state = self._read.pop(agent.id, None)
+		state = self._take_read(agent.id)
 		if state is None:
 			await self._settled(agent.id)
 			state = await self._stored("get", self.key(agent.id), None)
@@ -428,16 +434,28 @@ class LoopRunner:
 		"""Whether the store holds the agent's state, saved at its last
 		suspension, by this runner or by another on the same store: a host
 		with a campaign resumes the agent if so, and starts it if not. It
-		reads the state, and the ``resume`` or ``start`` that follows takes
-		it: a store that fails, fails here, before the agent runs."""
-		self._read.pop(agent_id, None)
+		reads the state, and the ``resume`` or ``start`` that follows it in
+		the same task takes it: a store that fails, fails here, before the
+		agent runs. The state read stays in the task's context, for that
+		call only."""
+		_READ.set(None)
 		await self._settled(agent_id)
 		state = await self._stored("get", self.key(agent_id), None)
 		self.store_gets += 1
 		if state is None:
 			return False
-		self._read[agent_id] = state
+		_READ.set((self, asyncio.current_task(), agent_id, state))
 		return True
+
+	def _take_read(self, agent_id: str) -> dict | None:
+		"""The state ``saved`` read for this agent in this task, once."""
+		read = _READ.get()
+		if read is None:
+			return None
+		_READ.set(None)
+		runner, task, read_id, state = read
+		mine = runner is self and task is asyncio.current_task() and read_id == agent_id
+		return state if mine else None
 
 	def close(self) -> None:
 		"""End the threads that run sync inline tools and call the store, once
@@ -975,6 +993,7 @@ class LoopRunner:
 		sent: Mapping[str, dict] | None = None,
 	) -> None:
 		await self._settled(agent_id)
+		_READ.set(None)  # a state ``saved`` read is older than this one
 		state = {"messages": messages, "model_calls": calls, "token": token}
 		if sent:
 			# The calls to other agents, by key: the callee's task id and the

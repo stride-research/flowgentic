@@ -94,10 +94,11 @@ cancelled with the session are not kept, and run again in the next
 allocation.
 
 A process killed without a leave, as by the scheduler at its time limit,
-leaves its agents at their last suspension too. So does a host that fails, a
-`run` or `stop` cancelled from outside, as by a signal handler that cancels
-the main task, and an `async with host:` block that raises: nothing asked to
-end the agents, so they leave. Only an explicit cancel ends them:
+leaves its agents at their last suspension too. In a campaign, so does any
+cancel nobody asked for: a host that fails, a `run` or `stop` cancelled from
+outside, as by a signal handler that cancels the main task, an `async with
+host:` block that raises, and `asyncio.run` ending with the host still
+running. The agents leave. Only an explicit cancel ends them:
 `stop(drain=False)`, or a caller that cancels an agent's future. They end as
 `cancelled`, and the campaign records them as ended.
 

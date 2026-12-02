@@ -60,11 +60,12 @@ what makes thousands of agents in one Python process work:
   is not run again, and its future and ``on_done`` get the recorded result
   (``recorded``) and output; one whose runner saved its state (``saved``)
   resumes from it; any other starts. The host writes the record at each
-  suspension and at the end, ``left`` excepted. A host that fails, whose
-  ``run`` or ``stop`` is cancelled from outside, or whose ``async with`` block
-  raises makes its agents leave: nothing asked to end them. Only
-  ``stop(drain=False)`` and a caller that cancels an agent's future end
-  agents as ``cancelled``, which the record keeps as their end.
+  suspension and at the end, ``left`` excepted. Any cancel nobody asked for
+  makes its agents leave: a host that fails, a ``run`` or ``stop`` cancelled
+  from outside, an ``async with`` block that raises, an event loop that ends
+  with the host running. Only ``stop(drain=False)`` and a caller that cancels
+  an agent's future end agents as ``cancelled``, which the record keeps as
+  their end.
 
 A runner of the application's own, such as one whose code, not a model, picks
 each step, uses what Flowgentic's runners use: ``current_agent()``, the agent
@@ -438,6 +439,7 @@ class _Session:
 		"dispatching",
 		"draining",
 		"ended",
+		"ending",
 		"errors",
 		"finished",
 		"freeze",
@@ -495,6 +497,7 @@ class _Session:
 		self.tasks: dict[asyncio.Task, AgentResult | _Submitted] = {}
 		self.handles: dict[asyncio.Task, _agents._Agent] = {}
 		self.leaving = False  # stop(leave=True): the agents leave, not end
+		self.ending = False  # stop(drain=False): the agents end, as cancelled
 		self.results: list[AgentResult] = []  # run's, one per agent started
 		self.outcomes: Counter[str] = Counter()
 		self.errors: Counter[str] = Counter()
@@ -800,6 +803,8 @@ class AgentHost:
 		if leave:
 			drain = False
 			self._mark_leaving(s)
+		elif not drain:
+			self._mark_ending(s)
 		if s.stopping:
 			if not drain:
 				self._cancel_all(s)
@@ -1113,9 +1118,18 @@ class AgentHost:
 		and the waiting ones, when they are withdrawn. Not those whose callers
 		cancelled their futures: they end as ``cancelled``."""
 		s.leaving = True
+		s.ending = False
 		for task, handle in s.handles.items():
 			if not _by_caller(s.tasks.get(task)):
 				handle.leaving = True
+
+	def _mark_ending(self, s: _Session) -> None:
+		"""Make the live agents end as ``cancelled`` when they are cancelled,
+		a campaign's too: ``stop(drain=False)`` asked for it."""
+		s.leaving = False
+		s.ending = True
+		for handle in s.handles.values():
+			handle.leaving = False
 
 	def _cancel_all(self, s: _Session) -> None:
 		"""Cancel the live agents and withdraw the waiting ones. Agents of
@@ -1222,8 +1236,13 @@ class AgentHost:
 		"""Run one agent to its end; its output. ``_collect`` counts it."""
 		handle = _agents.set_current_agent(agent.id, self.states, s.owner)
 		s.handles[asyncio.current_task()] = handle
-		if s.leaving and not _by_caller(s.tasks.get(asyncio.current_task())):
-			handle.leaving = True  # started as the host began to leave
+		# A cancel makes it leave rather than end when the host leaves; in a
+		# campaign, too, unless the cancel is an explicit one (``stop(drain=
+		# False)``, or its caller's): one that nothing asked for, as when
+		# ``asyncio.run`` ends with the host still running, must not end it.
+		leaves = s.leaving or (self.campaign is not None and not s.ending)
+		if leaves and not _by_caller(s.tasks.get(asyncio.current_task())):
+			handle.leaving = True
 		states = self.states
 		result.t_start = time.time()
 		states.enter(agent.id, AgentState.WORKING)
@@ -1304,6 +1323,8 @@ class AgentHost:
 				span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
 			finally:
 				result.t_end = time.time()
+				if result.status != "left":
+					handle.leaving = False  # it ended: its runner forgets it
 				_agents.release_pending()
 				states.enter(agent.id, AgentState.DONE)
 		# An agent whose record could not be read did not run: its record stays.

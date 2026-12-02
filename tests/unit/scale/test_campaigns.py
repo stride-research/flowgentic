@@ -1192,3 +1192,48 @@ async def test_a_called_run_that_leaves_its_host_replies_lost():
     await serving.stop(leave=True)
     reply_ = await calls.fetch(call, sent.task_id)
     assert reply_.status == "lost" and "left its host" in reply_.text
+
+
+def test_agents_cancelled_as_their_event_loop_ends_leave(tmp_path):
+    """A started host that nothing stops, as when ``main`` raises and
+    ``asyncio.run`` cancels what is left: in a campaign, a cancel nobody
+    asked for is a leave, so no end is recorded."""
+    store = FileStore(tmp_path, fsync=False)
+    runner = Gate()
+    hosts, futures = [], []
+
+    async def main():
+        host = AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c"))
+        hosts.append(host)
+        await host.start()
+        futures.extend(host.submit(agent) for agent in inputs(2))
+        await until(lambda: runner.started == 2)
+        raise RuntimeError("main ends without stopping the host")
+
+    try:
+        with pytest.raises(RuntimeError, match="without stopping"):
+            asyncio.run(main())
+        assert [f.result()[0].status for f in futures] == ["left", "left"]
+    finally:
+        hosts[0]._end(hosts[0]._session)  # what stop would have done
+    assert asyncio.run(Campaign(store, "c").agents()) == []
+
+
+async def test_saved_hands_its_read_only_to_the_same_tasks_resume():
+    """What ``saved`` read is for the resume that follows it in the same
+    task: another task, or a later save, reads the store again."""
+    store = MemoryStore()
+
+    def state(text):
+        return {"messages": [{"role": "user", "content": text}], "model_calls": 0, "token": "x-0"}
+
+    model = ScriptedTransport(lambda messages: f"read {messages[0]['content']}")
+    runner = LoopRunner(model, [], store=store)
+    store.put("loop/a", state("first"))
+    assert await runner.saved("a")
+    store.put("loop/a", state("second"))  # saved again meanwhile
+    step = await asyncio.create_task(runner.resume(Agent("a", None), {}))
+    assert answer(step.output) == "read second"
+    store.put("loop/b", state("third"))
+    assert await runner.saved("b")
+    assert answer((await runner.resume(Agent("b", None), {})).output) == "read third"

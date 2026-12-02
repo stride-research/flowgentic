@@ -90,10 +90,10 @@ agent sooner than 0.7.1 did.
 - **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
   each leaves as `left`, its runner keeps its state, and its tasks run on,
   so it can resume in another process. It ends a `run` too. In a campaign,
-  a host that fails, whose `run` or `stop` is cancelled from outside, or
-  whose `async with` block raises makes its agents leave as well; only
-  `stop(drain=False)` and a caller that cancels an agent's future end them
-  as `cancelled`. `InProcessAgents` replies `lost` for a called run that
+  any cancel nobody asked for makes the agents leave as well (a host that
+  fails, a `run` cancelled from outside, an `async with` block that raises,
+  an event loop that ends with the host running); only `stop(drain=False)`
+  and a caller that cancels an agent's future end them as `cancelled`. `InProcessAgents` replies `lost` for a called run that
   left its host.
 - `AgentResult.recorded`: the result came from a campaign's record, and
   nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
