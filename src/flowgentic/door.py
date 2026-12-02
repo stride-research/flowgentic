@@ -27,9 +27,11 @@ instructions tell the harness's model how to drive the campaign.
 **Escalations.** An agent asks a human with an inline tool that raises
 ``flowgentic.loop.Interrupt``, such as ``request_approval``. The host ends it
 as interrupted, so it holds no slot while it waits. The door records an
-escalation for each interrupted call. Once each is decided, the agent starts
-again from its history, with each decision as its call's result. Its count of
-model calls starts again too.
+escalation for each interrupted call, named ``<agent>:<model calls>:<call
+id>``: the agent, its model calls so far, and the call's id. Once each is
+decided, the agent starts again from its history, with each decision as its
+call's result. The runner's count of model calls, and so its limit, starts
+again; the door's goes on.
 
 **Steering.** The door gives the runner its inbox (``LoopRunner.inbox``): a
 message to a live agent joins its history before its next model call. A
@@ -218,6 +220,9 @@ class _Record:
 	input: Any
 	status: str = "running"
 	runs: int = 0
+	# Model calls of its runs that ended done or interrupted: a LoopRunner
+	# counts each run's from 0.
+	model_calls: int = 0
 	answer: Any = None
 	error: str | None = None
 	history: list[dict] | None = None  # the messages it goes on from
@@ -286,7 +291,6 @@ class Door:
 		self._agents: dict[str, _Record] = {}
 		self._prefixes: Counter[str] = Counter()
 		self._escalations: dict[str, Escalation] = {}
-		self._n_escalations = 0
 		self._events: deque[Event] = deque(maxlen=max_events)
 		self._seq = 0
 		self._tick = asyncio.Event()  # set, and replaced, at each event
@@ -534,6 +538,7 @@ class Door:
 			"status": rec.status,
 			"state": None if state is None else _state_name(state),
 			"runs": rec.runs,
+			"model_calls": rec.model_calls,
 			"input": _short(rec.input),
 			"answer": rec.answer,
 			"error": rec.error,
@@ -636,6 +641,7 @@ class Door:
 			if isinstance(output, LoopOutput):
 				rec.history = output.messages
 				rec.answer = _answer(output)
+				rec.model_calls += output.model_calls
 			else:
 				rec.answer = output
 		elif result.status == "cancelled":
@@ -657,16 +663,19 @@ class Door:
 
 	def _escalate(self, rec: _Record, stops: tuple[Any, ...]) -> None:
 		rec.waiting = []
+		calls = rec.model_calls
 		for stop in stops:
 			if not isinstance(stop, Interruption):  # a LoopRunner gives these only
 				continue
 			rec.history = stop.messages
-			self._n_escalations += 1
+			# The stops of one reply share its count of model calls.
+			calls = rec.model_calls + stop.model_calls
 			call = stop.tool_call
+			call_id = call.get("id", "")
 			esc = Escalation(
-				id=f"esc-{self._n_escalations}",
+				id=self._escalation_id(rec.id, calls, call_id),
 				agent=rec.id,
-				call_id=call.get("id", ""),
+				call_id=call_id,
 				tool=(call.get("function") or {}).get("name", ""),
 				request=_jsonable(stop.value),
 				at=time.time(),
@@ -681,6 +690,7 @@ class Door:
 				escalation=esc.id,
 				request=esc.request,
 			)
+		rec.model_calls = calls
 		if rec.waiting:
 			rec.status = "waiting_for_human"
 			return
@@ -760,6 +770,16 @@ class Door:
 			self._prefixes[prefix] += 1
 			if agent_id not in self._agents:
 				return agent_id
+
+	def _escalation_id(self, agent_id: str, calls: int, call_id: str) -> str:
+		"""``<agent>:<model calls>:<call id>``: the same across processes, and
+		unique even where a server numbers its calls per reply."""
+		esc_id = f"{agent_id}:{calls}:{call_id}"
+		n = 1
+		while esc_id in self._escalations:  # never, but a door must not lose one
+			n += 1
+			esc_id = f"{agent_id}:{calls}:{call_id}#{n}"
+		return esc_id
 
 	def _pending(self) -> list[Escalation]:
 		return [e for e in self._escalations.values() if e.status == "pending"]

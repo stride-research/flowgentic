@@ -150,7 +150,7 @@ async def test_an_escalation_waits_for_the_users_decision(approve):
     async with door, Client(door.server) as client:
         await call(client, "start_agents", inputs=["screen the library"])
         event, last = await until_event(client, "escalation")
-        assert event["escalation"] == "esc-1" and event["agent"] == "agent-0"
+        assert event["escalation"] == "agent-0:1:c-approve" and event["agent"] == "agent-0"
         request = {"action": "submit 64 simulations", "reason": "the screen found 64 hits"}
         assert event["request"] == request
 
@@ -158,14 +158,14 @@ async def test_an_escalation_waits_for_the_users_decision(approve):
         status = await call(client, "status")
         assert status["agents"]["waiting_for_human"] == 1 and status["slots"]["live"] == 0
         [pending] = status["escalations"]
-        assert pending["id"] == "esc-1" and pending["status"] == "pending"
+        assert pending["id"] == "agent-0:1:c-approve" and pending["status"] == "pending"
         assert pending["request"] == request and pending["tool"] == "request_approval"
 
         decided = await call(
-            client, "decide", escalation_id="esc-1", approve=approve, note="only 32 of them"
+            client, "decide", escalation_id="agent-0:1:c-approve", approve=approve, note="only 32 of them"
         )
         assert decided == {
-            "escalation": "esc-1",
+            "escalation": "agent-0:1:c-approve",
             "decision": "approved" if approve else "denied",
             "agent": "goes on",
         }
@@ -179,7 +179,7 @@ async def test_an_escalation_waits_for_the_users_decision(approve):
         assert esc["status"] == ("approved" if approve else "denied")
         assert esc["decided_by"] == "harness" and esc["note"] == "only 32 of them"
         escalations = json.loads((await client.read_resource(ESCALATIONS_URI)).contents[0].text)
-        assert escalations["pending"] == [] and [e["id"] for e in escalations["decided"]] == ["esc-1"]
+        assert escalations["pending"] == [] and [e["id"] for e in escalations["decided"]] == ["agent-0:1:c-approve"]
 
     # The model read the decision as its call's result, after its own reply.
     last_call = model.calls[-1][0]
@@ -208,11 +208,11 @@ async def test_an_agent_with_two_escalations_goes_on_once_both_are_decided():
         _, last = await until_event(client, "escalation")
         await until(lambda: len(door.status()["escalations"]) == 2)
         status = await call(client, "status")
-        assert [e["id"] for e in status["escalations"]] == ["esc-1", "esc-2"]
-        first = await call(client, "decide", escalation_id="esc-2", approve=False)
-        assert first == {"escalation": "esc-2", "decision": "denied", "waiting_for": ["esc-1"]}
+        assert [e["id"] for e in status["escalations"]] == ["agent-0:1:c1", "agent-0:1:c3"]
+        first = await call(client, "decide", escalation_id="agent-0:1:c3", approve=False)
+        assert first == {"escalation": "agent-0:1:c3", "decision": "denied", "waiting_for": ["agent-0:1:c1"]}
         assert (await call(client, "get_agent", agent_id="agent-0"))["status"] == "waiting_for_human"
-        await call(client, "decide", escalation_id="esc-1", approve=True)
+        await call(client, "decide", escalation_id="agent-0:1:c1", approve=True)
         await until_event(client, "agent_ended", after=last)
         agent = await call(client, "get_agent", agent_id="agent-0")
     # Each call has its result, in the order of the reply's calls.
@@ -224,14 +224,14 @@ async def test_an_agent_with_two_escalations_goes_on_once_both_are_decided():
 async def test_decisions_are_refused_for_unknown_or_decided_escalations():
     door = door_for(ScriptedTransport(asks_first), [request_approval])
     async with door, Client(door.server) as client:
-        assert "no escalation 'esc-9'" in await refused(
-            client, "decide", escalation_id="esc-9", approve=True
+        assert "no escalation 'agent-0:9:c9'" in await refused(
+            client, "decide", escalation_id="agent-0:9:c9", approve=True
         )
         await call(client, "start_agents", inputs=["go"])
         await until_event(client, "escalation")
-        await call(client, "decide", escalation_id="esc-1", approve=True)
+        await call(client, "decide", escalation_id="agent-0:1:c-approve", approve=True)
         assert "approved already" in await refused(
-            client, "decide", escalation_id="esc-1", approve=False
+            client, "decide", escalation_id="agent-0:1:c-approve", approve=False
         )
 
 
@@ -537,7 +537,7 @@ async def test_a_message_to_an_agent_waiting_for_a_human_is_read_after_the_decis
         sent = await call(client, "message_agent", agent_id="agent-0", text="be brief")
         assert sent["delivery"] == "when its escalations are decided"
         _, last = await until_event(client, "message")
-        await call(client, "decide", escalation_id="esc-1", approve=True)
+        await call(client, "decide", escalation_id="agent-0:1:c-approve", approve=True)
         await until_event(client, "agent_ended", after=last)
         agent = await call(client, "get_agent", agent_id="agent-0")
     # The decision, then the message, in the model's next call.
@@ -596,13 +596,41 @@ async def test_a_task_beside_an_escalation_runs_once_across_the_decision():
             await until_event(client, "escalation")
             assert _basics.RUNS == {"simulate": 1}  # it ended before the escalation
             _, last = await until_event(client, "escalation")
-            await call(client, "decide", escalation_id="esc-1", approve=True)
+            await call(client, "decide", escalation_id="agent-0:1:c-ask", approve=True)
             await until_event(client, "agent_ended", after=last)
             agent = await call(client, "get_agent", agent_id="agent-0")
     finally:
         await session.close()
     assert _basics.RUNS == {"simulate": 1}
     assert agent["answer"] == '{"y": 2.0} | Approved by the user.'
+
+
+async def test_an_agent_that_asks_twice_with_the_same_call_id_gets_two_escalations():
+    """A server that numbers its calls per reply reuses ``call-0``: the
+    escalation's id counts the agent's model calls, so each is its own."""
+
+    def script(messages):
+        asked = [m for m in messages if m["role"] == "tool"]
+        if len(asked) < 2:
+            args = {"action": f"step {len(asked) + 1}", "reason": "r"}
+            return reply(calls=[("call-0", "request_approval", args)])
+        return reply(" / ".join(m["content"] for m in asked))
+
+    door = door_for(ScriptedTransport(script), [request_approval])
+    async with door, Client(door.server) as client:
+        await call(client, "start_agents", inputs=["go"])
+        first, last = await until_event(client, "escalation")
+        assert first["escalation"] == "agent-0:1:call-0"
+        await call(client, "decide", escalation_id="agent-0:1:call-0", approve=True)
+        second, last = await until_event(client, "escalation", after=last)
+        assert second["escalation"] == "agent-0:2:call-0"
+        assert second["request"]["action"] == "step 2"
+        await call(client, "decide", escalation_id="agent-0:2:call-0", approve=False, note="stop")
+        await until_event(client, "agent_ended", after=last)
+        agent = await call(client, "get_agent", agent_id="agent-0")
+    assert [e["id"] for e in agent["escalations"]] == ["agent-0:1:call-0", "agent-0:2:call-0"]
+    assert agent["answer"] == "Approved by the user. / Denied by the user. stop"
+    assert agent["model_calls"] == 3 and agent["runs"] == 3
 
 
 # --- what the door refuses ------------------------------------------------------------------
@@ -666,7 +694,7 @@ async def test_a_decision_the_host_has_no_room_for_is_kept_and_a_message_resumes
         await until_event(client, "escalation")
         await call(client, "start_agents", inputs=["b"])  # takes the one slot
         await until(lambda: door.status()["now"]["working"] == 1)
-        error = await refused(client, "decide", escalation_id="esc-1", approve=True)
+        error = await refused(client, "decide", escalation_id="agent-0:1:c-approve", approve=True)
         assert "the decision is recorded, but agent agent-0 could not go on: QueueFull" in error
         agent = await call(client, "get_agent", agent_id="agent-0")
         assert agent["status"] == "failed" and agent["escalations"][0]["status"] == "approved"

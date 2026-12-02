@@ -51,11 +51,14 @@ An agent asks a human with an inline tool that raises
 `flowgentic.loop.Interrupt`. `request_approval(action, reason)` is one: the
 agent says what it wants to do and why. The host ends the agent as
 interrupted, so it holds no slot while a human thinks. The door records an
-escalation and publishes the change. Once the user decides, the door starts
+escalation, named `<agent>:<model calls>:<call id>` (for example
+`agent-1:2:call-request_approval`), and publishes the change. Once the user
+decides, the door starts
 the agent again from its history, with "Approved by the user." or "Denied by
 the user.", and the note, as the tool's result. An agent that asked several
-questions in one reply goes on once all of them are decided. Its count of
-model calls starts again when it goes on.
+questions in one reply goes on once all of them are decided. The runner's
+count of model calls, and so its `max_model_calls`, starts again when it goes
+on; the door's count, in `get_agent`, goes on.
 
 The human gate is the harness's own, and only as strong as its settings.
 Claude Code asks before each MCP tool call that its settings do not allow, so
