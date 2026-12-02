@@ -1008,9 +1008,9 @@ async def test_cancelled_waiting_agents_leave_the_queue_at_once():
     for burst in range(1_000):
         for i in range(100):
             host.submit(Agent(f"w{i}", None)).cancel()  # ids used again each burst
-        most = max(most, len(session.queue))
+        most = max(most, len(session.default.queue))
         await asyncio.sleep(0)
-        assert not session.queue
+        assert not session.default.queue
     assert most == 100
     assert session.ids == {"live"} and set(host.states._state) == {"live"}
     live.cancel()

@@ -37,6 +37,38 @@ predate this changelog, so their changes are not listed here.
   callee's task id from it when its runtime does not know the call.
 - **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
   call under a key.
+- **Agents that call agents in one host.** When a host's agents call
+  other agents of the same host and wait for them, as a server's batch and
+  its A2A called runs do, two new `AgentHost` options keep callers from
+  holding every slot while their calls wait to start:
+  - **Groups of slots.** `groups={"called": 64}` gives the agents submitted
+    with `submit(agent, group="called")` 64 slots and a queue of their own,
+    beside the default group's `max_live_agents`. They never wait for the
+    default group's slots, behind its queue, or behind its stagger, which is
+    the default group's alone. `max_queued` bounds each group on its own.
+    This fixes calls one level deep, held or suspended.
+  - **Suspended agents give back their slots.** With
+    `count_suspended=False`, an agent holds no slot while it is suspended.
+    Once its tasks have ended, it takes its group's next free slot, before
+    any agent of the group starts. This fixes calls that call in turn, as
+    long as the callers suspend. An agent that waits for its call in place
+    keeps its slot. `max_suspended` bounds the agents that hold no slot at
+    once. Past it, an agent keeps its slot when it suspends, so calls can
+    deadlock again, and the host logs a warning, once each run or `start`.
+- `AgentHost.slots(group)` returns a `Slots`: the group's cap, and its
+  agents live, suspended with no slot, waiting to resume, and waiting to
+  start. A server reads it to refuse work when a group is busy.
+- `AgentResult.group` names the group an agent ran in (`None` for the
+  default group), so `on_done` can tell called runs from the batch.
+
+The defaults are unchanged: no groups, and a suspended agent keeps its slot,
+so at most `max_live_agents` agents are live, suspended ones included. A test
+runs the defaults through runs, indexed runs and started hosts, and compares
+every start, resume and end, and the event-loop pass it happened in, with a
+trace recorded from 0.7.1 (`tests/unit/scale/test_host_defaults.py`). One
+exception: under an eager task factory, an agent counts as live from its
+first, eager step, so `max_queued` can refuse an agent submitted there one
+agent sooner than 0.7.1 did.
 
 ### Changed
 
@@ -1453,6 +1485,7 @@ on `main`.
   - Each test matrix job runs its own Python with the dev extra.
   - The bandit job runs again.
 
+[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.1...HEAD
 [0.7.1]: https://github.com/stride-research/flowgentic/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/stride-research/flowgentic/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/stride-research/flowgentic/compare/v0.5.1...v0.6.0
