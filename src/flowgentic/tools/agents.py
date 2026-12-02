@@ -704,7 +704,8 @@ class InProcessAgents:
 		try:
 			task_id = uuid.uuid4().hex
 			agent = self._agent(f"{call.agent_id}:{task_id}", message)
-			# The run's call names its conversation, a new one's id included.
+			# The run's call names its conversation, a new one's id included,
+			# for an ``Incoming`` that keeps it (one without the field drops it).
 			came = Incoming.of(
 				call if named is None else replace(call, conversation=named)
 			)

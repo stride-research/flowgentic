@@ -50,8 +50,8 @@ predate this changelog, so their changes are not listed here.
     LangGraph's `interrupt()`) ends its turn as `input_required`; the next
     message of the conversation is the answer, given to the tool call that
     asked as its result, not as a new user message, with a count of model
-    calls of its own. On LangGraph, a task of the reply that asked is found
-    by its key, still running or ended, not run again.
+    calls of its own. On LangGraph, a task or call of the reply that asked is
+    found by its key, still running or ended, and not made again.
   - One message at a time per conversation: a second one while a turn runs
     gets `busy`, and nothing runs. The next turn after a cancelled one waits
     for the cancelled run to end.

@@ -6,7 +6,7 @@ import asyncio
 import math
 from typing import Annotated
 
-from _basics import ScriptedTransport, reply
+from _basics import ScriptedTransport, reply, until
 from _support import Scripted, react_graph, thread_session
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -18,8 +18,9 @@ from flowgentic.fleet import Fleet
 from flowgentic.host import AgentHost, Stagger, register_pending
 from flowgentic.langchain import FleetChatModel
 from flowgentic.langgraph import PENDING_KEY, GraphRunner, KeyValueSaver, bind_tools, record_interrupt
+from flowgentic.loop import LoopRunner
 from flowgentic.store import MemoryStore
-from flowgentic.tools import AgentCall, Conversations, InProcessAgents, ToolRuntime, task_tool
+from flowgentic.tools import AgentCall, Conversations, InProcessAgents, ToolRuntime, agent_tool, task_tool
 
 SERVE = Stagger(batch=1_000, interval_s=0.0)
 NEVER: dict[str, asyncio.Future] = {}
@@ -235,7 +236,7 @@ async def test_an_answer_after_the_reply_task_has_ended():
     served = Served(tools=bind_tools(runtime, [task_tool(slow_simulation, suspend=True)]))
     async with served.host:
         asked = await served.say("two things")
-        await asyncio.sleep(0.6)  # the task has ended by now
+        await until(lambda: runtime.stats()["retained"] == 1)  # the task has ended
         answered = await served.say("large", asked.conversation)
     assert asked.status == "input_required" and asked.text == "which size?"
     assert answered.status == "completed", answered.text
@@ -281,3 +282,48 @@ async def test_a_turns_model_calls_name_the_conversation(span_exporter):
         if s.attributes.get("flowgentic.fleet.name") == "graph-turns"
     ]
     assert named == [first.conversation, first.conversation]
+
+
+def calls_and_asks(messages):
+    said = humans(messages)
+    if said[-1] == "call and ask" and messages[-1].type == "human":
+        return AIMessage(
+            "",
+            tool_calls=[
+                {"name": "call_agent", "args": {"agent_id": "c", "message": "hi"}, "id": "a1"},
+                {"name": "ask", "args": {"question": "which size?"}, "id": "q1"},
+            ],
+        )
+    if messages[-1].type == "tool":
+        return AIMessage(" + ".join(m.content for m in messages if m.type == "tool"))
+    return AIMessage("seen: " + " | ".join(said))
+
+
+async def test_an_answer_after_the_reply_call_has_ended():
+    """The call to another agent of the reply that asked has ended before the
+    answer comes: the answer's run takes its reply, and it is not sent again."""
+    host_c = AgentHost(LoopRunner(ScriptedTransport(lambda messages: reply("from c"))), stagger=SERVE)
+    to_c = InProcessAgents(host_c)
+    runtime = ToolRuntime(agents=to_c)
+    store = MemoryStore()
+    runner = GraphRunner(
+        react_graph(
+            Scripted(script=calls_and_asks),
+            [ask, *bind_tools(runtime, [agent_tool(suspend=True)])],
+            KeyValueSaver(store),
+        )
+    )
+    host_b = AgentHost(runner, stagger=SERVE)
+    to_b = InProcessAgents(host_b, conversations=Conversations(runner, idle_s=60, max_saved=10))
+    async with host_c, host_b:
+        call = AgentCall("b", "call and ask", key="k1")
+        sent = await to_b.send(call)
+        asked = await to_b.fetch(call, sent.task_id)
+        await until(lambda: to_c.stats()["retained"] == 1)  # c's run has ended
+        call = AgentCall("b", "large", key="k2", conversation=asked.conversation)
+        sent = await to_b.send(call)
+        answered = await to_b.fetch(call, sent.task_id)
+    assert asked.status == "input_required"
+    assert answered.status == "completed", answered.text
+    assert answered.text == "from c + large"
+    assert to_c.sent == 1

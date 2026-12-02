@@ -589,11 +589,14 @@ await conversations.aclose()  # the campaign's end: every conversation's state g
   `idle_s` seconds since its last turn ended is deleted, when its time comes;
   `aclose()` deletes every one, at the campaign's end. A message that names a
   conversation the serving side does not keep, expired or never started
-  there, gets `lost`: the caller starts a new one by naming none.
+  there, gets `lost`: the caller starts a new one by naming none. A message
+  that never ran, as one the host refused as `busy`, does not make its
+  conversation younger, so a retry past `idle_s` gets `lost`.
 - **A bound.** At most `max_saved` conversations are kept at once, those in
   their first turn included. A new conversation past the bound deletes the
   expired ones first; if there is still no room, it gets `busy`, nothing runs,
-  and the conversations kept go on. A store of fixed size, as a Dragon
+  and the conversations kept go on. A conversation whose delete is under way
+  counts until the delete ends. A store of fixed size, as a Dragon
   dictionary is, then needs room for each serving process's `max_saved` times
   the largest state; on the agent loop, a turn that suspends also keeps its
   own state under its run's id until it ends, so up to twice that. The

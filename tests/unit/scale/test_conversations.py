@@ -611,3 +611,87 @@ async def test_a_turns_model_calls_name_the_conversation(span_exporter):
         if s.attributes.get("flowgentic.fleet.name") == "turns"
     ]
     assert named == [first.conversation, first.conversation, "plain"]
+
+
+class Gated(LoopRunner):
+    """A runner whose deletes wait until ``gate`` is set."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gate = asyncio.Event()
+
+    async def forget(self, agent_id, conversation):
+        await self.gate.wait()
+        await super().forget(agent_id, conversation)
+
+
+def gated(**settings):
+    host = AgentHost(None, stagger=SERVE)
+    host.runner = Gated(ScriptedTransport(echo), store=MemoryStore())
+    conversations = Conversations(host.runner, **settings)
+    return host, InProcessAgents(host, conversations=conversations), conversations
+
+
+async def say_to(transport, message, key, conversation=None):
+    call = AgentCall("b", message, key=key, conversation=conversation)
+    sent = await transport.send(call)
+    return sent if sent.ended else await transport.fetch(call, sent.task_id)
+
+
+async def test_a_cancelled_aclose_still_deletes():
+    host, transport, conversations = gated(idle_s=60, max_saved=10)
+    async with host:
+        await say_to(transport, "one", "k1")
+    closing = asyncio.create_task(conversations.aclose())
+    await asyncio.sleep(0.01)  # its delete waits at the gate
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    host.runner.gate.set()
+    await until(lambda: host.runner.store.keys() == [])
+    assert conversations.stats()["deleted"] == 1
+
+
+async def test_a_send_cancelled_while_it_waits_for_room_leaves_nothing_taken():
+    """At the bound, a new conversation's send waits for an expired one's
+    delete; cancelled meanwhile, it holds nothing, and the delete goes on."""
+    host, transport, conversations = gated(idle_s=0.05, max_saved=1)
+    async with host:
+        await say_to(transport, "one", "k1")
+        time.sleep(0.1)  # expired; the sends below run before the sweep
+        call = AgentCall("b", "two", key="same")
+        first = asyncio.create_task(transport.send(call))
+        await asyncio.sleep(0.01)  # waiting for the delete, at the gate
+        second = asyncio.create_task(transport.send(call))
+        await asyncio.sleep(0.01)  # waiting for the first send
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        refused = await second  # the delete still runs: no room yet
+        host.runner.gate.set()
+        await until(lambda: len(conversations) == 0)
+        third = await say_to(transport, "three", "k3")
+    assert refused.status == "busy" and refused.task_id is None
+    assert host.runner.store.keys() == [f"conversation/b/{third.conversation}"]
+    assert third.status == "completed"
+    assert conversations.stats()["expired"] == 1
+
+
+async def test_any_error_from_the_host_frees_the_conversation():
+    served = Served()
+    async with served.host:
+        first = await served.say("one")
+        submit = served.host.submit
+
+        def broken(*args, **kwargs):
+            raise TypeError("broken")
+
+        served.host.submit = broken
+        with pytest.raises(TypeError):
+            await served.transport.send(AgentCall("b", "x", key="kx", conversation=first.conversation))
+        with pytest.raises(TypeError):
+            await served.transport.send(AgentCall("b", "y", key="ky"))
+        served.host.submit = submit
+        assert served.conversations.stats()["running"] == 0 and len(served.conversations) == 1
+        again = await served.say("two", first.conversation)
+    assert again.text == "seen: one | two"

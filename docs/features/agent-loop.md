@@ -239,9 +239,10 @@ under its run's id, as any agent does.
   tool that interrupts runs again, and asks, once they have ended. A reply
   with several questions takes one answer a message: the answer is the first
   question's result, and each other tool that asked runs again and asks again.
-- **A failed or cancelled turn saves nothing.** The next message goes on from
-  the last turn that ended, without the failed message. A turn cancelled while
-  its put is under way is saved: the put lands. A next turn waits for a
+- **A failed or cancelled turn saves nothing, unless its put has begun.** The
+  next message goes on from the last turn that ended, without the failed
+  message. A turn cancelled while its put is under way is saved: the put
+  lands. A next turn waits for a
   cancelled turn's run to end, and for a put it left on its way; so does
   `forget`.
 - **The limit counts per message.** `max_model_calls` counts the calls of one

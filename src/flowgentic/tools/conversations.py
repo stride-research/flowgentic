@@ -98,7 +98,10 @@ class ConversationRunner(Protocol):
 	turn of its conversation, and deletes a conversation's state on demand."""
 
 	async def forget(self, agent_id: str, conversation: str) -> None:
-		"""Delete the conversation's saved state; nothing if it has none."""
+		"""Delete the conversation's saved state; nothing if it has none. A
+		run of the conversation may still be running, as one cancelled a
+		moment ago: wait for it to end, and for a save it left on its way, so
+		that the delete comes after them."""
 		...
 
 
@@ -381,7 +384,9 @@ class Conversations:
 		keys = list(self._idle)
 		self._idle.clear()
 		if keys:
-			await asyncio.gather(*(self._doomed(k) for k in keys))
+			# The deletes go on if this caller is cancelled meanwhile.
+			out = asyncio.gather(*(self._doomed(k) for k in keys))
+			await asyncio.shield(self._spawn(out))
 		while self._tasks:
 			await asyncio.wait(set(self._tasks))
 		return len(keys)
@@ -420,6 +425,9 @@ class Conversations:
 		it."""
 		try:
 			await self.runner.forget(*key)
+		except asyncio.CancelledError:
+			self.delete_failures += 1  # its state may stay in the store
+			raise
 		except Exception as exc:
 			self.delete_failures += 1
 			log.log(
