@@ -19,6 +19,7 @@ nav:
       - Acceptance: features/acceptance.md
       - Agent host: features/agent-host.md
       - Agent loop: features/agent-loop.md
+      - Campaigns: features/campaigns.md
       - Front door: features/door.md
       - Services: features/services.md
       - Checkpointer: features/checkpointer.md

@@ -490,6 +490,7 @@ def test_the_host_exports_the_names_its_docs_present():
         "Runner",
         "Slots",
         "Stagger",
+        "StateNotSaved",
         "Suspended",
         "activity",
         "current_agent",

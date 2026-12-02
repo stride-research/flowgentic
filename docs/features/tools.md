@@ -542,7 +542,8 @@ async with serving:                       # serves calls while the batch runs
 The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the
 reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
-`lost` (the callee's side is gone, or no longer keeps the task), `timeout`, or
+`lost` (the callee's side is gone, or no longer keeps the task, or the
+called run left its host with `stop(leave=True)`), `timeout`, or
 `input_required`, a question the callee asked, or a request for
 authorization. A call never sent says why: past
 the hop limit or refused by its order (`failed`), or with no time left
@@ -746,8 +747,9 @@ A called run needs neither: `Incoming.context()` makes the trace in
 - `runtime.add_listener(listener)` receives each task's
   [decision record](#the-decision-record).
 - `runtime.stats()` counts the tasks submitted, asked for again, failed and
-  refused, the runs whose worker was lost (`lost`), and the runs again after
-  one (`retries`). With a transport, it also counts the calls to other agents
+  refused, the runs whose worker was lost (`lost`), the runs again after one
+  (`retries`), and the outcomes read back from a campaign (`recalled`, see
+  [Campaigns](campaigns.md)). With a transport, it also counts the calls to other agents
   made, made again, answered, refused, timed out, and whose tasks the
   runtime cancelled at the callee.
 - Each call to another agent is an `execute_tool` span too, with

@@ -242,6 +242,8 @@ class _Agent:
 		"at_end",
 		"replies",
 		"conversation",
+		"leaving",
+		"durable",
 	)
 
 	def __init__(
@@ -259,6 +261,10 @@ class _Agent:
 		self._open = [0] * _N
 		self.registered: dict[str, asyncio.Future] = {}
 		self.at_end: list[Callable[[], None]] = []
+		# Its host stops it to resume elsewhere: not a cancel (``leaving``).
+		self.leaving = False
+		# Its host records its end in a campaign (``durable``).
+		self.durable = False
 
 	def open(self, state: AgentState) -> None:
 		self._open[state] += 1
@@ -283,11 +289,39 @@ _current: ContextVar[_Agent | None] = ContextVar("flowgentic_agent", default=Non
 
 def set_current_agent(
 	agent_id: str, states: AgentStates, host: object | None = None
-) -> None:
-	"""Make ``agent_id`` the current task's agent. The host calls it in each
-	agent's own task, so it reaches that agent's nodes and tools only; ``host``
-	is the token of the host's period that runs it."""
-	_current.set(_Agent(agent_id, states, host))
+) -> _Agent:
+	"""Make ``agent_id`` the current task's agent, and return its record. The
+	host calls it in each agent's own task, so it reaches that agent's nodes
+	and tools only; ``host`` is the token of the host's period that runs it."""
+	agent = _Agent(agent_id, states, host)
+	_current.set(agent)
+	return agent
+
+
+def leaving() -> bool:
+	"""Whether the current agent is leaving its process rather than ending: its
+	host stops it, with ``stop(leave=True)``, so that it resumes in another
+	process from what its runner saved. A runner keeps such an agent's state,
+	where a cancel would delete it, and leaves its tasks and calls running.
+	Only while the current task is being cancelled: a ``CancelledError`` that
+	a tool raises of its own accord fails the agent, which then ends."""
+	agent = _current.get()
+	if agent is None or not agent.leaving:
+		return False
+	try:
+		task = asyncio.current_task()
+	except RuntimeError:  # no event loop runs
+		return False
+	return task is not None and task.cancelling() > 0
+
+
+def durable() -> bool:
+	"""Whether the current agent's host records it in a campaign. Its end is
+	recorded before what ``at_agent_end`` registered runs: a runner that
+	deletes an ended agent's state there leaves no gap in which a process
+	killed would find neither the state nor the end."""
+	agent = _current.get()
+	return agent is not None and agent.durable
 
 
 def agent_of(host: object) -> _Agent | None:
@@ -564,6 +598,15 @@ def unwanted(future: asyncio.Future) -> bool:
 	on it. Always ``False`` outside an agent, whose caller may hold it."""
 	agent = _current.get()
 	return agent is not None and agent.finished and future not in _waits
+
+
+def withdraw_unwaited(future: asyncio.Future) -> None:
+	"""Withdraw ``future`` if it can still be (``withdrawable``) and no wait
+	is on it: for an agent stopped before it waited on its task."""
+	if not future.done() and future not in _waits:
+		withdraw = _withdraw.pop(future, None)
+		if withdraw is not None:
+			withdraw()
 
 
 async def wait(

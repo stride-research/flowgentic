@@ -254,7 +254,8 @@ class Door:
 	"""One campaign's MCP server, over an ``AgentHost``; see the module's
 	docstring.
 
-	``host``: a host that is not running yet, whose runner is a ``LoopRunner``
+	``host``: a host that is not running yet, with no ``campaign`` (a door
+	keeps its campaign in memory, for now), whose runner is a ``LoopRunner``
 	with no inbox: the door gives it its own. ``name`` names the campaign.
 	``max_live_agents_ceiling`` bounds what ``set_limits`` may set; it is the
 	host's ``max_live_agents`` by default, so that the harness can lower the
@@ -291,6 +292,14 @@ class Door:
 			)
 		if runner.inbox is not None:
 			raise ValueError("the runner has an inbox already: a door gives it its own")
+		if getattr(host, "campaign", None) is not None:
+			# A door goes on with an agent by submitting its id again, and stops
+			# its agents with a cancel: in a durable campaign an ended id never
+			# runs again, and a cancel ends an agent for good.
+			raise ValueError(
+				"a door cannot serve a host with a durable campaign yet: give it "
+				"a host without one"
+			)
 		ceiling = (
 			host.max_live_agents
 			if max_live_agents_ceiling is None

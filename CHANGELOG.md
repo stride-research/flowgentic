@@ -154,11 +154,54 @@ exception: under an eager task factory, an agent counts as live from its
 first, eager step, so `max_queued` can refuse an agent submitted there one
 agent sooner than 0.7.1 did.
 
+- **Campaigns: agents that outlive the batch job.** `flowgentic.campaign.Campaign`
+  keeps a small, durable record of a campaign's agents: for each, its last
+  suspension or how it ended, the tasks it waits on and its output; for each
+  task, its outcome. `AgentHost(campaign=...)` reads an agent's record before
+  it runs, so that in the next allocation an agent that ended is not run
+  again, one whose runner saved its state resumes from it, and any other
+  starts. `ToolRuntime(campaign=...)` keeps each task's outcome before its
+  agent is told, and `LoopRunner` has the runtime recall a resumed agent's
+  pending tasks (`ToolRuntime.recall`), so a task that ended is not run
+  again. Docs: "Campaigns".
+- **`FileStore`**, a key-value store on a directory, one file per key, written
+  with an atomic rename: it outlives the process and the allocation.
+  `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys, sorted.
+- **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
+  each leaves as `left`, its runner keeps its state, and its tasks run on,
+  so it can resume in another process. It ends a `run` too. In a campaign,
+  any cancel nobody asked for makes the agents leave as well (a host that
+  fails, a `run` cancelled from outside, an `async with` block that raises,
+  an event loop that ends with the host running); only `stop(drain=False)`
+  and a caller that cancels an agent's future end them as `cancelled`, and
+  the campaign records that end, for agents still waiting for a slot too.
+  `InProcessAgents` replies `lost` for a called run that left its host.
+- `AgentResult.recorded`: the result came from a campaign's record, and
+  nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
+  from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
+  agent's state; a runner may have one, and a host with a campaign resumes
+  an agent only when it says so. `GraphRunner.saved` says no, and deletes
+  the thread its checkpointer kept, so that the agent starts on a fresh one.
+- **`StateNotSaved`** (`flowgentic.host`): in a campaign, `LoopRunner` raises
+  it when its store fails to save an agent's state, and the host makes the
+  agent leave rather than fail, to resume from the state saved before.
+  Outside a campaign the agent fails with the store's error, as before.
+- In a campaign, the host records an agent's end after `on_done` (with its
+  `callback_error`, also in `AgentRecord`) and before the runner deletes the
+  agent's state, so a process killed between the two leaves the end.
+- `Door` refuses a host with a campaign: a door keeps its campaign in memory
+  for now.
+
 ### Changed
 
 - The agent loop's key token is a full UUID rather than 8 hex digits: an
   agent call's key is its message's id at a callee that many processes
   reach.
+- `LoopRunner.resume` of an agent another runner saved gives the turns after
+  its pending calls this runner's token, so their task keys never meet those
+  of turns the other runner made after it saved the agent.
+- `MemoryStore.keys()` returns its keys sorted, not in the order they were
+  put, and takes a prefix, as `FileStore.keys()` does.
 
 ### Fixed
 

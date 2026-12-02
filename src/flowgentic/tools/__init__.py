@@ -42,6 +42,11 @@ Each task ends in a ``TaskRecord``, its decision record: the agent and the tool
 call that asked for it, its uid in RHAPSODY or AsyncFlow, and when the agent
 committed to it, when it was submitted, started and ended.
 
+In a campaign (``flowgentic.campaign``), a task's outcome outlives the process:
+the runtime keeps it in the campaign before the agent is told, and a runner
+that resumes an agent another process saved has the runtime ``recall`` the
+agent's pending calls, so a task that ended there is found, not run again.
+
 Task tools need the ``rhapsody`` extra when they run on a session, and the
 ``asyncflow`` extra on an engine; declaring them, MCP tools, agent tools and
 the agent processes' side of the tool service need no extra.
@@ -118,6 +123,8 @@ __all__ = [
 
 if TYPE_CHECKING:
 	from radical.asyncflow import WorkflowEngine
+
+	from flowgentic.campaign import Campaign
 
 log = logging.getLogger(__name__)
 
@@ -585,6 +592,15 @@ class ToolRuntime:
 	``max_hops`` before it is not sent, and the model reads a failed reply.
 	Calls are keyed, admitted by ``order``, kept and registered as tasks are,
 	and each ends in an ``AgentCallRecord``.
+
+	``campaign``: a ``flowgentic.campaign.Campaign``, whose store keeps each
+	task's outcome for another process. A task that returned, or that raised an
+	error of its own, has its outcome put there, under its key, before its
+	agent is told; the put waits on the store, off the event loop. A task
+	cancelled, as by its session's end with its allocation, refused by its
+	order, lost with its worker, or placed wrong is not kept: it runs again in
+	the process that resumes its agent, under the same uid. ``recall`` reads a
+	kept outcome back.
 	"""
 
 	def __init__(
@@ -600,6 +616,7 @@ class ToolRuntime:
 		retained: int = 100_000,
 		agents: AgentTransport | None = None,
 		max_hops: int = 8,
+		campaign: Campaign | None = None,
 	) -> None:
 		if retained < 1:
 			raise ValueError("retained must be at least 1")
@@ -635,6 +652,7 @@ class ToolRuntime:
 		self.order = order or Immediate()
 		self.place = place
 		self.retained = retained
+		self.campaign = campaign
 		self._on_engine: dict[tuple[Callable[..., Any], str | None], Callable] = {}
 		# The tasks still running; then, once each has ended, its outcome: the
 		# value itself, a _Failed, or _CANCELLED. An asyncio task kept after it
@@ -663,6 +681,7 @@ class ToolRuntime:
 		self.agent_refused = 0
 		self.agent_timeouts = 0
 		self.agent_cancels = 0
+		self.recalled = 0  # outcomes read back from the campaign
 		self._listeners: list[Callable[[TaskRecord | AgentCallRecord], None]] = []
 
 	def add_listener(
@@ -790,6 +809,74 @@ class ToolRuntime:
 		job.add_done_callback(_read_outcome)
 		self.submitted += 1
 		return job
+
+	async def recall(
+		self,
+		tool: TaskTool,
+		agent_id: str,
+		call_id: str,
+		args: dict[str, Any],
+		*,
+		scope: str = "",
+	) -> bool:
+		"""Read back the outcome the campaign kept of this call's task, ended in
+		another process, so that ``submit`` returns it and runs nothing. Whether
+		it did. A call this process knows already, or one the campaign kept for
+		another tool or other arguments under the same key, is left alone: the
+		call then runs as ``submit`` runs it. So is one whose outcome the
+		campaign cannot read: the error is logged."""
+		key = self.key(agent_id, call_id, scope)
+		if self.campaign is None or self._known(key):
+			return False
+		try:
+			kept = await self.campaign.task_outcome(key)
+			if kept is None or self._known(key):  # or submitted meanwhile
+				return False
+			same = kept.tool == tool.name and kept.args == dict(args)
+		except Exception as exc:
+			log.warning(
+				"could not read task %s's outcome from campaign %s (%s: %s); it "
+				"runs again",
+				key,
+				self.campaign.name,
+				type(exc).__name__,
+				exc,
+			)
+			return False
+		if not same:
+			log.warning(
+				"the campaign kept task %s for another call (%s); it runs again",
+				key,
+				kept.tool,
+			)
+			return False
+		self._ended[key] = kept.value if kept.ok else _Failed(kept.error)
+		while len(self._ended) > self.retained:
+			self._ended.popitem(last=False)
+		self.recalled += 1
+		return True
+
+	def _known(self, key: str) -> bool:
+		"""Whether this process has the task of ``key``, running or ended."""
+		return (
+			key in self._jobs
+			or key in self._ended
+			or _agents.registered(key) is not None
+		)
+
+	async def _keep(
+		self, info: TaskInfo, uid: str | None, value: Any = None, error: Any = None
+	) -> None:
+		"""Put the task's outcome in the campaign, if the runtime has one. The
+		task has ended: a cancel meanwhile stops the wait, not the put, and
+		the task's outcome stands."""
+		if self.campaign is None:
+			return
+		put = self.campaign.keep_task(info.key, info, uid, value, error)
+		try:
+			await asyncio.shield(put)
+		except asyncio.CancelledError:
+			pass
 
 	def _loop_now(self) -> asyncio.AbstractEventLoop:
 		"""The running event loop, else, as when ``submit`` is called again for
@@ -1054,6 +1141,7 @@ class ToolRuntime:
 					self.order.done(info)
 				outcome = "ok"
 				kept = value
+				await self._keep(info, uid, value=value)
 				return value
 			except asyncio.CancelledError:
 				outcome = "cancelled"
@@ -1075,6 +1163,8 @@ class ToolRuntime:
 				error = f"{type(exc).__name__}: {exc}"
 				kept = _Failed(exc)
 				span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
+				if outcome == "error" and not isinstance(exc, ToolSetupError):
+					await self._keep(info, uid, error=exc)  # the task's own error
 				raise
 			finally:
 				# No local holds the task: a failed task's exception keeps this
@@ -1250,10 +1340,11 @@ class ToolRuntime:
 
 	def stats(self) -> dict:
 		"""Tasks submitted, asked for again, failed and refused; runs whose
-		worker was lost, and runs again after one; and how many ended tasks'
-		outcomes are kept, agent calls' included. With a transport, also
-		agent calls made, made again, answered, refused (never sent), timed out,
-		and those whose tasks the runtime cancelled at the callee."""
+		worker was lost, and runs again after one; how many ended tasks'
+		outcomes are kept, agent calls' included; and how many were recalled
+		from a campaign. With a transport, also agent calls made, made again,
+		answered, refused (never sent), timed out, and those whose tasks the
+		runtime cancelled at the callee."""
 		out = {
 			"submitted": self.submitted,
 			"repeats": self.repeats,
@@ -1262,6 +1353,7 @@ class ToolRuntime:
 			"lost": self.lost,
 			"retries": self.retries,
 			"retained": len(self._ended),
+			"recalled": self.recalled,
 		}
 		if self.agents is not None:
 			out.update(

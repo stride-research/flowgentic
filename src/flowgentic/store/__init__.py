@@ -1,9 +1,14 @@
-"""Key-value stores in the allocation's memory: RaDEX, or a dictionary in-process.
+"""Key-value stores: RaDEX or a dictionary in the allocation's memory, or files
+that outlive it.
 
 A ``KeyValueStore`` holds picklable values under string keys. The LangGraph
 checkpointer (``flowgentic.langgraph.KeyValueSaver``) keeps agents' state in
 one, and tools can share tensors through the same client.
 
+- ``FileStore``: a directory on a filesystem, one file per key. It outlives
+  the process, the batch job and the allocation, so a campaign
+  (``flowgentic.campaign``) keeps its record in one, on a directory that every
+  allocation of the machine sees.
 - ``RadexStore``: RaDEX's client on a Dragon distributed dictionary.
   ``RadexStore.attach(descriptor)`` returns this process's one client for that
   dictionary: every attach costs Dragon channels, so a process attaches once.
@@ -19,8 +24,12 @@ one, and tools can share tensors through the same client.
 - ``MemoryStore``: a dictionary in this process, for tests and local runs. It
   pickles values as RaDEX does, so callers share no objects.
 
+``MemoryStore`` and ``FileStore`` also list their keys, ``keys(prefix)``,
+which a campaign needs to find its agents; RaDEX's client cannot.
+
 Values are pickled: a store must be trusted by every process that reads it,
-which holds for a store inside one job's allocation.
+which holds for a store inside one job's allocation, and for a directory that
+only its owner can write.
 """
 
 from __future__ import annotations
@@ -34,16 +43,21 @@ import os
 # Values come from processes of the same job.
 import pickle  # nosec B403
 import random
+import re
+import tempfile
 import threading
 import time
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import unquote
 
 __all__ = [
 	"MISSING",
 	"AsyncKeyValueStore",
+	"FileStore",
 	"KeyValueStore",
 	"MemoryStore",
 	"RadexStore",
@@ -142,9 +156,170 @@ class MemoryStore:
 	def get_tensor(self, key: str) -> Any:
 		return self.get(key)
 
-	def keys(self) -> list[str]:
+	def keys(self, prefix: str = "") -> list[str]:
+		"""The keys that start with ``prefix``, sorted."""
 		with self._lock:
-			return list(self._d)
+			return sorted(k for k in self._d if k.startswith(prefix))
+
+
+class FileStore:
+	"""A directory on a filesystem: one file per key, for what must outlive the
+	process, its batch job and its allocation. Put it on a filesystem that every
+	allocation sees, such as home or project space, not on a node's own disk.
+
+	A key's parts, between its ``/``, are the directories and the name of its
+	file, with an upper-case letter written ``^`` and the letter in lower case,
+	so that keys differing in case differ on a filesystem that ignores case,
+	every other character but a lower-case letter, a digit, ``-``, ``_`` and
+	``.`` written ``%`` and its hex code, and the file's name ending in ``~``, so
+	a key and a longer key that starts with it never share a path. A part
+	written longer than 255 bytes is a ``ValueError``. A put writes the
+	value to a file of its own, flushes it to disk with ``fsync`` (unless
+	``fsync=False``, for tests), then renames it over the key's file: a reader
+	finds the old value or the new one, never part of one, and a process killed
+	during a put leaves the old value. A delete leaves the key's directories.
+
+	It is safe to call from several threads, and from several processes on
+	different keys; two processes that put the same key race, and the last
+	rename wins. Its calls wait on the filesystem: ``LoopRunner`` makes them on
+	its store threads, off the event loop."""
+
+	def __init__(self, root: str | os.PathLike[str], *, fsync: bool = True) -> None:
+		self.root = Path(root)
+		self.root.mkdir(parents=True, exist_ok=True)
+		self.fsync = fsync
+
+	def path(self, key: str) -> Path:
+		"""The file that holds ``key``'s value. ``ValueError`` for a key with a
+		part whose name would be longer than a filesystem allows (255 bytes)."""
+		*dirs, name = key.split("/")
+		names = [*map(_file_part, dirs), _file_part(name) + _VALUE]
+		for part in names:
+			if len(part) > _NAME_MAX:
+				raise ValueError(
+					f"key {key[:80]!r}...: a part written as {len(part)} bytes, more "
+					f"than the {_NAME_MAX} a file name may have"
+				)
+		return self.root.joinpath(*names)
+
+	def get(self, key: str, default: Any = MISSING) -> Any:
+		try:
+			data = self.path(key).read_bytes()
+		except FileNotFoundError:
+			if default is MISSING:
+				raise KeyError(key) from None
+			return default
+		# Written by a FileStore, in a directory its owner trusts.
+		return pickle.loads(data)  # nosec B301
+
+	def put(self, key: str, value: Any) -> None:
+		data = pickle.dumps(value, protocol=5)
+		path = self.path(key)
+		path.parent.mkdir(parents=True, exist_ok=True)
+		# A name no key has: key files never start with a dot.
+		fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
+		try:
+			with os.fdopen(fd, "wb") as f:
+				f.write(data)
+				if self.fsync:
+					f.flush()
+					os.fsync(f.fileno())
+			os.replace(tmp, path)
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+			raise
+		if self.fsync:
+			_fsync_dir(path.parent)
+
+	def delete(self, key: str) -> None:
+		with contextlib.suppress(FileNotFoundError):
+			self.path(key).unlink()
+
+	def contains(self, key: str) -> bool:
+		return self.path(key).is_file()
+
+	def keys(self, prefix: str = "") -> list[str]:
+		"""The keys that start with ``prefix``, sorted. It walks the directory
+		of the prefix's last whole part, so ``campaign/a/agents/`` reads that
+		campaign's agents only."""
+		*dirs, start = prefix.split("/")
+		base = self.root.joinpath(*map(_file_part, dirs))
+		found = []
+		for top, subdirs, files in os.walk(base):
+			here = Path(top)
+			parts = [_key_part_of(p) for p in here.relative_to(self.root).parts]
+			# Only the store's own directories, and below the prefix's last whole
+			# part, only those whose names could start the key.
+			subdirs[:] = [
+				d
+				for d in subdirs
+				if (part := _key_part_of(d)) is not None
+				and (here != base or part.startswith(start))
+			]
+			for name in files:
+				if name.startswith(".") or not name.endswith(_VALUE):
+					continue  # a put's file on its way, or not the store's
+				part = _key_part_of(name[: -len(_VALUE)])
+				if part is None:
+					continue  # not the store's
+				key = "/".join([*parts, part])
+				if key.startswith(prefix):
+					found.append(key)
+		return sorted(found)
+
+
+# The end of a value file's name: no key's part is written with it.
+_VALUE = "~"
+_PLAIN = re.compile(r"[a-z0-9_.-]")
+_UPPER = re.compile(r"[A-Z]")
+_NAME_MAX = 255  # bytes, as most filesystems allow
+
+
+def _file_part(part: str) -> str:
+	"""One part of a key as a file or directory name: see ``FileStore``. An empty
+	part is ``%``, and a leading ``.`` is written ``%2E``, so no name is
+	``.``, ``..`` or hidden."""
+	if not part:
+		return "%"
+	out = "".join(
+		c
+		if _PLAIN.fullmatch(c)
+		else "^" + c.lower()
+		if _UPPER.fullmatch(c)
+		else "".join(f"%{b:02X}" for b in c.encode("utf-8", "surrogatepass"))
+		for c in part
+	)
+	return "%2E" + out[1:] if out.startswith(".") else out
+
+
+def _key_part_of(name: str) -> str | None:
+	"""The part of a key that ``name`` is written for; ``None`` for a name the
+	store would not write, as another program's file."""
+	if name == "%":
+		return ""
+	try:
+		part = unquote(
+			re.sub(r"\^([a-z])", lambda m: m[1].upper(), name),
+			errors="surrogatepass",
+		)
+	except UnicodeDecodeError:
+		return None
+	return part if part and _file_part(part) == name else None
+
+
+def _fsync_dir(path: Path) -> None:
+	"""Make a rename in ``path`` durable, where the filesystem allows it."""
+	try:
+		fd = os.open(path, os.O_RDONLY)
+	except OSError:
+		return
+	try:
+		os.fsync(fd)
+	except OSError:
+		pass  # a filesystem that cannot sync a directory
+	finally:
+		os.close(fd)
 
 
 class RadexStore:

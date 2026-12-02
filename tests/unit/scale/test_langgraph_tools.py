@@ -677,6 +677,7 @@ async def test_the_model_and_the_worker_see_different_things_and_budgets_refuse(
         "lost": 0,
         "retries": 0,
         "retained": 2,
+        "recalled": 0,
     }
 
 

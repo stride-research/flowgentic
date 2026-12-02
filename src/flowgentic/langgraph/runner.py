@@ -299,6 +299,27 @@ class GraphRunner:
 		if saver is not None:
 			await saver.adelete_thread(thread)
 
+	async def saved(self, agent_id: str) -> bool:
+		"""Whether the agent resumes from a state saved in an earlier process;
+		for a host with a campaign (``AgentHost(campaign=...)``). Not yet: the
+		agent starts again, from its input, on a thread of its own. The thread
+		the graph's checkpointer kept is deleted first: LangGraph would add the
+		input to a suspended run's messages, after a tool call with no result.
+		A thread that cannot be deleted is logged, and the agent starts on it."""
+		saver = getattr(self.graph, "checkpointer", None)
+		if isinstance(saver, BaseCheckpointSaver):
+			try:
+				await saver.adelete_thread(agent_id)
+			except Exception as exc:
+				log.warning(
+					"could not delete agent %s's thread before it starts again "
+					"(%s: %s): it starts on the thread its checkpointer kept",
+					agent_id,
+					type(exc).__name__,
+					exc,
+				)
+		return False
+
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		if isinstance(agent.input, Turn):
 			_agents.set_conversation(agent.input.conversation)

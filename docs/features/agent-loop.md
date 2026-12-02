@@ -93,7 +93,9 @@ on a laptop.
   callee's task id under `agent_tasks`, and a resume that finds no reply in
   the runtime fetches the reply by that id, without sending again.
 - **It deletes an agent's state when the agent ends,** however it ends, the
-  host's cancelling it while it waits included. The store holds the agents
+  host's cancelling it while it waits included. An agent that leaves its host
+  (`stop(leave=True)`) has not ended: its state stays, for the process it
+  resumes in (see [Campaigns](campaigns.md)). The store holds the agents
   that are suspended, or running since a suspension: what a Dragon dictionary,
   whose size is fixed, needs. An agent that never suspends never touches the
   store. An agent that ends by itself waits for its state to go, off the event
@@ -107,6 +109,11 @@ on a laptop.
   that ends while such a put is in flight should `await runner.aclose()`, which
   waits for them, up to `timeout` seconds (30); `deletes_left` in
   `runner.stats()` counts those still on their way when the runner closed.
+  In a campaign, an ended agent's state goes once its host has recorded the
+  end, off the event loop: `await runner.aclose()` waits for those deletes
+  too. A store that fails to save an agent's state there raises
+  `StateNotSaved`, and the agent leaves rather than fail: it resumes from
+  the state saved before.
 - **It never runs a call twice.** A task or MCP call is keyed by the agent, the
   turn (a token of the runner's own, the number of the agent's run on it, and
   the number of the model call that made it) and the call's id. When the

@@ -14,9 +14,11 @@ import _basics
 from _basics import FAST, ScriptedTransport, reply, simulate, thread_session, tool_results, until
 from mcp import Client, StdioServerParameters
 
+from flowgentic.campaign import Campaign
 from flowgentic.door import AGENT_URI, ESCALATIONS_URI, STATUS_URI, Door, request_approval
 from flowgentic.host import AgentHost
 from flowgentic.loop import LoopRunner
+from flowgentic.store import MemoryStore
 from flowgentic.tools import ToolRuntime, task_tool
 
 
@@ -479,6 +481,11 @@ def test_a_door_needs_a_loop_runner_without_an_inbox_and_a_ceiling_above_the_cap
              max_live_agents_ceiling=2)
     with pytest.raises(ValueError, match="max_model_calls"):
         Door(AgentHost(LoopRunner(ScriptedTransport(answers_its_inputs))), max_model_calls=0)
+    # A door goes on with an agent by submitting its id again, and stops its
+    # agents with a cancel: a durable campaign would end them for good.
+    campaign = Campaign(MemoryStore(), "c")
+    with pytest.raises(ValueError, match="durable campaign"):
+        Door(AgentHost(LoopRunner(ScriptedTransport(answers_its_inputs)), campaign=campaign))
     runner = LoopRunner(ScriptedTransport(answers_its_inputs), max_model_calls=7)
     assert Door(AgentHost(runner)).max_model_calls == 7  # the runner's, by default
 
