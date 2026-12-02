@@ -19,7 +19,9 @@ what makes thousands of agents in one Python process work:
   once, suspended ones included; more are accepted, and each starts as soon as
   a live one ends, in the order they came. The cap bounds the event loop's lag
   and the collector's pauses. ``max_queued`` bounds the agents ``submit``
-  accepts beyond it.
+  accepts beyond it. The cap may change while the host runs: raised, its new
+  slots go to the agents waiting to resume, then to those waiting to start;
+  lowered, it ends no live agent, and the next starts once fewer are live.
 - **Groups of slots.** ``groups={"called": 64}`` gives the agents submitted
   with ``group="called"`` 64 slots and a queue of their own, beside the
   ``max_live_agents`` of the default group: they never wait for the default
@@ -574,10 +576,9 @@ class AgentHost:
 		count_suspended: bool = True,
 		max_suspended: int | None = None,
 	) -> None:
-		if max_live_agents < 1:
-			raise ValueError("max_live_agents must be at least 1")
 		if max_queued is not None and max_queued < 0:
 			raise ValueError("max_queued must be None or at least 0")
+		self._session: _Session | None = None
 		self.runner = runner
 		self.max_live_agents = max_live_agents
 		self.stagger = stagger
@@ -590,7 +591,43 @@ class AgentHost:
 		self.groups = _checked_groups(groups)
 		self.count_suspended = count_suspended
 		self.max_suspended = _checked_bound(count_suspended, max_suspended)
-		self._session: _Session | None = None
+
+	@property
+	def max_live_agents(self) -> int:
+		"""The default group's cap on live agents. A running host applies a
+		new one at once, and takes it only on its event loop (``RuntimeError``
+		from another thread). Raised, its new slots go to the agents waiting
+		to resume, then to those waiting to start; lowered, it ends no live
+		agent."""
+		return self._max_live_agents
+
+	@max_live_agents.setter
+	def max_live_agents(self, value: int) -> None:
+		if value < 1:
+			raise ValueError("max_live_agents must be at least 1")
+		# A subclass may set it before AgentHost.__init__ runs.
+		s = getattr(self, "_session", None)
+		if s is not None:
+			try:
+				loop = asyncio.get_running_loop()
+			except RuntimeError:
+				loop = None
+			if loop is not s.loop:
+				raise RuntimeError(
+					"set max_live_agents on the event loop the host runs on"
+				)
+		self._max_live_agents = value
+		if s is not None:
+			g = s.default
+			g.cap = value
+			# Resuming agents take a free slot before any agent starts.
+			while g.live < g.cap and g.resumers:
+				_, turn = g.resumers.popitem(last=False)
+				g.resuming -= 1
+				if not turn.done():  # one cancelled may still be there
+					g.live += 1
+					turn.set_result(None)
+			s.wake.set()
 
 	async def run(self, agents: Iterable[Agent]) -> HostReport:
 		"""Run every agent to its end, and report."""
@@ -847,6 +884,8 @@ class AgentHost:
 		started (a started host froze in ``start``). The other groups' agents
 		start as they come, during the stagger's pauses too."""
 		g = s.default
+		# The first wave's size. The cap itself, g.cap, is read as each agent
+		# starts, so that a change while the host runs applies to the next.
 		cap = g.cap
 		named = s.named
 		# Without a stagger, no batch boundary: no sleep, not even sleep(0).
@@ -858,7 +897,7 @@ class AgentHost:
 				while True:
 					if named:
 						self._start_named(s)
-					if g.live < cap and (s.left or g.queue):
+					if g.live < g.cap and (s.left or g.queue):
 						break
 					# While a stop drains, a live agent may still submit one.
 					if s.closed and not s.waiting() and not (s.draining and s.tasks):
@@ -874,7 +913,7 @@ class AgentHost:
 					else:
 						await asyncio.sleep(max(0.0, due - loop.time()))
 					# A resuming agent may have taken the slot meanwhile.
-					if g.live >= cap or not (s.left or g.queue):
+					if g.live >= g.cap or not (s.left or g.queue):
 						continue
 				if s.left:
 					s.left -= 1
@@ -958,9 +997,10 @@ class AgentHost:
 
 	def _release(self, s: _Session, g: _Group) -> None:
 		"""A slot of ``g`` frees: it passes to the agent that has waited longest
-		to resume, if one waits, or is free for the next agent to start."""
+		to resume, if one waits, or is free for the next agent to start. While
+		more agents are live than a lowered cap, it is not passed on."""
 		resumers = g.resumers
-		while resumers:
+		while resumers and g.live <= g.cap:
 			_, turn = resumers.popitem(last=False)
 			g.resuming -= 1  # live from now on, with the slot it is given
 			if not turn.done():  # one cancelled may still be there
