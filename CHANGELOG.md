@@ -255,6 +255,11 @@ agent sooner than 0.7.1 did.
   results in its history. A tool that raises `Interrupt` beside task tools
   should be safe to call twice. `GraphRunner` still ends such an agent as
   interrupted with its tasks running.
+- `AgentHost`: a suspended agent stays waiting (`TOOL_WAIT`) when a call that
+  its framework left running ends, such as another call of a `ToolNode` whose
+  one call suspended the agent. The agent was counted as working until it
+  resumed. While such a call runs, the agent counts as that call's state, as
+  it does outside a suspension.
 
 ## [0.7.1] - 2026-11-30
 

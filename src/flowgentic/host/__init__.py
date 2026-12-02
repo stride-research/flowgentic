@@ -1430,7 +1430,7 @@ class AgentHost:
 						result.model_calls = calls + handle.model_calls
 						if campaign is not None:
 							await self._suspended(campaign, agent, step, result)
-						done, waited = await self._wait(s, g, agent, step)
+						done, waited = await self._wait(s, g, agent, handle, step)
 						# A runner that suspends again on the same tasks, all ended,
 						# makes no progress: resumed at once each time, it would
 						# keep the event loop busy for good.
@@ -1578,13 +1578,31 @@ class AgentHost:
 			)
 
 	async def _wait(
-		self, s: _Session, g: _Group, agent: Agent, step: Suspended
+		self,
+		s: _Session,
+		g: _Group,
+		agent: Agent,
+		handle: _agents._Agent,
+		step: Suspended,
 	) -> tuple[dict[str, Any], bool]:
 		"""Wait for the step's tasks; their results for the runner, and whether
 		any had not ended yet. With ``count_suspended=False``, and under
 		``max_suspended``, the agent gives back its slot while it waits, and
-		takes one again to resume."""
-		self.states.enter(agent.id, AgentState.TOOL_WAIT)
+		takes one again to resume.
+
+		The wait is a ``TOOL_WAIT`` activity of the agent's (``handle``), not a
+		state the host sets: a call of the step that its framework left running
+		(a ``ToolNode``'s other calls, when one suspends) may end while the
+		agent waits, and its end must leave the agent waiting."""
+		handle.open(AgentState.TOOL_WAIT)
+		try:
+			return await self._wait_for(s, g, agent, step)
+		finally:
+			handle.close(AgentState.TOOL_WAIT)
+
+	async def _wait_for(
+		self, s: _Session, g: _Group, agent: Agent, step: Suspended
+	) -> tuple[dict[str, Any], bool]:
 		_telemetry.emit_suspend(agent.id, len(step.waits))
 		futures = []
 		for _, key in step.waits:
@@ -1614,20 +1632,17 @@ class AgentHost:
 					bound,
 					agent.id,
 				)
-		try:
-			# A stopped host withdraws the tasks that their order has not
-			# admitted yet, when no other call waits for them.
-			if task is None:
+		# A stopped host withdraws the tasks that their order has not admitted
+		# yet, when no other call waits for them.
+		if task is None:
+			await _agents.wait(futures)
+		else:
+			try:
 				await _agents.wait(futures)
-			else:
-				try:
-					await _agents.wait(futures)
-				finally:
-					g.suspended -= 1
-				# Still TOOL_WAIT, as far as the accounting goes, until it resumes.
-				await self._slot(s, g, task)
-		finally:
-			self.states.enter(agent.id, AgentState.WORKING)
+			finally:
+				g.suspended -= 1
+			# Still TOOL_WAIT, as far as the accounting goes, until it resumes.
+			await self._slot(s, g, task)
 		return {rid: {"flowgentic_done": key} for rid, key in step.waits}, waited
 
 	# --- the collector -----------------------------------------------------------

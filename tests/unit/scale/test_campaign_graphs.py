@@ -5,10 +5,13 @@ one after the other on one ``FileStore``, as two batch jobs would; one runs
 the first in a process of its own, killed while its agents wait."""
 
 import asyncio
+import contextlib
+import functools
 import signal
 import subprocess
 import sys
 import threading
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,10 +32,15 @@ from flowgentic.store import FileStore
 from flowgentic.tools import ToolRuntime, task_tool
 
 HERE = Path(__file__).resolve().parent
+LANGGRAPH = tuple(int(part) for part in version("langgraph").split(".")[:2])
 
 # While on, long_sim runs until its allocation ends; off, it returns at once.
 SLOW = {"on": False}
 GONE = threading.Event()
+# While clear, note waits for it (10 s at most).
+NOTE_GATE = threading.Event()
+# The allocations of the current test.
+OPEN = []
 
 
 @pytest.fixture(autouse=True)
@@ -40,9 +48,29 @@ def fresh():
     RUNS.clear()
     SLOW["on"] = False
     GONE.clear()
+    NOTE_GATE.set()
     yield
     SLOW["on"] = False
     GONE.set()
+    NOTE_GATE.set()
+
+
+@pytest.fixture(autouse=True)
+async def stopped():
+    """A test that fails with its host started stops it: a host left running
+    keeps the process's collector frozen, and fails the tests after it."""
+    OPEN.clear()
+    yield
+    SLOW["on"] = False
+    GONE.set()
+    NOTE_GATE.set()
+    for left in OPEN:
+        if left.host._session is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(left.host.stop(leave=True), 10)
+            with contextlib.suppress(Exception):
+                await end(left)
+    OPEN.clear()
 
 
 def long_sim(x: float) -> dict:
@@ -57,6 +85,7 @@ def long_sim(x: float) -> dict:
 
 def note(text: str) -> str:
     """A note, run as a task that does not suspend the agent."""
+    NOTE_GATE.wait(10)
     count("note")
     return f"noted {text}"
 
@@ -111,7 +140,7 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
         results[result.id] = result
 
     host = AgentHost(runner, stagger=FAST, campaign=campaign, on_done=done)
-    return SimpleNamespace(
+    made = SimpleNamespace(
         campaign=campaign,
         session=session,
         runtime=runtime,
@@ -123,6 +152,8 @@ async def allocation(store, script, tools=(), inline=(), name="g", model=Scripte
         results=results,
         tasks=tasks,
     )
+    OPEN.append(made)
+    return made
 
 
 def suspended(allocation, n: int):
@@ -425,10 +456,14 @@ async def test_a_task_in_a_subgraph_runs_again_under_its_uid_or_is_found(tmp_pat
     is found, not run again."""
     first, second = await left_while_it_waits(tmp_path, in_a_subgraph, ends)
     uids = lambda tasks: {t.uid for t in tasks if t.info.tool == "long_sim"}  # noqa: E731
+    # LangGraph 1.1 calls the subgraph's ended tool calls again, the note's
+    # too, and finds their outcomes; 1.2 does not call them.
+    again = LANGGRAPH < (1, 2)
     if ends:
-        assert second.runtime.stats()["recalled"] == 1 and second.tasks == []
+        assert second.runtime.stats()["recalled"] == 1 + again and second.tasks == []
         assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
     else:
+        assert second.runtime.stats()["recalled"] == again
         assert uids(second.tasks) == uids(first.tasks) and len(uids(first.tasks)) == 1
         assert RUNS["note"] == 1 and RUNS["long_sim"] == 2
 
@@ -439,6 +474,44 @@ async def test_a_tool_node_that_resumes_runs_no_ended_call_again(tmp_path):
     campaign, and only the one cut off runs again."""
     first, second = await left_while_it_waits(tmp_path, with_a_tool_node, False)
     assert RUNS["note"] == 1 and RUNS["long_sim"] == 2
+
+
+async def test_a_call_that_ends_after_its_agent_suspended_leaves_the_agent_waiting(tmp_path):
+    """A ``ToolNode`` runs a reply's calls together, and when one suspends the
+    agent the others go on running. The note ends after the agent suspended
+    on the simulation: the agent is still waiting, not working."""
+    NOTE_GATE.clear()
+    SLOW["on"] = True
+    returned = asyncio.Event()
+
+    def watched(model, tools, saver):
+        """``with_a_tool_node``, with ``returned`` set once the note's call
+        has returned to the ``ToolNode``."""
+        for bound in tools:
+            if bound.name == "note":
+                call = bound.coroutine
+
+                @functools.wraps(call)
+                async def note_then_say(*args, call=call, **kwargs):
+                    try:
+                        return await call(*args, **kwargs)
+                    finally:
+                        returned.set()
+
+                bound.coroutine = note_then_say
+        return with_a_tool_node(model, tools, saver)
+
+    first = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*CALLS), TOOLS, build=watched)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    assert not returned.is_set()
+    NOTE_GATE.set()
+    await asyncio.wait_for(returned.wait(), 10)
+    assert RUNS == {"long_sim": 1, "note": 1}
+    assert first.host.states.counts()[AgentState.TOOL_WAIT] == 1
+    await first.host.stop(leave=True)
+    await end(first)
 
 
 async def test_a_thread_another_campaign_saved_is_deleted_and_the_agent_runs(tmp_path, caplog):

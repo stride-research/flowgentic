@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import pytest
+from _basics import until
 from opentelemetry.trace import StatusCode
 
 import flowgentic.host
@@ -339,6 +340,42 @@ async def test_suspend_failure_and_foreign_interrupt():
     assert report.errors == {"ValueError": 1}
     assert set(host.states.counts().items()) >= {(AgentState.DONE, 4)}
     assert report.loop_lag["samples"] >= 0
+
+
+async def test_a_suspended_agent_waits_until_it_resumes_whatever_its_runner_left_running():
+    """The host counts a suspended agent as ``TOOL_WAIT`` until it resumes,
+    and as ``WORKING`` once it has. A call its runner left running, as a
+    LangGraph ``ToolNode`` leaves a reply's other calls when one suspends,
+    changes neither when it ends."""
+    loop = asyncio.get_running_loop()
+    other_call_may_end = asyncio.Event()
+    seen = {}
+
+    class LeavesACallRunning(FakeRunner):
+        async def start(self, agent):
+            async def other_call():
+                with _agents.activity(AgentState.TOOL_WAIT):
+                    await other_call_may_end.wait()
+
+            self.other = asyncio.ensure_future(other_call())  # the agent's context
+            self.task = loop.create_future()
+            register_pending("task-a", self.task)
+            return Suspended((("i1", "task-a"),))
+
+        async def resume(self, agent, done):
+            seen["resumed"] = host.states.state(agent.id)
+            return Finished(None)
+
+    runner = LeavesACallRunning()
+    host = AgentHost(runner, stagger=FAST, collector=None)
+    run = asyncio.ensure_future(host.run([Agent("a", None)]))
+    await until(lambda: hasattr(runner, "task") and host.states.state("a") == AgentState.TOOL_WAIT)
+    other_call_may_end.set()
+    await runner.other
+    assert host.states.state("a") == AgentState.TOOL_WAIT
+    runner.task.set_result(1)
+    report = await run
+    assert report.agents[0].status == "done" and seen["resumed"] == AgentState.WORKING
 
 
 async def test_a_task_this_process_never_submitted_fails_the_agent():
