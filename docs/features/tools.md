@@ -598,8 +598,9 @@ transport sends a call again to a callee's side that restarted.
 - `runtime.add_listener(listener)` receives each task's
   [decision record](#the-decision-record).
 - `runtime.stats()` counts the tasks submitted, asked for again, failed and
-  refused, the runs whose worker was lost (`lost`), and the runs again after
-  one (`retries`). With a transport, it also counts the calls to other agents
+  refused, the runs whose worker was lost (`lost`), the runs again after one
+  (`retries`), and the outcomes read back from a campaign (`recalled`, see
+  [Campaigns](campaigns.md)). With a transport, it also counts the calls to other agents
   made, made again, answered, refused, timed out, and whose tasks the
   runtime cancelled at the callee.
 - Each call to another agent is an `execute_tool` span too, with

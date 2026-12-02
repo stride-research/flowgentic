@@ -25,6 +25,7 @@ from _basics import (
     count,
     dict_calls_then_answer,
     inputs,
+    reply,
     simulate,
     thread_session,
     tool_results,
@@ -42,7 +43,8 @@ HERE = Path(__file__).resolve().parent
 
 # While on, long_sim runs until its allocation ends; off, it returns at once.
 SLOW = {"on": False}
-# Set as an allocation ends: the simulations still running end with it.
+# Set once an allocation's session has cancelled its tasks: the simulations
+# still running end with it.
 GONE = threading.Event()
 
 
@@ -61,17 +63,27 @@ def long_sim(x: float) -> dict:
     count("long_sim")
     while SLOW["on"]:
         if GONE.wait(0.01):
-            # Its node is gone: the session has cancelled the task by the time
-            # this returns, and what it returns goes nowhere.
-            time.sleep(0.2)
+            # Its node is gone, and the session has cancelled the task: what it
+            # returns goes nowhere.
             return {"lost": True}
     count("long_sim ended")
     return {"y": 2 * x}
 
 
 async def end(allocation) -> None:
-    """End an allocation: its RHAPSODY session, and the tasks it still runs."""
-    GONE.set()
+    """End an allocation: its RHAPSODY session, and the tasks it still runs.
+    The session cancels them, then waits for its threads, which end once
+    ``GONE`` is set."""
+    for backend in allocation.session.backends.values():
+        cancel_all = backend.cancel_all_tasks
+
+        async def cancel_then_go(cancel_all=cancel_all):
+            try:
+                return await cancel_all()
+            finally:
+                GONE.set()
+
+        backend.cancel_all_tasks = cancel_then_go
     try:
         await allocation.session.close()
     finally:
@@ -139,6 +151,8 @@ def answer(output: LoopOutput) -> str:
         "spaces and ünïcode/%25 and %",
         "a//b/",
         "~tilde~",
+        "Upper/CASE^caret",
+        "lone \ud800 surrogate",
     ],
 )
 def test_a_file_store_keeps_any_key_in_a_file_of_its_own(tmp_path, key):
@@ -189,6 +203,40 @@ def test_a_file_store_put_replaces_whole_and_a_failed_put_leaves_the_old_value(t
     assert store.get("k") == "new"
     # Another FileStore on the directory, as in another process, reads it.
     assert FileStore(tmp_path).get("k") == "new"
+
+
+def test_a_file_store_keeps_keys_that_differ_only_in_case_apart(tmp_path):
+    """On a filesystem that ignores case, as macOS's does by default, ``A`` and
+    ``a`` would be one file: their names differ in more than case."""
+    store = FileStore(tmp_path, fsync=False)
+    keys = ["Agent-1", "agent-1", "AGENT-1", "a/B", "A/b"]
+    for key in keys:
+        store.put(key, key)
+    assert [store.get(k) for k in keys] == keys
+    assert store.keys() == sorted(keys)
+    names = [p.relative_to(tmp_path).as_posix().lower() for p in map(store.path, keys)]
+    assert len(set(names)) == len(keys)
+
+
+def test_a_file_store_refuses_a_key_part_too_long_for_a_file_name(tmp_path):
+    store = FileStore(tmp_path, fsync=False)
+    store.put("a" * 254, 1)  # 254 and its "~": 255 bytes
+    for key in ("a" * 255, "é" * 50, f"{'b' * 256}/c"):
+        with pytest.raises(ValueError, match="255"):
+            store.put(key, 1)
+    assert store.keys() == ["a" * 254]
+
+
+def test_a_file_store_lists_only_the_names_it_writes(tmp_path):
+    """Files and directories another program left in the store's directory, or
+    names that no key is written as, are not keys."""
+    store = FileStore(tmp_path, fsync=False)
+    store.put("d/k", 1)
+    for name in ("Upper~", "%FF~", "%2e~", "d/^~", "d/Mixed~"):
+        (tmp_path / name).write_bytes(pickle.dumps(0))
+    (tmp_path / "Dir").mkdir()
+    (tmp_path / "Dir" / "k~").write_bytes(pickle.dumps(0))
+    assert store.keys() == ["d/k"] and store.keys("D") == []
 
 
 def test_a_memory_store_lists_by_prefix():
@@ -577,3 +625,351 @@ def test_records_are_plain_dicts_a_later_version_can_read(tmp_path):
     data = pickle.loads(store.path("campaign/c/agents/a").read_bytes())
     assert data == {"status": "queued", "input": "go", "v": 1, "epoch": 1, "updated": data["updated"]}
     assert AgentRecord("a").status == "queued"
+
+
+# --- what the review found -------------------------------------------------------------
+
+
+async def test_an_agent_that_ends_as_its_host_leaves_keeps_its_end(tmp_path):
+    """An agent that answered as its host began to leave, its state still on
+    its way out of the store, has ended: it is recorded ``done``, with its
+    answer, not ``left`` with no state to resume from."""
+    deleting, release = threading.Event(), threading.Event()
+
+    class SlowDelete(FileStore):
+        def delete(self, key):
+            if "/state/" in key:
+                deleting.set()
+                release.wait(10)
+            super().delete(key)
+
+    store = SlowDelete(tmp_path, fsync=False)
+    first = await allocation(
+        store, transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)]
+    )
+    await first.host.start()
+    future = first.host.submit(Agent("a", "go"))
+    await until(deleting.is_set)
+    try:
+        report = await first.host.stop(leave=True)
+    finally:
+        release.set()
+    await first.session.close()
+    assert report.outcomes == {"done": 1}
+    result, output = future.result()
+    assert result.status == "done" and '{"y": 2.0}' in answer(output)
+    assert first.outputs == {"a": output}  # on_done got it
+    record = await first.campaign.record("a")
+    assert record.status == "done" and record.output == output
+
+
+async def test_the_runners_state_decides_whether_an_agent_resumes(tmp_path):
+    """A process can end after the runner saved an agent's state and before
+    the host wrote its record. The state decides: an agent whose record
+    lags resumes from it, and finds its task's outcome; one whose record says
+    suspended, but whose state is gone, starts again from its input."""
+
+    class LostRecord(FileStore):
+        def put(self, key, value):
+            if key.endswith("/agents/agent-0") and value.get("status") == "suspended":
+                raise OSError("the record's write is lost")
+            super().put(key, value)
+
+    tool = task_tool(simulate, suspend=True)
+    first = await allocation(
+        LostRecord(tmp_path, fsync=False), Paused(("simulate", {"x": 1.0})), [tool]
+    )
+    await first.host.start()
+    await first.campaign.add(inputs(2))
+    for agent in inputs(2):
+        first.host.submit(agent)
+    await until(lambda: first.model.waiting == 2)
+    await first.host.stop(leave=True)
+    first.model.answer.set()
+    await end(first)
+    assert [r.status for r in await first.campaign.agents()] == ["queued", "suspended"]
+    first.campaign.store.delete("loop/agent-1")  # its state is gone
+    assert RUNS["simulate"] == 2
+
+    second = await allocation(
+        FileStore(tmp_path, fsync=False), transport(("simulate", {"x": 1.0})), [tool]
+    )
+    report = await second.host.run(inputs(2))
+    await second.session.close()
+    assert report.outcomes == {"done": 2}
+    assert all('{"y": 2.0}' in answer(out) for out in second.outputs.values())
+    # agent-0 resumed and found its task; agent-1 started again and ran it.
+    assert RUNS["simulate"] == 3 and second.runtime.stats()["recalled"] == 1
+    assert len(second.model.calls) == 3  # 1 for agent-0, 2 for agent-1
+
+
+async def test_a_task_whose_kept_outcome_cannot_be_read_runs_again(tmp_path, caplog):
+    tool = task_tool(simulate, suspend=True)
+    first = await allocation(
+        FileStore(tmp_path, fsync=False), Paused(("simulate", {"x": 1.0})), [tool]
+    )
+    await first.host.start()
+    first.host.submit(Agent("a", "go"))
+    await until(lambda: first.model.waiting == 1)
+    await first.host.stop(leave=True)
+    first.model.answer.set()
+    await end(first)
+
+    class Unreadable(FileStore):
+        def get(self, key, default=MISSING):
+            if "/tasks/" in key:
+                raise OSError("the filesystem is away")
+            return super().get(key, default)
+
+    second = await allocation(
+        Unreadable(tmp_path, fsync=False), transport(("simulate", {"x": 1.0})), [tool]
+    )
+    report = await second.host.run([Agent("a", "go")])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and '{"y": 2.0}' in answer(
+        second.outputs["a"]
+    )
+    assert RUNS["simulate"] == 2 and second.runtime.stats()["recalled"] == 0
+    assert "could not read task a/" in caplog.text
+
+
+async def test_an_agent_its_caller_cancels_as_the_host_leaves_is_cancelled(tmp_path):
+    """A caller that cancels its agent's future just before the host leaves
+    ends the agent: ``cancelled``, recorded as ended, its state deleted."""
+    SLOW["on"] = True
+    first = await allocation(
+        FileStore(tmp_path, fsync=False),
+        transport(("long_sim", {"x": 1.0})),
+        [task_tool(long_sim, suspend=True)],
+    )
+    await first.host.start()
+    futures = [first.host.submit(a) for a in inputs(2)]
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+    futures[0].cancel()  # the host hears of it after the leave began
+    report = await first.host.stop(leave=True)
+    await end(first)
+    assert report.outcomes == {"cancelled": 1, "left": 1}
+    statuses = {r.id: r.status for r in await first.campaign.agents()}
+    assert statuses == {"agent-0": "cancelled", "agent-1": "suspended"}
+    assert first.campaign.store.keys() == ["loop/agent-1"]
+
+
+async def test_the_agents_of_a_run_can_leave(tmp_path):
+    """``stop(leave=True)`` from outside ends a ``run`` as the allocation
+    nears its end: its agents leave, those not started never start, and
+    ``run`` returns the report. The next allocation runs them all."""
+    SLOW["on"] = True
+    tool = task_tool(long_sim, suspend=True)
+    store = FileStore(tmp_path, fsync=False)
+    first = await allocation(
+        store, transport(("long_sim", {"x": 1.0})), [tool], max_live_agents=2
+    )
+    run = asyncio.ensure_future(first.host.run(inputs(3)))
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+    with pytest.raises(RuntimeError, match="fixed set"):
+        await first.host.stop()  # only a leave
+    report = await first.host.stop(leave=True)
+    assert (await run).outcomes == report.outcomes == {"left": 2}
+    await end(first)
+    assert [r.status for r in report.agents] == ["left", "left"]  # agent-2 never started
+    assert [r.status for r in await first.campaign.agents()] == [
+        "suspended",
+        "suspended",
+    ]
+
+    SLOW["on"] = False
+    second = await allocation(store, transport(("long_sim", {"x": 1.0})), [tool])
+    report = await second.host.run(inputs(3))
+    await second.session.close()
+    assert report.outcomes == {"done": 3} and RUNS["long_sim"] == 5
+
+
+async def test_a_leave_makes_what_a_draining_stop_has_left_leave(tmp_path):
+    SLOW["on"] = True
+    first = await allocation(
+        FileStore(tmp_path, fsync=False),
+        transport(("long_sim", {"x": 1.0})),
+        [task_tool(long_sim, suspend=True)],
+        max_live_agents=1,
+    )
+    await first.host.start()
+    futures = [first.host.submit(a) for a in inputs(2)]
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 1)
+    draining = asyncio.ensure_future(first.host.stop())
+    await asyncio.sleep(0.05)
+    assert not draining.done()
+    report = await first.host.stop(leave=True)
+    assert (await draining) is report
+    await end(first)
+    assert report.outcomes == {"left": 2}
+    assert [f.result()[0].status for f in futures] == ["left", "left"]
+    assert [r.status for r in await first.campaign.agents()] == ["suspended"]
+
+
+async def test_a_host_flushes_its_records_before_it_returns(tmp_path):
+    """Writes of the records on their way when the host stops land before
+    ``stop`` returns, as they must before the process ends."""
+
+    class SlowRecords(FileStore):
+        def put(self, key, value):
+            if "/agents/" in key:
+                time.sleep(0.2)
+            super().put(key, value)
+
+    store = SlowRecords(tmp_path, fsync=False)
+    campaign = Campaign(store, "c")
+
+    class Quick:
+        async def start(self, agent):
+            return Finished("ran")
+
+        resume = start
+
+    async with AgentHost(Quick(), stagger=FAST, campaign=campaign) as host:
+        for agent in inputs(3):
+            host.submit(agent)
+    assert [r.status for r in await Campaign(FileStore(tmp_path), "c").agents()] == [
+        "done"
+    ] * 3
+
+
+async def test_a_resumed_agents_later_turns_take_the_new_runners_token(tmp_path):
+    """The pending call keeps the key the first runner gave it, so its kept
+    outcome is found; the turns after it are keyed by the runner that resumed
+    the agent, so they never meet a turn the first runner made after it saved
+    the agent."""
+    tool = task_tool(simulate, suspend=True)
+
+    def two_turns(messages):
+        done = len(tool_results(messages))
+        if done < 2:
+            return reply(calls=[(f"call-{done}", "simulate", {"x": float(done + 1)})])
+        return "answer"
+
+    first = await allocation(
+        FileStore(tmp_path, fsync=False), Paused(("simulate", {"x": 1.0})), [tool]
+    )
+    await first.host.start()
+    first.host.submit(Agent("a", "go"))
+    await until(lambda: first.model.waiting == 1)
+    await first.host.stop(leave=True)
+    first.model.answer.set()
+    await end(first)
+    (kept,) = FileStore(tmp_path).keys("campaign/screen/tasks/")
+
+    second = await allocation(
+        FileStore(tmp_path, fsync=False), ScriptedTransport(two_turns), [tool]
+    )
+    report = await second.host.run([Agent("a", "go")])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and second.runtime.stats()["recalled"] == 1
+    (later,) = second.tasks  # the second turn's task: the first was recalled
+    token = second.runner._token
+    assert later.info.key.startswith(f"a/{token}-") and not kept.startswith(
+        f"campaign/screen/tasks/a/{token}"
+    )
+
+
+async def test_only_a_tasks_own_outcome_is_kept():
+    """A task that returned, or raised its own error, is kept; one refused by
+    its order, or whose placement failed, is not: it runs again."""
+    campaign = Campaign(MemoryStore(), "c")
+
+    class RefuseNegative:
+        async def admit(self, info):
+            if info.args["x"] < 0:
+                raise RuntimeError("over budget")
+
+        def done(self, info):
+            pass
+
+    def place(info):
+        if info.args["x"] == 99:
+            raise RuntimeError("no node")
+        return None
+
+    session = await thread_session()
+    runtime = ToolRuntime(
+        session, campaign=campaign, order=RefuseNegative(), place=place
+    )
+    ok, fails = task_tool(simulate), task_tool(broken)
+    futures = [
+        runtime.submit(ok, "a", "c1", {"x": 1.0}),
+        runtime.submit(fails, "a", "c2", {"x": 1.0}),
+        runtime.submit(ok, "a", "c3", {"x": -1.0}),
+        runtime.submit(ok, "a", "c4", {"x": 99.0}),
+    ]
+    await asyncio.wait(futures)
+    await campaign.flush()
+    await session.close()
+    assert sorted(campaign.store._store.keys("campaign/c/tasks/")) == [
+        "campaign/c/tasks/a/c1",
+        "campaign/c/tasks/a/c2",
+    ]
+    kept = await campaign.task_outcome("a/c2")
+    assert not kept.ok and isinstance(kept.error, ValueError) and kept.tool == "broken"
+
+
+async def test_a_tasks_outcome_stands_when_its_put_is_cancelled():
+    """A task that ended has ended: a cancel while its outcome goes to the
+    campaign stops the wait, not the put, and the task keeps its value."""
+    putting, release = threading.Event(), threading.Event()
+
+    class SlowPut(MemoryStore):
+        def put(self, key, value):
+            if "/tasks/" in key:
+                putting.set()
+                release.wait(10)
+            super().put(key, value)
+
+    campaign = Campaign(SlowPut(), "c")
+    session = await thread_session()
+    runtime = ToolRuntime(session, campaign=campaign)
+    job = runtime.submit(task_tool(simulate), "a", "c1", {"x": 1.0})
+    await until(putting.is_set)
+    job.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    assert await job == {"y": 2.0}
+    await campaign.flush()
+    await session.close()
+    assert (await campaign.task_outcome("a/c1")).value == {"y": 2.0}
+
+
+async def test_recall_takes_only_an_outcome_kept_for_the_same_call(tmp_path, caplog):
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
+    session = await thread_session()
+    tool = task_tool(simulate)
+    info = SimpleNamespace(tool="simulate", agent_id="a", args={"x": 1.0})
+    await campaign.keep_task("a/s-0/c1", info, "uid-1", value={"y": 2.0})
+    runtime = ToolRuntime(session, campaign=campaign)
+    assert not await runtime.recall(
+        tool, "a", "c1", {"x": 3.0}, scope="s-0"
+    )  # other args
+    assert "kept task a/s-0/c1 for another call" in caplog.text
+    assert not await runtime.recall(
+        task_tool(broken), "a", "c1", {"x": 1.0}, scope="s-0"
+    )  # another tool
+    assert not await runtime.recall(
+        tool, "a", "c2", {"x": 1.0}, scope="s-0"
+    )  # nothing kept
+    assert await runtime.recall(tool, "a", "c1", {"x": 1.0}, scope="s-0")
+    assert not await runtime.recall(
+        tool, "a", "c1", {"x": 1.0}, scope="s-0"
+    )  # known now
+    assert runtime.stats()["recalled"] == 1
+    assert await runtime.submit(tool, "a", "c1", {"x": 1.0}, scope="s-0") == {"y": 2.0}
+    assert "simulate" not in RUNS
+    await session.close()
+
+
+async def test_an_error_that_cannot_be_unpickled_is_kept_as_a_runtime_error(tmp_path):
+    class Local(Exception):  # a class pickle cannot find again
+        pass
+
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
+    info = SimpleNamespace(tool="broken", agent_id="a", args={"x": 1.0})
+    await campaign.keep_task("a/c1", info, None, error=Local("no convergence"))
+    kept = await Campaign(FileStore(tmp_path, fsync=False), "c").task_outcome("a/c1")
+    assert not kept.ok and type(kept.error) is RuntimeError
+    assert "Local" in str(kept.error) and "no convergence" in str(kept.error)

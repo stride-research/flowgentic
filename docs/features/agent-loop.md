@@ -93,7 +93,9 @@ on a laptop.
   callee's task id under `agent_tasks`, and a resume that finds no reply in
   the runtime fetches the reply by that id, without sending again.
 - **It deletes an agent's state when the agent ends,** however it ends, the
-  host's cancelling it while it waits included. The store holds the agents
+  host's cancelling it while it waits included. An agent that leaves its host
+  (`stop(leave=True)`) has not ended: its state stays, for the process it
+  resumes in (see [Campaigns](campaigns.md)). The store holds the agents
   that are suspended, or running since a suspension: what a Dragon dictionary,
   whose size is fixed, needs. An agent that never suspends never touches the
   store. An agent that ends by itself waits for its state to go, off the event

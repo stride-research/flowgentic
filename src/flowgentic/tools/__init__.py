@@ -794,14 +794,27 @@ class ToolRuntime:
 		another process, so that ``submit`` returns it and runs nothing. Whether
 		it did. A call this process knows already, or one the campaign kept for
 		another tool or other arguments under the same key, is left alone: the
-		call then runs as ``submit`` runs it."""
+		call then runs as ``submit`` runs it. So is one whose outcome the
+		campaign cannot read: the error is logged."""
 		key = self.key(agent_id, call_id, scope)
 		if self.campaign is None or self._known(key):
 			return False
-		kept = await self.campaign.task_outcome(key)
-		if kept is None or self._known(key):  # or submitted meanwhile
+		try:
+			kept = await self.campaign.task_outcome(key)
+			if kept is None or self._known(key):  # or submitted meanwhile
+				return False
+			same = kept.tool == tool.name and kept.args == dict(args)
+		except Exception as exc:
+			log.warning(
+				"could not read task %s's outcome from campaign %s (%s: %s); it "
+				"runs again",
+				key,
+				self.campaign.name,
+				type(exc).__name__,
+				exc,
+			)
 			return False
-		if kept.tool != tool.name or kept.args != dict(args):
+		if not same:
 			log.warning(
 				"the campaign kept task %s for another call (%s); it runs again",
 				key,
@@ -825,9 +838,16 @@ class ToolRuntime:
 	async def _keep(
 		self, info: TaskInfo, uid: str | None, value: Any = None, error: Any = None
 	) -> None:
-		"""Put the task's outcome in the campaign, if the runtime has one."""
-		if self.campaign is not None:
-			await self.campaign.keep_task(info.key, info, uid, value, error)
+		"""Put the task's outcome in the campaign, if the runtime has one. The
+		task has ended: a cancel meanwhile stops the wait, not the put, and
+		the task's outcome stands."""
+		if self.campaign is None:
+			return
+		put = self.campaign.keep_task(info.key, info, uid, value, error)
+		try:
+			await asyncio.shield(put)
+		except asyncio.CancelledError:
+			pass
 
 	def _loop_now(self) -> asyncio.AbstractEventLoop:
 		"""The running event loop, else, as when ``submit`` is called again for

@@ -82,7 +82,8 @@ host can also take agents one at a time, as they arrive, between `start` and
 ## What it reports
 
 `run` returns a `HostReport`: each agent's status (`done`, `failed` or
-`interrupted`), error, times and suspensions; the count of each status
+`interrupted`, and `cancelled` or `left` when the host stops it), error, times
+and suspensions; the count of each status
 (`outcomes`); the agent-seconds spent in each state; the event loop's lag
 (time-weighted p99, maximum, share of time over 100 ms); and the collector's
 pauses by generation. Its `collector["freeze"]` gives when the host froze
@@ -421,6 +422,17 @@ async with host:  # start(); on an error, stop(drain=False)
     Cancelling `stop` ends the host as cancelling `run` does. `stop` ends what
     `start` began: while `run` or `run_indexed` runs, it raises
     `RuntimeError`, and cancelling `run` ends a run early.
+  **`stop(leave=True)`** ends the host without ending its agents, as before
+  the end of an allocation: each live agent leaves as `left`, its runner keeps
+  its state, and the tasks it waits on run on, except those its task order has
+  not admitted yet, which are withdrawn. The waiting agents are withdrawn as
+  `left`. `on_done` receives none of them. It also makes the agents of `run`
+  and `run_indexed` leave, called from outside them, and those not started
+  never start. A caller that cancels its agent's future ends it as
+  `cancelled`, even as the host leaves. A host given a campaign
+  (`AgentHost(campaign=...)`) resumes them in the next allocation, and gives
+  an agent that ended there its recorded result, with `recorded=True`: see
+  [Campaigns](campaigns.md).
 - **The report** keeps aggregate counts, as `run_indexed`'s does: `agents` is
   empty, since each result went to its future and to `on_done`, and
   `outcomes` counts every agent submitted once, those withdrawn before they

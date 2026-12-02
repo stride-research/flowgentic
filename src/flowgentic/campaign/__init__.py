@@ -15,22 +15,26 @@ task that ended is run again.
   each suspension and at its end, and reads it before the agent runs.
   ``ToolRuntime(campaign=...)`` writes each task's outcome before its agent is
   told. ``add`` queues agents, for a campaign whose agents are listed before
-  any runs. One process holds a campaign at a time: ``open``, which the host
-  calls, takes the next ``epoch``, and every record it writes carries it.
+  any runs. One process should hold a campaign at a time: ``open``, which the
+  host calls, takes the next ``epoch``, and every record it writes carries
+  it, but nothing yet stops an older process that still runs.
 - **Leaving and resuming.** At the end of an allocation, ``stop(leave=True)``
   ends the host and leaves its agents as they are: each keeps its state and
   its record. A process killed meanwhile leaves them at their last
   suspension. In the next allocation, the same agents, submitted to a host
   with the same campaign, go on: one that ended is not run again (its future
-  gets the recorded result and output), one suspended resumes from its state,
-  its tasks that ended found and the others run again under the same keys,
-  and one queued or never seen starts.
+  gets the recorded result and output); one whose runner saved its state
+  resumes from it, its tasks that ended found and the others run again under
+  the same keys; and any other starts, from its recorded input if it is
+  submitted with none. The runner's state decides, not the record, which a
+  process killed between the two writes leaves behind.
 
 Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
 ``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
-``tasks/<task key>``, and ``state/``, the runner's. Values are dicts of plain
-values, the input, output and task values pickled within them, so that a
-record written by one version is read by the next.
+``tasks/<task key>``, and ``state/``, the runner's. A record is a dict of
+plain values, so that a later version reads its fields; its input, output,
+interruptions and task values are pickled as they are, and reading them needs
+their classes, Flowgentic's ``LoopOutput`` and ``Interruption`` among them.
 
 Listing the agents (``agents``) needs a store that lists its keys, as
 ``MemoryStore`` and ``FileStore`` do. The store's calls run off the event loop:
@@ -139,6 +143,7 @@ class Campaign:
 		# The last write of each agent's record, so that its writes land in
 		# the order they were made, whoever stops waiting for them.
 		self._writes: dict[str, asyncio.Future] = {}
+		self._kept: set[asyncio.Future] = set()  # tasks' outcomes on their way
 
 	# --- the campaign ----------------------------------------------------------
 
@@ -236,9 +241,12 @@ class Campaign:
 		return self._write(agent.id, data)
 
 	async def flush(self) -> None:
-		"""Wait for the records' writes on their way."""
-		while self._writes:
-			await asyncio.gather(*self._writes.values(), return_exceptions=True)
+		"""Wait for the writes on their way: agents' records and tasks'
+		outcomes."""
+		while self._writes or self._kept:
+			await asyncio.gather(
+				*self._writes.values(), *self._kept, return_exceptions=True
+			)
 
 	def _write(self, agent_id: str, data: dict) -> asyncio.Future:
 		"""Write the agent's record, after its earlier writes, as a task of its
@@ -301,19 +309,21 @@ class Campaign:
 			t_end=data.get("t_end", 0.0),
 		)
 
-	async def keep_task(
+	def keep_task(
 		self,
 		key: str,
 		info: TaskInfo,
 		uid: str | None,
 		value: Any = None,
 		error: BaseException | None = None,
-	) -> None:
-		"""Keep a task's outcome: its value, or, given ``error``, its error. A
-		value that cannot be pickled is not kept, nor is an error, which is kept
-		as a ``RuntimeError`` with its type and message when it cannot be
-		unpickled as it is. A store that fails is logged: the task's outcome
-		stands, and only a process that resumes its agent runs it again."""
+	) -> asyncio.Future:
+		"""Keep a task's outcome: its value, or, given ``error``, its error. The
+		put begins now, as a task of its own, which ``flush`` waits for: a
+		caller that stops waiting leaves it to land. A value that cannot be
+		pickled is not kept, nor is an error, which is kept as a
+		``RuntimeError`` with its type and message when it cannot be unpickled
+		as it is. A store that fails is logged: the task's outcome stands, and
+		only a process that resumes its agent runs it again."""
 		data = {
 			"v": _VERSION,
 			"tool": info.tool,
@@ -326,6 +336,12 @@ class Campaign:
 			"epoch": self.epoch,
 			"t_end": time.time(),
 		}
+		put = asyncio.ensure_future(self._keep_task(key, data))
+		self._kept.add(put)
+		put.add_done_callback(self._kept.discard)
+		return put
+
+	async def _keep_task(self, key: str, data: dict) -> None:
 		try:
 			await self._call("put", self.task_key(key), data)
 		except Exception as exc:

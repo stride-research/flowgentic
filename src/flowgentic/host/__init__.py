@@ -178,7 +178,12 @@ Step = Finished | Suspended | Interrupted
 
 
 class Runner(Protocol):
-	"""How a host drives one framework's agents."""
+	"""How a host drives one framework's agents.
+
+	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
+	the agent's state from a suspension, maybe another process's. A host with
+	a campaign resumes such an agent, with no tasks done, and starts every
+	other; with no ``saved``, it starts them all (``LoopRunner`` has one)."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -748,19 +753,26 @@ class AgentHost:
 
 		With ``leave``, which drains nothing, each live agent leaves instead
 		of ending: it stops as a cancel would stop it, but as ``left``, its
-		runner keeps its saved state and its tasks are not cancelled for it, so
-		that it can resume in another process; ``on_done`` does not receive it,
-		and a campaign's record keeps its last suspension. Each waiting one is
-		withdrawn as ``left``. ``stop(leave=True)`` while a ``stop()`` drains
-		makes what is left leave.
+		runner keeps its saved state and its tasks run on, so that it can
+		resume in another process; ``on_done`` does not receive it, and a
+		campaign's record keeps its last suspension. Only the tasks it waits on
+		that their order has not admitted yet are withdrawn, as when a wait is
+		cancelled: they run in the process it resumes in. Each waiting agent
+		is withdrawn as ``left``. An agent whose caller cancelled its future
+		ends as ``cancelled`` all the same. ``stop(leave=True)`` while a
+		``stop()`` drains makes what is left leave.
 
 		``stop`` ends what ``start`` began: while ``run`` or ``run_indexed``
 		runs, it raises ``RuntimeError``, as it does in one of the host's own
-		agents, which would wait for its own end."""
+		agents, which would wait for its own end. ``stop(leave=True)`` is the
+		exception: from outside the host's agents, it makes the agents of
+		``run`` and ``run_indexed`` leave, as before the end of an allocation.
+		Those not started yet never start, and ``run`` returns the report, as
+		``stop`` does."""
 		s = self._session
 		if s is None:
 			raise RuntimeError("this host is not running")
-		if s.mode != _SERVED:
+		if s.mode != _SERVED and not leave:
 			raise RuntimeError(
 				"this host runs a fixed set of agents: run returns once they have "
 				"ended, and cancelling it cancels them"
@@ -1038,7 +1050,8 @@ class AgentHost:
 			if result.status == "pending" and s.mode != _RUN:
 				# Cancelled before its first step: it never started. Agents of
 				# run stay pending, as when run is cancelled.
-				result.status = "left" if s.leaving else "cancelled"
+				by_caller = future is not None and future.cancelled()
+				result.status = "left" if s.leaving and not by_caller else "cancelled"
 				self.states.enter(agent_id, AgentState.DONE)
 			s.outcomes["left" if result.status == "left" else "cancelled"] += 1
 		elif (exc := task.exception()) is not None:
@@ -1095,8 +1108,11 @@ class AgentHost:
 				_, entry = queue.popitem(last=False)
 				self._withdraw(s, entry)
 
-	def _withdraw(self, s: _Session, entry: _Submitted) -> None:
-		"""End a submitted agent that never started, as ``cancelled``: it
+	def _withdraw(
+		self, s: _Session, entry: _Submitted, status: str | None = None
+	) -> None:
+		"""End a submitted agent that never started, as ``cancelled``, or as
+		``left`` when the host's agents leave, unless ``status`` says: it
 		leaves its group's queue at once, with its future and its context."""
 		agent = entry.agent
 		entry.agent = entry.context = None
@@ -1106,7 +1122,8 @@ class AgentHost:
 		s.ids.discard(agent.id)
 		self.states.enter(agent.id, AgentState.DONE)
 		self.states._retire(agent.id)
-		status = "left" if s.leaving else "cancelled"
+		if status is None:
+			status = "left" if s.leaving else "cancelled"
 		s.outcomes[status] += 1
 		if not entry.future.done():
 			result = AgentResult(agent.id, status=status, group=entry.group.name)
@@ -1120,9 +1137,14 @@ class AgentHost:
 		if not future.cancelled() or s.ended:
 			return
 		if entry.task is not None:
+			# Its caller ends it, even as the host's agents leave: it does not
+			# leave, and a leave after this does not reach it.
+			handle = s.handles.pop(entry.task, None)
+			if handle is not None:
+				handle.leaving = False
 			entry.task.cancel()
 		elif entry.agent is not None:
-			self._withdraw(s, entry)
+			self._withdraw(s, entry, "cancelled")
 
 	def _end(self, s: _Session) -> HostReport:
 		s.ended = True
@@ -1267,15 +1289,19 @@ class AgentHost:
 	async def _first_step(
 		self, agent: Agent, record: Any, result: AgentResult
 	) -> tuple[Step, Agent]:
-		"""Start the agent, or resume it from its runner's state when its
-		campaign's record says it suspended; the step, and the agent as run. An
-		agent submitted with no input takes its recorded one."""
-		if record is None:
+		"""Start the agent or, in a campaign, resume it from the state its runner
+		saved at its last suspension, in this process or an earlier one; the
+		step, and the agent as run. The runner's state decides, not the record,
+		which may lag it: a process can end between the two writes. An agent
+		submitted with no input takes its recorded one."""
+		if self.campaign is None:
 			return await self.runner.start(agent), agent
-		result.suspensions = record.suspensions
-		if agent.input is None and record.input is not None:
-			agent = Agent(agent.id, record.input, agent.config)
-		if record.status == "suspended":
+		if record is not None:
+			result.suspensions = record.suspensions
+			if agent.input is None and record.input is not None:
+				agent = Agent(agent.id, record.input, agent.config)
+		saved = getattr(self.runner, "saved", None)
+		if saved is not None and await saved(agent.id):
 			return await self.runner.resume(agent, {}), agent
 		return await self.runner.start(agent), agent
 

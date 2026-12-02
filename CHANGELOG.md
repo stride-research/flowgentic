@@ -79,18 +79,22 @@ agent sooner than 0.7.1 did.
   suspension or how it ended, the tasks it waits on and its output; for each
   task, its outcome. `AgentHost(campaign=...)` reads an agent's record before
   it runs, so that in the next allocation an agent that ended is not run
-  again, one suspended resumes from its runner's state, and one queued
+  again, one whose runner saved its state resumes from it, and any other
   starts. `ToolRuntime(campaign=...)` keeps each task's outcome before its
   agent is told, and `LoopRunner` has the runtime recall a resumed agent's
-  pending tasks, so a task that ended is not run again. Docs: "Campaigns".
+  pending tasks (`ToolRuntime.recall`), so a task that ended is not run
+  again. Docs: "Campaigns".
 - **`FileStore`**, a key-value store on a directory, one file per key, written
   with an atomic rename: it outlives the process and the allocation.
-  `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys.
+  `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys, sorted.
 - **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
-  each leaves as `left`, its runner keeps its state, and its tasks are not
-  cancelled for it, so it can resume in another process.
-  `flowgentic.host.AgentResult` has `recorded`, and `ToolRuntime.stats()` has
-  `recalled`.
+  each leaves as `left`, its runner keeps its state, and its tasks run on,
+  so it can resume in another process. It ends a `run` too.
+- `AgentResult.recorded`: the result came from a campaign's record, and
+  nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
+  from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
+  agent's state; a runner may have one, and a host with a campaign resumes
+  an agent only when it says so.
 
 ### Changed
 

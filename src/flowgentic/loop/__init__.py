@@ -419,6 +419,13 @@ class LoopRunner:
 			fresh=fresh,
 		)
 
+	async def saved(self, agent_id: str) -> bool:
+		"""Whether the store holds the agent's state, saved at its last
+		suspension, by this runner or by another on the same store: a host
+		with a campaign resumes the agent if so, and starts it if not."""
+		await self._settled(agent_id)
+		return bool(await self._stored("contains", self.key(agent_id)))
+
 	def close(self) -> None:
 		"""End the threads that run sync inline tools and call the store, once
 		their calls end; a later run makes new ones. They end, too, when the
@@ -1041,7 +1048,10 @@ class LoopRunner:
 	async def _finish(self, agent_id: str) -> None:
 		"""The agent ended by itself, finished or failed: delete its state off the
 		event loop, then tell the fleet. If this task is cancelled meanwhile, the
-		delete goes on all the same, and the fleet is told once."""
+		delete goes on all the same, and the fleet is told once. An agent that
+		leaves its host meanwhile has ended all the same: its end stands, and
+		the cancel is not raised, so that its host records the end rather than
+		a leave that its deleted state could not resume from."""
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
@@ -1049,7 +1059,11 @@ class LoopRunner:
 				if call is not None:
 					# ``wait`` neither cancels the call with this task, nor raises its
 					# error: ``_deleted`` takes it.
-					await asyncio.wait({call})
+					try:
+						await asyncio.wait({call})
+					except asyncio.CancelledError:
+						if not _agents.leaving():
+							raise
 		finally:
 			self._tell_fleet(agent_id)
 
