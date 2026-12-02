@@ -44,7 +44,7 @@ predate this changelog, so their changes are not listed here.
 - **The lineage of called runs.** A run that an agent tool's call started
   carries its caller's run id, the agent id the call named (its logical
   agent, as distinct from its run id), its conversation and the call's hop
-  count into its `AgentResult` (`caller`, `agent_id`, `conversation`,
+  count into its `AgentResult` (`caller`, `callee`, `conversation`,
   `hops`), which its future and `on_done` receive, and onto its
   `invoke_agent` span (`flowgentic.agent.caller`, `gen_ai.agent.name`,
   `gen_ai.conversation.id`, `flowgentic.agent.hops`), which joins the

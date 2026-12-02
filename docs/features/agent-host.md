@@ -538,7 +538,7 @@ process, through `InProcessAgents(host, group="called")`
   runs from its batch.
 - **A called run's result names its caller.** A run that an agent tool's
   call started (submitted in `Incoming.context()`) carries its lineage in
-  its result: `caller`, the caller's run id; `agent_id`, the agent id the
+  its result: `caller`, the caller's run id; `callee`, the agent id the
   call named; `conversation`; and `hops`, the call's hop count. Others have
   `None` and 0 ([Calls to other agents](tools.md#calls-to-other-agents)).
 - `host.groups` holds the groups given. Each run, or each `start`, reads it

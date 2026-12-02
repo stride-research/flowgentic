@@ -65,7 +65,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 from opentelemetry import context as otel_context
 from pydantic import BaseModel, Field
 
-from flowgentic import _telemetry
+from flowgentic import _agents, _telemetry
 from flowgentic._agents import _incoming
 
 if TYPE_CHECKING:
@@ -377,7 +377,7 @@ class Incoming:
 	``AgentHost.submit`` runs the agent in a copy of the caller's context, so
 	its own calls find this one there (``incoming()``), its spans join the
 	caller's trace, and its host records its lineage in its ``AgentResult``
-	(``caller``, ``agent_id``, ``conversation`` and ``hops``) and on its
+	(``caller``, ``callee``, ``conversation`` and ``hops``) and on its
 	``invoke_agent`` span. The lineage is the first run's to start in the
 	call's context: an agent that the run submits to a host itself inherits
 	the call for its own calls (their hop count, deadline and give-up), but
@@ -477,7 +477,7 @@ def _enter(call: Incoming) -> None:
 def incoming() -> Incoming | None:
 	"""The call that started the current run, or ``None`` for a run no call
 	started."""
-	return _incoming.get()
+	return _agents.incoming()
 
 
 # --- trace context over a transport ------------------------------------------------
@@ -485,12 +485,13 @@ def incoming() -> Incoming | None:
 
 def write_trace(carrier: dict[str, str] | None = None) -> dict[str, str]:
 	"""Write the current trace context into ``carrier``, a new dict by
-	default, and return it: W3C trace context (``traceparent``, and
-	``tracestate`` if any), as the process's propagators write it.
+	default, and return it, as the process's propagators write it: by
+	default, W3C trace context (``traceparent``, and ``tracestate`` if any)
+	and baggage, if any. What they wrote into ``carrier`` before goes first.
 
 	A transport carries it with a message, as the runtime fills
 	``AgentCall.trace`` from the call's ``execute_tool`` span. With no span
-	current, as with no OpenTelemetry SDK, it writes nothing."""
+	current, as with no OpenTelemetry SDK, it writes no trace context."""
 	return _telemetry.inject_context(carrier)
 
 

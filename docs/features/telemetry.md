@@ -81,8 +81,12 @@ A run that another agent called, through an [agent
 tool](tools.md#calls-to-other-agents), is a child of its caller's
 `execute_tool` span, in the caller's trace, also across processes when the
 transport carries the call's trace context. Its span carries its lineage, as
-its `AgentResult` does: the four attributes above that name a called run. A
-run that no call started has none of them.
+its `AgentResult` does: the four attributes above that name a called run,
+those the call carried. A run that no call started has none of them. A
+called run's `gen_ai.conversation.id` is the conversation its call
+continues, as A2A's context id, while the `chat` spans of its model calls
+through the [fleet](fleet.md#what-it-reports), under its span, carry the
+run's own id there, as every run's do.
 
 A failed agent's span also records its exception, as an `exception` event,
 and its status description is the error. An interrupted agent's span, such as

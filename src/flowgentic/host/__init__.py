@@ -218,12 +218,15 @@ class AgentResult:
 
 	A run that another agent called carries its lineage, from the call that
 	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
-	id; ``agent_id``, the agent id the call named, the run's logical agent, as
+	id; ``callee``, the agent id the call named, the run's logical agent, as
 	distinct from its own ``id``; ``conversation``, the conversation the
 	call's message continues, if any; and ``hops``, the call's hop count, the
-	calls before it in its chain, as the caller's call record has it. A run
-	that no call started has ``None`` for each, and 0 hops, as has a run that
-	such a run called: ``caller`` tells the two apart.
+	calls before it in its chain. ``caller``, ``callee`` and ``hops`` match
+	the caller's call record (``AgentCallRecord``). A called run has a
+	``callee``; ``caller`` is ``None`` if the transport carried none. A run
+	that no call started has ``None`` for each, and 0 hops, as has a run
+	that such a run called directly: both have 0 hops, and only the second
+	has a ``callee`` and a ``caller``.
 	"""
 
 	id: str
@@ -236,28 +239,34 @@ class AgentResult:
 	callback_error: str | None = None
 	group: str | None = None
 	caller: str | None = None
-	agent_id: str | None = None
+	callee: str | None = None
 	conversation: str | None = None
 	hops: int = 0
 
 
-def _lineage(result: AgentResult, came: Incoming | None) -> dict[str, Any]:
+def _lineage(result: AgentResult, came: Incoming | None) -> None:
 	"""Copy into ``result`` the lineage of the call that started its run, if
-	one did; the attributes its ``invoke_agent`` span takes for it, those
-	that are set. ``came`` is the call in the run's context, which an agent
-	that a called run submits inherits: only the run the call started takes
-	its lineage."""
-	if came is None or not came._started(result.id):
-		return {}
-	result.caller, result.agent_id = came.caller, came.agent_id
-	result.conversation, result.hops = came.conversation, came.hops
+	one did. ``came`` is the call in the run's context, which an agent that a
+	called run submits inherits: only the run the call started takes its
+	lineage."""
+	if came is not None and came._started(result.id):
+		result.caller, result.callee = came.caller, came.agent_id
+		result.conversation, result.hops = came.conversation, came.hops
+
+
+def _lineage_attributes(result: AgentResult) -> dict[str, Any]:
+	"""A called run's lineage, as its ``invoke_agent`` span's attributes:
+	those that are set, and the hop count with them. None for a run that no
+	call started."""
 	attributes = {
-		_telemetry.AGENT_CALLER: came.caller,
-		_telemetry.GEN_AI_AGENT_NAME: came.agent_id,
-		_telemetry.GEN_AI_CONVERSATION_ID: came.conversation,
-		_telemetry.AGENT_HOPS: came.hops,
+		_telemetry.AGENT_CALLER: result.caller,
+		_telemetry.GEN_AI_AGENT_NAME: result.callee,
+		_telemetry.GEN_AI_CONVERSATION_ID: result.conversation,
 	}
-	return {k: v for k, v in attributes.items() if v is not None}
+	attributes = {k: v for k, v in attributes.items() if v is not None}
+	if attributes or result.hops:
+		attributes[_telemetry.AGENT_HOPS] = result.hops
+	return attributes
 
 
 @dataclass(frozen=True, slots=True)
@@ -891,6 +900,9 @@ class AgentHost:
 	) -> None:
 		"""Start ``agent`` in a slot of ``g``."""
 		result = AgentResult(agent.id, group=g.name)
+		# From the context the agent will run in: its own, once submitted, or
+		# this one, which its task copies.
+		_lineage(result, _agents.incoming(context))
 		if s.mode == _RUN:
 			s.results.append(result)
 		elif s.mode == _INDEXED:
@@ -1148,7 +1160,7 @@ class AgentHost:
 			attributes={
 				_telemetry.GEN_AI_OPERATION_NAME: _telemetry.INVOKE_AGENT,
 				_telemetry.GEN_AI_AGENT_ID: agent.id,
-				**_lineage(result, _agents.incoming()),
+				**_lineage_attributes(result),
 			},
 		) as span:
 			try:

@@ -366,9 +366,14 @@ def content_on_spans() -> bool:
 
 def inject_context(carrier: dict[str, str] | None = None) -> dict[str, str]:
 	"""Write the current trace context into ``carrier``, a new dict by default,
-	as a W3C carrier, and return it: a picklable dict of strings."""
+	as a W3C carrier, and return it: a picklable dict of strings. What the
+	propagators wrote there before goes first, so a carrier used again holds
+	no stale context."""
 	if carrier is None:
 		carrier = {}
+	else:
+		for name in propagate.get_global_textmap().fields:
+			carrier.pop(name, None)
 	propagate.inject(carrier)
 	return carrier
 

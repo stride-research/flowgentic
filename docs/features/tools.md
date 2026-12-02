@@ -524,14 +524,16 @@ async with serving:                       # serves calls while the batch runs
   run id, the agent id the call named (the run's logical agent, as distinct
   from its own run id), the conversation the message continues, and the
   call's hop count. Its host records them in the run's `AgentResult`
-  (`caller`, `agent_id`, `conversation` and `hops`), which its future and
-  `on_done` receive, and on its `invoke_agent` span, a child of the caller's
-  `execute_tool` span, in the caller's trace. They match the caller's call
-  record: its `caller`, `callee` and `hops`. A run that no call started has
-  `None` for each and 0 hops, as has a run that such a run called, which
-  names its caller. An agent that a called run submits to a host itself is
-  not a called run: it has no lineage, though its own calls carry the called
-  run's hop count and deadline.
+  (`caller`, `callee`, `conversation` and `hops`), which its future and
+  `on_done` receive, also when the run is withdrawn or cancelled before it
+  starts, and on its `invoke_agent` span, a child of the caller's
+  `execute_tool` span, in the caller's trace. `caller`, `callee` and `hops`
+  match the caller's call record. A called run has a `callee`; its `caller`
+  is `None` when the transport carried none. A run that no call started has
+  `None` for each, and 0 hops, as has a run that such a run called
+  directly: only the second has a `callee`. An agent that a called run
+  submits to a host itself is not a called run: it has no lineage, though
+  its own calls carry the called run's hop count and deadline.
 
 The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the

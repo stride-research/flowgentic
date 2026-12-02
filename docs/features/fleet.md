@@ -485,7 +485,10 @@ SDK:
   reported (`gen_ai.usage.input_tokens`, `output_tokens`,
   `cache_read.input_tokens`, `reasoning.output_tokens`; a breakdown of zero,
   or one not reported, is left out). The agent's id is its
-  `gen_ai.conversation.id`. Flowgentic adds the call's own attributes, below.
+  `gen_ai.conversation.id`, also in a run that another agent called, whose
+  own `invoke_agent` span names the conversation its call continues
+  ([Telemetry](telemetry.md#the-agent-hosts-spans)). Flowgentic adds the
+  call's own attributes, below.
   A call that failed, or was cancelled, has status ERROR and `error.type`.
   With LangChain replicas and OpenTelemetry's LangChain instrumentation on,
   the instrumentation's span is the call's, and the fleet records none, so no
