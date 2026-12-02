@@ -220,13 +220,17 @@ class AgentResult:
 	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
 	id; ``callee``, the agent id the call named, the run's logical agent, as
 	distinct from its own ``id``; ``conversation``, the conversation the
-	call's message continues, if any; and ``hops``, the call's hop count, the
-	calls before it in its chain. ``caller``, ``callee`` and ``hops`` match
-	the caller's call record (``AgentCallRecord``). A called run has a
-	``callee``; ``caller`` is ``None`` if the transport carried none. A run
-	that no call started has ``None`` for each, and 0 hops, as has a run
-	that such a run called directly: both have 0 hops, and only the second
-	has a ``callee`` and a ``caller``.
+	call's message continues, if any; ``hops``, the call's hop count, the
+	calls before it in its chain; and ``call_key``, the call's key, the
+	message's id. They are named as in the caller's call record
+	(``AgentCallRecord``), whose ``caller``, ``callee``, ``hops`` and
+	``info.key`` they match, so that the record and the run it started join
+	on the key, even for two calls of one caller to one agent. Each is
+	``None`` when the transport carried none: a called run has a ``callee``
+	when its transport names the agent it called (``Incoming.agent_id``), as
+	``InProcessAgents`` does. A run that no call started has ``None`` for
+	each, and 0 hops, as has a run that such a run called directly: only the
+	second has a ``callee``.
 	"""
 
 	id: str
@@ -242,6 +246,7 @@ class AgentResult:
 	callee: str | None = None
 	conversation: str | None = None
 	hops: int = 0
+	call_key: str | None = None
 
 
 def _lineage(result: AgentResult, came: Incoming | None) -> None:
@@ -252,6 +257,7 @@ def _lineage(result: AgentResult, came: Incoming | None) -> None:
 	if came is not None and came._started(result.id):
 		result.caller, result.callee = came.caller, came.agent_id
 		result.conversation, result.hops = came.conversation, came.hops
+		result.call_key = came.key
 
 
 def _lineage_attributes(result: AgentResult) -> dict[str, Any]:
@@ -262,6 +268,7 @@ def _lineage_attributes(result: AgentResult) -> dict[str, Any]:
 		_telemetry.AGENT_CALLER: result.caller,
 		_telemetry.GEN_AI_AGENT_NAME: result.callee,
 		_telemetry.GEN_AI_CONVERSATION_ID: result.conversation,
+		_telemetry.AGENT_CALL_KEY: result.call_key,
 	}
 	attributes = {k: v for k, v in attributes.items() if v is not None}
 	if attributes or result.hops:

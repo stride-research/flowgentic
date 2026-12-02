@@ -362,14 +362,20 @@ class Incoming:
 	host see it.
 
 	``caller``: the caller's run id. ``hops``: the call's hop count, the calls
-	before it in its chain, so the run's own calls carry one more.
-	``deadline``: when the call must end, on the clock of the event loop the
-	run is on (``loop.time()``), or ``None``. ``trace``: the caller's trace
-	context, a W3C carrier (``write_trace``). ``agent_id``: the agent the call
-	named, the run's logical agent, as distinct from the run's own id.
-	``conversation``: the conversation the call's message continues, or
-	``None``. A transport across processes sets them from what its message
-	carries, as A2A's agent id, context id and metadata.
+	before it in its chain, so the run's own calls carry one more: an ``int``
+	of 0 or more, else ``ValueError``. ``deadline``: when the call must end,
+	on the clock of the event loop the run is on (``loop.time()``), or
+	``None``. ``trace``: the caller's trace context, a W3C carrier
+	(``write_trace``), kept as a dict. ``agent_id``: the agent the call named,
+	the run's logical agent, as distinct from the run's own id.
+	``conversation``: the conversation the call's message continues. ``key``:
+	the call's key, the message's id (``AgentCall.key``), which joins the run
+	to its caller's call record. They mirror ``AgentCall``'s fields, and a
+	transport across processes sets them from what its message carries, as
+	A2A's agent id, context id, message id and metadata. Each of
+	``caller``, ``agent_id``, ``conversation`` and ``key`` is a string, or
+	``None`` when the message carried none: an empty string is ``None``, and
+	anything else is a ``TypeError``.
 
 	The code that serves calls submits the called run to its host in
 	``context()``, as ``incoming.context().run(host.submit, agent)``, with
@@ -377,8 +383,8 @@ class Incoming:
 	``AgentHost.submit`` runs the agent in a copy of the caller's context, so
 	its own calls find this one there (``incoming()``), its spans join the
 	caller's trace, and its host records its lineage in its ``AgentResult``
-	(``caller``, ``callee``, ``conversation`` and ``hops``) and on its
-	``invoke_agent`` span. The lineage is the first run's to start in the
+	(``caller``, ``callee``, ``conversation``, ``hops`` and ``call_key``, as
+	the caller's call record names them) and on its ``invoke_agent`` span. The lineage is the first run's to start in the
 	call's context: an agent that the run submits to a host itself inherits
 	the call for its own calls (their hop count, deadline and give-up), but
 	is not a called run, so its result and span name no caller. When the
@@ -391,6 +397,7 @@ class Incoming:
 	trace: Mapping[str, str] = field(default_factory=dict)
 	agent_id: str | None = None
 	conversation: str | None = None
+	key: str | None = None
 	# The run's calls that are out, by key: how to cancel each; and whether
 	# the run was given up.
 	_out: dict[str, Callable[[], None]] = field(
@@ -403,6 +410,18 @@ class Incoming:
 	_run: list[str | None] = field(
 		default_factory=lambda: [None], init=False, repr=False, compare=False
 	)
+
+	def __post_init__(self) -> None:
+		hops = self.hops
+		if isinstance(hops, bool) or not isinstance(hops, int) or hops < 0:
+			raise ValueError(f"a call's hops are an int of 0 or more, not {hops!r}")
+		for name in ("caller", "agent_id", "conversation", "key"):
+			value = getattr(self, name)
+			if value == "":
+				object.__setattr__(self, name, None)
+			elif value is not None and not isinstance(value, str):
+				raise TypeError(f"a call's {name} is a string or None, not {value!r}")
+		object.__setattr__(self, "trace", dict(self.trace or {}))
 
 	@classmethod
 	def of(cls, call: AgentCall) -> Incoming:
@@ -418,6 +437,7 @@ class Incoming:
 			trace=dict(call.trace),
 			agent_id=call.agent_id,
 			conversation=call.conversation,
+			key=call.key,
 		)
 
 	def left(self) -> float | None:

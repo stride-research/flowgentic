@@ -124,11 +124,12 @@ AGENT_CATEGORY = "flowgentic.agent.category"
 GC_GENERATION = "flowgentic.gc.generation"
 SUSPEND = "flowgentic.agent.suspend"
 SUSPEND_WAITS = "flowgentic.agent.suspend.waits"
-# A called run's lineage, on its ``invoke_agent`` span: the caller's run id and
-# the hop count of the call that started it. Its logical agent goes in
+# A called run's lineage, on its ``invoke_agent`` span: the caller's run id, and
+# the hop count and the key of the call that started it. Its logical agent goes in
 # ``gen_ai.agent.name``, and its conversation in ``gen_ai.conversation.id``.
 AGENT_CALLER = "flowgentic.agent.caller"
 AGENT_HOPS = "flowgentic.agent.hops"
+AGENT_CALL_KEY = "flowgentic.agent.call.key"
 
 LOOP_LAG = meter.create_histogram(
 	"flowgentic.host.loop.lag",
@@ -379,10 +380,12 @@ def inject_context(carrier: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def extract_context(carrier: Mapping[str, object]) -> context.Context:
-	"""The trace context in a W3C carrier. Values that are not strings are
-	left out, so a carrier that holds no trace context, or none readable,
-	gives a context with no span."""
-	return propagate.extract({k: v for k, v in carrier.items() if isinstance(v, str)})
+	"""The trace context in a W3C carrier, a mapping or its pairs. Values
+	that are not strings are left out, so a carrier that holds no trace
+	context, or none readable, gives a context with no span."""
+	return propagate.extract(
+		{k: v for k, v in dict(carrier).items() if isinstance(v, str)}
+	)
 
 
 def attach_context(carrier: Mapping[str, object]) -> object:

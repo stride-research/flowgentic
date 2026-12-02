@@ -522,18 +522,22 @@ async with serving:                       # serves calls while the batch runs
   `runtime.add_listener` hands to the same listeners as task records.
 - **Lineage.** A called run carries the call that started it: its caller's
   run id, the agent id the call named (the run's logical agent, as distinct
-  from its own run id), the conversation the message continues, and the
-  call's hop count. Its host records them in the run's `AgentResult`
-  (`caller`, `callee`, `conversation` and `hops`), which its future and
-  `on_done` receive, also when the run is withdrawn or cancelled before it
-  starts, and on its `invoke_agent` span, a child of the caller's
-  `execute_tool` span, in the caller's trace. `caller`, `callee` and `hops`
-  match the caller's call record. A called run has a `callee`; its `caller`
-  is `None` when the transport carried none. A run that no call started has
-  `None` for each, and 0 hops, as has a run that such a run called
-  directly: only the second has a `callee`. An agent that a called run
-  submits to a host itself is not a called run: it has no lineage, though
-  its own calls carry the called run's hop count and deadline.
+  from its own run id), the conversation the message continues, the call's
+  hop count and the call's key, the message's id. Its host records them in
+  the run's `AgentResult` (`caller`, `callee`, `conversation`, `hops` and
+  `call_key`), which its future and `on_done` receive, also when the run is
+  withdrawn or cancelled before it starts, and on its `invoke_agent` span, a
+  child of the caller's `execute_tool` span, in the caller's trace. The
+  result names them as the caller's call record does, and matches its
+  `caller`, `callee`, `hops` and `info.key`: calls made and calls served
+  join on the key, even two calls of one caller to one agent, whatever run
+  ids the transport gives. Each is `None` when the transport carried none: a
+  called run has a `callee` when its transport names the agent it called,
+  as `InProcessAgents` does. A run that no call started has `None` for each,
+  and 0 hops, as has a run that such a run called directly: only the second
+  has a `callee`. An agent that a called run submits to a host itself is not
+  a called run: it has no lineage, though its own calls carry the called
+  run's hop count and deadline.
 
 The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the
@@ -584,11 +588,14 @@ The transport keeps the replies of its last `retained` ended tasks.
 
 A transport across processes serves its calls the same way: it submits each
 called run to its host, in a group for called runs if the host has one, in
-`Incoming(caller, hops, deadline, trace, agent_id, conversation).context()`,
+`Incoming(caller, hops, deadline, trace, agent_id, conversation, key).context()`,
 with the deadline on the run's event loop's clock, so the run's own calls find
 it (`incoming()`), its host records its lineage, and the run's spans join the
-caller's trace. Over A2A, `agent_id` is the agent the request names, and
-`conversation` its context id. When the run's
+caller's trace. `Incoming`'s fields mirror the call's (`AgentCall`). Over A2A,
+`agent_id` is the agent the request names, `conversation` its context id and
+`key` its message's id. `Incoming` takes a hop count that is an `int` of 0 or
+more, and ids that are strings: an empty one, as a2a-hpc sends for no
+caller, is `None`. When the run's
 caller gives the call up, it calls `incoming.give_up()` before it cancels the
 run, as `InProcessAgents.cancel` does: the run's own calls are cancelled, and
 those it sends later. A transport's `fetch` that is cancelled stops waiting,
