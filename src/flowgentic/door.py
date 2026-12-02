@@ -33,7 +33,16 @@ model calls starts again too.
 
 **Steering.** The door gives the runner its inbox (``LoopRunner.inbox``): a
 message to a live agent joins its history before its next model call. A
-message that an agent did not read before it finished makes it go on.
+message that an agent did not read before it finished makes it go on. A
+message to an agent that failed, or was cancelled, starts it again from its
+input, or from its last decision, and it calls its tools again; what a
+failed run read goes back to its inbox for the next run.
+
+**What the harness can do.** The door's verbs only, within the bounds its
+author set: ``max_agents``, the ceiling on live agents, and the host's
+``max_queued``. But the inputs and messages the harness sends become the
+agents' prompts, which choose the agents' tools: a harness that starts or
+steers agents spends what their tools spend.
 
 **Provenance.** Every start, end, escalation, decision, message and change of
 limits is an event, numbered, with its time and its actor: ``harness`` for what
@@ -48,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -103,6 +113,9 @@ CAMPAIGN = "campaign"
 # The most events one call of wait_events returns, and the longest it waits.
 _PAGE = 100
 _MAX_WAIT_S = 300.0
+# What the harness sends: an id prefix, and the length of an input or a message.
+_ID_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_MAX_TEXT = 100_000
 
 INSTRUCTIONS = """\
 This server is the front door of one Flowgentic campaign: agents that run on \
@@ -208,8 +221,9 @@ class _Record:
 	answer: Any = None
 	error: str | None = None
 	history: list[dict] | None = None  # the messages it goes on from
-	inbox: list[str] = field(default_factory=list)  # sent, not read yet
-	sent: list[dict] = field(default_factory=list)
+	sent: list[dict] = field(default_factory=list)  # every message, in order
+	inbox: list[dict] = field(default_factory=list)  # sent, not read yet
+	reading: list[dict] = field(default_factory=list)  # read by the current run
 	waiting: list[Escalation] = field(default_factory=list)  # this stop's
 	escalations: list[str] = field(default_factory=list)
 	future: asyncio.Future | None = None
@@ -224,7 +238,13 @@ class Door:
 	``max_live_agents_ceiling`` bounds what ``set_limits`` may set; it is the
 	host's ``max_live_agents`` by default, so that the harness can lower the
 	cap and raise it back, but never above what the campaign's author chose.
-	``max_events``: how many events the door keeps, the latest.
+	``max_agents``: the most agents the campaign may hold, so that a harness
+	cannot start more than its author meant; ``None`` for no bound. The host's
+	own ``max_queued`` bounds the agents waiting for a slot. ``max_events``:
+	how many events the door keeps, the latest.
+
+	Creating a door lets the MCP SDK set up the root logger, on stderr at
+	WARNING, if the process has not (``logging.basicConfig``).
 	"""
 
 	def __init__(
@@ -233,6 +253,7 @@ class Door:
 		*,
 		name: str = "campaign",
 		max_live_agents_ceiling: int | None = None,
+		max_agents: int | None = 1_000,
 		max_events: int = 10_000,
 	) -> None:
 		runner = host.runner
@@ -255,9 +276,12 @@ class Door:
 			)
 		if max_events < 1:
 			raise ValueError("max_events must be at least 1")
+		if max_agents is not None and max_agents < 1:
+			raise ValueError("max_agents must be None or at least 1")
 		self.host = host
 		self.name = name
 		self.ceiling = ceiling
+		self.max_agents = max_agents
 		self._runner = runner
 		self._agents: dict[str, _Record] = {}
 		self._prefixes: Counter[str] = Counter()
@@ -302,12 +326,12 @@ class Door:
 			self._open = False
 			self._runner.inbox = None
 			self._event("campaign_stopped", actor=CAMPAIGN)
-			self._stopped = True
-			self._dirty.clear()
+			# The listeners hear the last changes, the stop included.
 			flush, self._flush = self._flush, None
 			if flush is not None:
-				flush.cancel()
 				await asyncio.gather(flush, return_exceptions=True)
+			self._stopped = True
+			self._dirty.clear()
 		return report
 
 	async def __aenter__(self) -> Door:
@@ -339,6 +363,20 @@ class Door:
 		self._check_open()
 		if not inputs:
 			raise ValueError("give at least one input")
+		if not _ID_PREFIX.fullmatch(id_prefix):
+			raise ValueError(
+				"id_prefix is 1 to 64 letters, digits, '.', '_' or '-', starting "
+				f"with a letter or a digit, not {id_prefix!r}"
+			)
+		for text in inputs:
+			_check_text(text, "an input")
+		if self.max_agents is not None and len(self._agents) + len(inputs) > (
+			self.max_agents
+		):
+			raise ValueError(
+				f"the campaign holds {len(self._agents)} agents, and may hold "
+				f"{self.max_agents}, the most its author set: start fewer"
+			)
 		started, refused = [], []
 		for i, text in enumerate(inputs):
 			agent_id = self._new_id(id_prefix)
@@ -359,21 +397,32 @@ class Door:
 		"""Send ``text`` to an agent; how it reaches the agent."""
 		self._check_open()
 		rec = self._record(agent_id)
-		rec.inbox.append(text)
-		rec.sent.append(
-			{"at": _iso(time.time()), "by": actor, "text": text, "delivered": False}
-		)
+		_check_text(text, "a message")
+		entry = {"at": _iso(time.time()), "by": actor, "text": text, "delivered": False}
+		rec.sent.append(entry)
+		rec.inbox.append(entry)
 		self._event("message", actor=actor, agent=agent_id, text=_short(text))
 		if rec.status == "running":
 			return {"agent": agent_id, "delivery": "before its next model call"}
 		if rec.status == "waiting_for_human":
 			return {"agent": agent_id, "delivery": "when its escalations are decided"}
-		# It has ended: it goes on, from its history, or from its input if it
-		# failed with none. The runner reads the inbox before its model call.
+		# It has ended. Done, it goes on from its history. Failed or cancelled,
+		# it keeps no history of that run: it starts again from its input, or
+		# from its last decision, and calls its tools again. The runner reads
+		# the inbox before its model call.
+		if rec.status == "done":
+			delivery = "it goes on from its history"
+		elif rec.history is not None:
+			delivery = (
+				"it starts again from its last decision, and calls again the "
+				"tools it called after it"
+			)
+		else:
+			delivery = "it starts again from its input, and calls its tools again"
 		start = rec.history if rec.history is not None else rec.input
 		if not self._go_on(rec, start, actor):
 			raise RuntimeError(f"agent {agent_id} {rec.error}")
-		return {"agent": agent_id, "delivery": "it goes on from its history"}
+		return {"agent": agent_id, "delivery": delivery}
 
 	def set_limits(self, max_live_agents: int, *, actor: str = HARNESS) -> dict:
 		"""Change the cap on live agents, within 1 and the ceiling."""
@@ -503,6 +552,7 @@ class Door:
 
 	def events(self, after: int = 0, limit: int = _PAGE) -> dict:
 		"""The events after number ``after``, at most ``limit``, oldest first."""
+		after = min(max(0, after), self._seq)
 		kept_from = self._events[0].seq if self._events else self._seq + 1
 		out = [e.view() for e in self._events if e.seq > after][:limit]
 		return {
@@ -517,6 +567,7 @@ class Door:
 		"""The events after number ``after``, waiting up to ``timeout_s`` (at
 		most 300 s) for one if there is none yet."""
 		timeout_s = min(max(0.0, timeout_s), _MAX_WAIT_S)
+		after = min(max(0, after), self._seq)  # past the last: the next one
 		if self._seq <= after and timeout_s > 0:
 			tick = self._tick
 			try:
@@ -567,6 +618,15 @@ class Door:
 			result, output = AgentResult(rec.id, status="failed", error=error), None
 		else:
 			result, output = future.result()
+		if result.status in ("done", "interrupted"):
+			rec.reading = []  # in its history now
+		else:
+			# A run that failed, or was cancelled, keeps no history: what it
+			# read goes back to its inbox, unread, for its next run.
+			for entry in rec.reading:
+				entry["delivered"] = False
+			rec.inbox[:0] = rec.reading
+			rec.reading = []
 		if result.status == "interrupted" and result.interrupts:
 			self._escalate(rec, result.interrupts)
 			return
@@ -589,6 +649,7 @@ class Door:
 			agent=rec.id,
 			outcome=rec.status,
 			**({"error": rec.error} if rec.status == "failed" else {}),
+			**({"unread": len(rec.inbox)} if rec.inbox else {}),
 		)
 		if rec.status == "done" and rec.inbox and not self._closed:
 			# Messages it finished before reading: it goes on with them.
@@ -638,11 +699,12 @@ class Door:
 		rec = self._agents.get(agent_id)
 		if rec is None or not rec.inbox:
 			return []
-		out, rec.inbox = rec.inbox, []
-		for sent in rec.sent:
-			sent["delivered"] = True
-		self._event("message_read", actor=CAMPAIGN, agent=agent_id, count=len(out))
-		return out
+		read, rec.inbox = rec.inbox, []
+		for entry in read:
+			entry["delivered"] = True
+		rec.reading.extend(read)
+		self._event("message_read", actor=CAMPAIGN, agent=agent_id, count=len(read))
+		return [entry["text"] for entry in read]
 
 	# --- events and their notifications ----------------------------------------------
 
@@ -710,13 +772,14 @@ class Door:
 			title=f"Flowgentic campaign {self.name}",
 			instructions=INSTRUCTIONS,
 			subscriptions=self._bus,
+			log_level="WARNING",
 		)
 		read_only = ToolAnnotations(read_only_hint=True)
 		door = self
 		# Every function is async: the server runs a sync one on a worker thread,
 		# and the door's state and its host belong to the event loop.
 
-		@server.tool(annotations=ToolAnnotations(destructive_hint=False))
+		@server.tool()
 		async def start_agents(inputs: list[str], id_prefix: str = "agent") -> dict:
 			"""Start one agent of the campaign for each input: the task you give
 			it, in words. Returns the new agents' ids."""
@@ -736,10 +799,12 @@ class Door:
 			their decisions, and the messages it was sent."""
 			return _as_tool(door.agent, agent_id)
 
-		@server.tool(annotations=ToolAnnotations(destructive_hint=False))
+		@server.tool()
 		async def message_agent(agent_id: str, text: str) -> dict:
 			"""Send a message to one agent, to steer it. A running agent reads it
-			before its next model call; one that has ended goes on with it."""
+			before its next model call. One that has ended runs again with it:
+			from its history if it finished, else from its input or its last
+			decision, calling its tools again. The result says which."""
 			return _as_tool(door.message_agent, agent_id, text)
 
 		@server.tool(annotations=ToolAnnotations(idempotent_hint=True))
@@ -784,7 +849,7 @@ class Door:
 			return _json(door.agent(agent_id))
 
 		@server.prompt()
-		def drive_campaign() -> str:
+		async def drive_campaign() -> str:
 			"""How to drive this campaign for the user."""
 			return DRIVE.format(name=door.name)
 
@@ -798,6 +863,13 @@ def _as_tool(fn: Callable[..., dict], *args: object, **kwargs: object) -> dict:
 	except (KeyError, ValueError, RuntimeError) as exc:
 		message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
 		raise ToolError(str(message)) from exc
+
+
+def _check_text(text: object, what: str) -> None:
+	if not isinstance(text, str):
+		raise ValueError(f"{what} is text, not {type(text).__name__}")
+	if len(text) > _MAX_TEXT:
+		raise ValueError(f"{what} is at most {_MAX_TEXT} characters, not {len(text)}")
 
 
 def _decision(esc: Escalation) -> str:

@@ -94,6 +94,16 @@ agent sooner than 0.7.1 did.
   agent call's key is its message's id at a callee that many processes
   reach.
 
+### Fixed
+
+- `LoopRunner`: a reply whose task tools suspend and whose inline tool raises
+  `Interrupt` no longer ends the agent with its tasks, or its agent calls,
+  still running, unseen.
+  The agent suspends on the tasks first; once they have ended, the
+  interrupting tool is called again and stops it, with the tasks' results in
+  its history. A tool that raises `Interrupt` beside task tools should be safe
+  to call twice.
+
 ## [0.7.1] - 2026-11-30
 
 Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra
