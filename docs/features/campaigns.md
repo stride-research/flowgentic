@@ -87,14 +87,19 @@ leaves has ended, and is recorded so. `stop(leave=True)` also ends a `run`,
 called from outside its agents.
 
 End an allocation in this order: leave, then close the RHAPSODY session,
-whose end cancels the tasks still running, then stop the models. The tasks
+whose end cancels the tasks still running, then `await campaign.flush()`, for
+the outcomes of tasks that ended meanwhile, and `await runner.aclose()`, for
+the states still on their way to the store; then stop the models. The tasks
 cancelled with the session are not kept, and run again in the next
 allocation.
 
 A process killed without a leave, as by the scheduler at its time limit,
-leaves its agents at their last suspension too. A cancel is not a leave:
-`stop(drain=False)`, or cancelling `run`, ends the agents as `cancelled`, and
-the campaign records them as ended.
+leaves its agents at their last suspension too. So does a host that fails, a
+`run` or `stop` cancelled from outside, as by a signal handler that cancels
+the main task, and an `async with host:` block that raises: nothing asked to
+end the agents, so they leave. Only an explicit cancel ends them:
+`stop(drain=False)`, or a caller that cancels an agent's future. They end as
+`cancelled`, and the campaign records them as ended.
 
 ## Limits
 
@@ -110,5 +115,11 @@ the campaign records them as ended.
   id, which it saved, but `InProcessAgents` keeps its calls in the process:
   in the next allocation the call is `lost`. The campaign does not keep
   agent calls' replies yet.
-- `GraphRunner` keeps its agents' state through its checkpointer, but does
-  not yet resume them in another process.
+- `GraphRunner` keeps its agents' state through its checkpointer, but has no
+  `saved` yet: in a new process its agents start again from their input, on
+  the thread the checkpointer kept.
+- An `interrupted` agent has ended: its record keeps its interruptions, and
+  submitting its id again returns the recorded result rather than run it.
+- Each suspension waits for its record's write, and each task's end for its
+  outcome's, through the campaign's threads (4 by default), while the agent
+  holds its slot. On a parallel filesystem, large fleets may wait on them.

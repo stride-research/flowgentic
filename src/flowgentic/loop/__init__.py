@@ -348,6 +348,8 @@ class LoopRunner:
 		self.tool_schemas: list[dict] = schemas
 
 		self._saved: set[str] = set()  # agents with an entry in the store
+		# States read by ``saved``, for the resume that follows it.
+		self._read: dict[str, dict] = {}
 		# Sync inline tools run on the runner's own threads: the event loop's
 		# default executor also resolves host names for the model's
 		# connections, which slow tools queued there would hold up.
@@ -383,6 +385,7 @@ class LoopRunner:
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
+		self._read.pop(agent.id, None)
 		await self._settled(agent.id)
 		messages = _answer_skipped(_messages(agent.input))
 		token = f"{self._token}-{next(self._runs)}"
@@ -390,9 +393,11 @@ class LoopRunner:
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
-		await self._settled(agent.id)
-		state = await self._stored("get", self.key(agent.id), None)
-		self.store_gets += 1
+		state = self._read.pop(agent.id, None)
+		if state is None:
+			await self._settled(agent.id)
+			state = await self._stored("get", self.key(agent.id), None)
+			self.store_gets += 1
 		if state is None:
 			raise RuntimeError(
 				f"agent {agent.id!r} has no saved state under {self.key(agent.id)!r}: "
@@ -422,9 +427,17 @@ class LoopRunner:
 	async def saved(self, agent_id: str) -> bool:
 		"""Whether the store holds the agent's state, saved at its last
 		suspension, by this runner or by another on the same store: a host
-		with a campaign resumes the agent if so, and starts it if not."""
+		with a campaign resumes the agent if so, and starts it if not. It
+		reads the state, and the ``resume`` or ``start`` that follows takes
+		it: a store that fails, fails here, before the agent runs."""
+		self._read.pop(agent_id, None)
 		await self._settled(agent_id)
-		return bool(await self._stored("contains", self.key(agent_id)))
+		state = await self._stored("get", self.key(agent_id), None)
+		self.store_gets += 1
+		if state is None:
+			return False
+		self._read[agent_id] = state
+		return True
 
 	def close(self) -> None:
 		"""End the threads that run sync inline tools and call the store, once

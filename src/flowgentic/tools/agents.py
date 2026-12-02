@@ -513,7 +513,8 @@ class InProcessAgents:
 	gets ``rejected``. ``text(output)``: a finished run's answer, as text
 	(``output_text`` by default). A run that fails, is interrupted or is
 	cancelled replies ``failed``, ``input_required`` (the interrupts' values,
-	as text) or ``canceled``. A host that refuses the run with ``QueueFull``
+	as text) or ``canceled``; one that leaves its host (``stop(leave=True)``),
+	``lost``, as one whose host is not running. A host that refuses the run with ``QueueFull``
 	makes the reply ``busy``; one not running, ``lost``; one without
 	``group``, ``rejected``. ``cancel`` gives the
 	run up (``Incoming.give_up``), then cancels it.
@@ -644,6 +645,8 @@ class InProcessAgents:
 			return AgentReply("input_required", question, task_id)
 		if result.status == "cancelled":
 			return AgentReply("canceled", task_id=task_id)
+		if result.status == "left":  # its host stopped, to resume it elsewhere
+			return AgentReply("lost", f"task {task_id} left its host", task_id)
 		return AgentReply("failed", result.error or result.status, task_id)
 
 	def stats(self) -> dict:

@@ -524,7 +524,8 @@ async with serving:                       # serves calls while the batch runs
 The model reads a completed reply's text, or what the tool's `output(reply)`
 makes of it. Any other reply reaches it as the call's failure, with the
 reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
-`lost` (the callee's side is gone, or no longer keeps the task), `timeout`, or
+`lost` (the callee's side is gone, or no longer keeps the task, or the
+called run left its host with `stop(leave=True)`), `timeout`, or
 `input_required`, a question the callee asked, or a request for
 authorization. A call never sent says why: past
 the hop limit or refused by its order (`failed`), or with no time left

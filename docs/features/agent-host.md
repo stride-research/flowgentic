@@ -320,7 +320,8 @@ async with host:  # start(); on an error, stop(drain=False)
   runs one period at a time: `start`, `run` or `run_indexed` while it runs
   raises `RuntimeError`. After `stop`, it can start again, or run a list.
 - **`async with host:`** starts the host, and stops it when the block ends:
-  `stop()` if the block ended normally, `stop(drain=False)` if it raised.
+  `stop()` if the block ended normally, `stop(drain=False)` if it raised
+  (with a campaign, `stop(leave=True)`: see [Campaigns](campaigns.md)).
   Until `stop`, the host keeps the collector's threshold raised, its objects
   frozen and its probes running, and refuses a second `start`, so start it
   with `async with`, or stop it in a `finally`. Inside the block, `await

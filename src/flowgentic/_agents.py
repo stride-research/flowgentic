@@ -547,6 +547,15 @@ def unwanted(future: asyncio.Future) -> bool:
 	return agent is not None and agent.finished and future not in _waits
 
 
+def withdraw_unwaited(future: asyncio.Future) -> None:
+	"""Withdraw ``future`` if it can still be (``withdrawable``) and no wait
+	is on it: for an agent stopped before it waited on its task."""
+	if not future.done() and future not in _waits:
+		withdraw = _withdraw.pop(future, None)
+		if withdraw is not None:
+			withdraw()
+
+
 async def wait(
 	futures: Iterable[asyncio.Future], *, until: asyncio.Future | None = None
 ) -> None:

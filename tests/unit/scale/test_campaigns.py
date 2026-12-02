@@ -34,7 +34,7 @@ from _basics import (
 )
 
 from flowgentic.campaign import AgentRecord, Campaign
-from flowgentic.host import Agent, AgentHost, AgentState, Finished, Suspended
+from flowgentic.host import Agent, AgentHost, AgentState, Finished, Stagger, Suspended
 from flowgentic.loop import Interrupt, Interruption, LoopOutput, LoopRunner
 from flowgentic.store import MISSING, FileStore, MemoryStore
 from flowgentic.tools import ToolRuntime, task_tool
@@ -973,3 +973,222 @@ async def test_an_error_that_cannot_be_unpickled_is_kept_as_a_runtime_error(tmp_
     kept = await Campaign(FileStore(tmp_path, fsync=False), "c").task_outcome("a/c1")
     assert not kept.ok and type(kept.error) is RuntimeError
     assert "Local" in str(kept.error) and "no convergence" in str(kept.error)
+
+
+# --- what the second review found ---------------------------------------------------
+
+
+class Gate:
+    """A runner whose agents wait on an event, then finish."""
+
+    def __init__(self):
+        self.go = asyncio.Event()
+        self.started = 0
+
+    async def start(self, agent):
+        self.started += 1
+        await self.go.wait()
+        return Finished("ran")
+
+    resume = start
+
+
+async def test_a_host_that_fails_makes_a_campaigns_agents_leave(tmp_path):
+    """Nothing asked to end the agents: a host that fails leaves them, and
+    the next allocation runs them."""
+    store = FileStore(tmp_path, fsync=False)
+
+    def input_for(i):
+        if i == 2:
+            raise OSError("an input file is missing")
+        return "go"
+
+    runner = Gate()
+    host = AgentHost(runner, stagger=Stagger(batch=2, interval_s=0.2), campaign=Campaign(store, "c"))
+    with pytest.raises(OSError):
+        await host.run_indexed(range(3), input_for)
+    assert runner.started == 2 and await Campaign(store, "c").agents() == []  # no end recorded
+
+    runner.go.set()
+    report = await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run(inputs(2, ""))
+    assert report.outcomes == {"done": 2}
+
+
+async def test_a_run_cancelled_from_outside_makes_a_campaigns_agents_leave(tmp_path):
+    """A signal handler that cancels the main task cancels ``run``: in a
+    campaign, its agents keep their state and their last suspension."""
+    SLOW["on"] = True
+    first = await allocation(FileStore(tmp_path, fsync=False), transport(("long_sim", {"x": 1.0})), [task_tool(long_sim, suspend=True)])
+    run = asyncio.ensure_future(first.host.run(inputs(2)))
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    await end(first)
+    assert [r.status for r in await first.campaign.agents()] == ["suspended", "suspended"]
+    assert first.campaign.store.keys() == ["loop/agent-0", "loop/agent-1"]
+
+
+async def test_a_block_that_raises_makes_a_campaigns_agents_leave(tmp_path):
+    SLOW["on"] = True
+    first = await allocation(FileStore(tmp_path, fsync=False), transport(("long_sim", {"x": 1.0})), [task_tool(long_sim, suspend=True)])
+    with pytest.raises(KeyError):
+        async with first.host:
+            futures = [first.host.submit(a) for a in inputs(2)]
+            await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+            raise KeyError("the application's own error")
+    await end(first)
+    assert [f.result()[0].status for f in futures] == ["left", "left"]
+    assert [r.status for r in await first.campaign.agents()] == ["suspended", "suspended"]
+
+
+async def test_an_agent_whose_state_cannot_be_read_fails_and_its_record_stays(tmp_path):
+    """A store that fails as the runner reads an agent's state fails the
+    agent, which did not run: its end is not recorded, its recorded input is
+    kept, and a later run resumes it."""
+
+    class Flaky:
+        def __init__(self):
+            self.fail = True
+            self.inputs = []
+
+        async def saved(self, agent_id):
+            if self.fail:
+                raise OSError("the filesystem blinked")
+            return True
+
+        async def start(self, agent):
+            raise AssertionError("its state is there: it resumes")
+
+        async def resume(self, agent, done):
+            self.inputs.append(agent.input)
+            return Finished("resumed")
+
+    store = FileStore(tmp_path, fsync=False)
+    await Campaign(store, "c").add([Agent("a", "the task")])
+    runner = Flaky()
+    report = await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run([Agent("a", None)])
+    assert report.outcomes == {"failed": 1} and "the filesystem blinked" in report.agents[0].error
+    record = await Campaign(store, "c").record("a")
+    assert (record.status, record.input) == ("queued", "the task")
+    runner.fail = False
+    report = await AgentHost(runner, stagger=FAST, campaign=Campaign(store, "c")).run([Agent("a", None)])
+    assert report.outcomes == {"done": 1} and runner.inputs == ["the task"]
+    assert (await Campaign(store, "c").record("a")).input == "the task"
+
+
+async def test_saved_reads_the_state_once_for_the_resume(tmp_path):
+    """``LoopRunner.saved`` reads the state, and the resume takes it: a store
+    that fails, fails before the agent runs, and is read once."""
+    store = FileStore(tmp_path, fsync=False)
+    runner = LoopRunner(transport(), [], store=store)
+    assert not await runner.saved("a")
+    store.put("loop/a", {"messages": [{"role": "user", "content": "go"}], "model_calls": 0, "token": "x-0"})
+    assert await runner.saved("a")
+    store.delete("loop/a")
+    step = await runner.resume(Agent("a", None), {})  # from what saved read
+    assert isinstance(step, Finished) and runner.stats()["store_gets"] == 2
+
+
+async def test_an_agent_its_caller_cancels_as_it_is_woken_does_not_leave(tmp_path):
+    """The caller cancels its future while the agent's next step is already
+    due, then the host leaves: the agent ends as ``cancelled``, and so does
+    a waiting one."""
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "c")
+    runner = Gate()
+    host = AgentHost(runner, stagger=FAST, campaign=campaign, max_live_agents=1)
+    await host.start()
+    live, waiting = host.submit(Agent("a", "go")), host.submit(Agent("b", "go"))
+    await until(lambda: runner.started == 1)
+    runner.go.set()  # a's step is due
+    live.cancel()
+    waiting.cancel()
+    report = await host.stop(leave=True)
+    assert report.outcomes == {"cancelled": 2}
+    assert (await campaign.record("a")).status == "cancelled"
+
+
+async def test_an_agent_stopped_while_its_record_is_written_withdraws_its_tasks(tmp_path):
+    """An agent stopped after it suspended, while the host writes its record,
+    never waits on its tasks: those its order has not admitted are withdrawn,
+    as when a wait is cancelled, and never run."""
+    writing = threading.Event()
+
+    class SlowRecords(FileStore):
+        def put(self, key, value):
+            if "/agents/" in key and value.get("status") == "suspended":
+                writing.set()
+                time.sleep(0.3)
+            super().put(key, value)
+
+    class Closed:
+        def __init__(self):
+            self.open = asyncio.Event()
+
+        async def admit(self, info):
+            await self.open.wait()
+
+        def done(self, info):
+            pass
+
+    campaign = Campaign(SlowRecords(tmp_path, fsync=False), "c")
+    session = await thread_session()
+    order = Closed()
+    runtime = ToolRuntime(session, campaign=campaign, order=order)
+    runner = LoopRunner(transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=runtime, store=campaign.store)
+    host = AgentHost(runner, stagger=FAST, campaign=campaign)
+    await host.start()
+    host.submit(Agent("a", "go"))
+    await until(writing.is_set)
+    report = await host.stop(drain=False)
+    order.open.set()
+    await asyncio.sleep(0.2)
+    await session.close()
+    assert report.outcomes == {"cancelled": 1} and "simulate" not in RUNS
+
+
+async def test_the_agents_of_a_run_that_leaves_count_as_left(tmp_path):
+    """An agent of ``run`` whose task the leave cancels before its first step
+    counts as ``left``, not ``cancelled``."""
+
+    class Hooked(AgentHost):
+        def _admit(self, s, g, agent, entry, context):
+            if agent.id == "b":  # the leave lands before b's first step
+                asyncio.get_running_loop().call_soon(lambda: (self._mark_leaving(s), self._cancel_all(s)))
+            return super()._admit(s, g, agent, entry, context)
+
+    runner = Gate()
+    runner.go.set()
+    report = await Hooked(runner, stagger=None, max_live_agents=1).run([Agent("a", "go"), Agent("b", "go")])
+    assert report.outcomes == {"done": 1, "left": 1}
+
+
+async def test_a_called_run_that_leaves_its_host_replies_lost():
+    from flowgentic.tools import InProcessAgents
+    from flowgentic.tools.agents import AgentCall
+
+    def script(messages):
+        if messages[0]["content"] == "callee":
+            return reply("callee answer")
+        return reply(calls=[("c1", "call_agent", {"agent_id": "b", "message": "callee"})])
+
+    class Held(ScriptedTransport):
+        held = 0
+
+        async def complete(self, messages, tools=None, **kwargs):
+            if messages[0]["content"] == "callee":
+                self.held += 1
+                await asyncio.sleep(10)
+            return await super().complete(messages, tools, **kwargs)
+
+    model = Held(script)
+    serving = AgentHost(None, stagger=FAST, groups={"called": 2})
+    calls = InProcessAgents(serving, group="called")
+    serving.runner = LoopRunner(model, [], store=MemoryStore())
+    await serving.start()
+    call = AgentCall("b", "callee", key="k1")
+    sent = await calls.send(call)
+    await until(lambda: model.held == 1)
+    await serving.stop(leave=True)
+    reply_ = await calls.fetch(call, sent.task_id)
+    assert reply_.status == "lost" and "left its host" in reply_.text

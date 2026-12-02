@@ -89,7 +89,12 @@ agent sooner than 0.7.1 did.
   `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys, sorted.
 - **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
   each leaves as `left`, its runner keeps its state, and its tasks run on,
-  so it can resume in another process. It ends a `run` too.
+  so it can resume in another process. It ends a `run` too. In a campaign,
+  a host that fails, whose `run` or `stop` is cancelled from outside, or
+  whose `async with` block raises makes its agents leave as well; only
+  `stop(drain=False)` and a caller that cancels an agent's future end them
+  as `cancelled`. `InProcessAgents` replies `lost` for a called run that
+  left its host.
 - `AgentResult.recorded`: the result came from a campaign's record, and
   nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
   from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
@@ -104,6 +109,8 @@ agent sooner than 0.7.1 did.
 - `LoopRunner.resume` of an agent another runner saved gives the turns after
   its pending calls this runner's token, so their task keys never meet those
   of turns the other runner made after it saved the agent.
+- `MemoryStore.keys()` returns its keys sorted, not in the order they were
+  put, and takes a prefix, as `FileStore.keys()` does.
 
 ## [0.7.1] - 2026-11-30
 
