@@ -74,6 +74,8 @@ from flowgentic.tools.agents import (
 	_incoming,
 	agent_tool,
 	incoming,
+	read_trace,
+	write_trace,
 )
 
 __all__ = [
@@ -97,7 +99,9 @@ __all__ = [
 	"agent_tool",
 	"incoming",
 	"mcp_tool",
+	"read_trace",
 	"task_tool",
+	"write_trace",
 ]
 
 if TYPE_CHECKING:

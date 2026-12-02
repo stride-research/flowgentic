@@ -89,6 +89,8 @@ from flowgentic.host._probes import CollectorPauses, LoopLag
 if TYPE_CHECKING:
 	from types import TracebackType
 
+	from flowgentic.tools.agents import Incoming
+
 __all__ = [
 	"Agent",
 	"AgentHost",
@@ -213,6 +215,15 @@ class AgentResult:
 	``on_done`` raised for this agent, which also makes the agent ``failed``.
 	``group`` is the group of slots the agent ran in: ``None`` for the
 	default group.
+
+	A run that another agent called carries its lineage, from the call that
+	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
+	id; ``agent_id``, the agent id the call named, the run's logical agent, as
+	distinct from its own ``id``; ``conversation``, the conversation the
+	call's message continues, if any; and ``hops``, the call's hop count, the
+	calls before it in its chain, as the caller's call record has it. A run
+	that no call started has ``None`` for each, and 0 hops, as has a run that
+	such a run called: ``caller`` tells the two apart.
 	"""
 
 	id: str
@@ -224,6 +235,29 @@ class AgentResult:
 	interrupts: tuple[Any, ...] = ()
 	callback_error: str | None = None
 	group: str | None = None
+	caller: str | None = None
+	agent_id: str | None = None
+	conversation: str | None = None
+	hops: int = 0
+
+
+def _lineage(result: AgentResult, came: Incoming | None) -> dict[str, Any]:
+	"""Copy into ``result`` the lineage of the call that started its run, if
+	one did; the attributes its ``invoke_agent`` span takes for it, those
+	that are set. ``came`` is the call in the run's context, which an agent
+	that a called run submits inherits: only the run the call started takes
+	its lineage."""
+	if came is None or not came._started(result.id):
+		return {}
+	result.caller, result.agent_id = came.caller, came.agent_id
+	result.conversation, result.hops = came.conversation, came.hops
+	attributes = {
+		_telemetry.AGENT_CALLER: came.caller,
+		_telemetry.GEN_AI_AGENT_NAME: came.agent_id,
+		_telemetry.GEN_AI_CONVERSATION_ID: came.conversation,
+		_telemetry.AGENT_HOPS: came.hops,
+	}
+	return {k: v for k, v in attributes.items() if v is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,7 +1065,7 @@ class AgentHost:
 	def _withdraw(self, s: _Session, entry: _Submitted) -> None:
 		"""End a submitted agent that never started, as ``cancelled``: it
 		leaves its group's queue at once, with its future and its context."""
-		agent = entry.agent
+		agent, context = entry.agent, entry.context
 		entry.agent = entry.context = None
 		queue = entry.group.queue
 		if queue.get(agent.id) is entry:
@@ -1042,6 +1076,7 @@ class AgentHost:
 		s.outcomes["cancelled"] += 1
 		if not entry.future.done():
 			result = AgentResult(agent.id, status="cancelled", group=entry.group.name)
+			_lineage(result, _agents.incoming(context))
 			entry.future.set_result((result, None))
 
 	def _cancelled(
@@ -1113,6 +1148,7 @@ class AgentHost:
 			attributes={
 				_telemetry.GEN_AI_OPERATION_NAME: _telemetry.INVOKE_AGENT,
 				_telemetry.GEN_AI_AGENT_ID: agent.id,
+				**_lineage(result, _agents.incoming()),
 			},
 		) as span:
 			try:

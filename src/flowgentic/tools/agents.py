@@ -41,7 +41,12 @@ network. A transport across processes, such as A2A's, is an extra's.
 
 A called run learns of the call that started it from ``Incoming``: the code
 that serves calls submits the run to its host in ``Incoming.context()``, and
-the run's own calls read it with ``incoming()``.
+the run's own calls read it with ``incoming()``. The host records the run's
+lineage from it: its caller's run id, the agent id it was called by, its
+conversation and its hop count go into its ``AgentResult`` and its
+``invoke_agent`` span, which joins the caller's trace. ``write_trace`` and
+``read_trace`` write a trace context into the dict a transport carries, and
+read it back.
 """
 
 from __future__ import annotations
@@ -58,8 +63,10 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from opentelemetry import context as otel_context
-from opentelemetry import propagate
 from pydantic import BaseModel, Field
+
+from flowgentic import _telemetry
+from flowgentic._agents import _incoming
 
 if TYPE_CHECKING:
 	from flowgentic.tools import TaskInfo
@@ -75,6 +82,8 @@ __all__ = [
 	"Incoming",
 	"agent_tool",
 	"incoming",
+	"read_trace",
+	"write_trace",
 ]
 
 log = logging.getLogger(__name__)
@@ -349,25 +358,39 @@ class AgentCallRecord:
 
 @dataclass(frozen=True, slots=True)
 class Incoming:
-	"""The call that started a called run, as that run's own calls see it.
+	"""The call that started a called run, as that run's own calls and its
+	host see it.
 
-	``caller``: the caller's run id. ``hops``: the call's hop count, so the
-	run's own calls carry one more. ``deadline``: when the call must end, on
-	the clock of the event loop the run is on (``loop.time()``), or ``None``.
-	``trace``: the caller's trace context, a W3C carrier.
+	``caller``: the caller's run id. ``hops``: the call's hop count, the calls
+	before it in its chain, so the run's own calls carry one more.
+	``deadline``: when the call must end, on the clock of the event loop the
+	run is on (``loop.time()``), or ``None``. ``trace``: the caller's trace
+	context, a W3C carrier (``write_trace``). ``agent_id``: the agent the call
+	named, the run's logical agent, as distinct from the run's own id.
+	``conversation``: the conversation the call's message continues, or
+	``None``. A transport across processes sets them from what its message
+	carries, as A2A's agent id, context id and metadata.
 
 	The code that serves calls submits the called run to its host in
 	``context()``, as ``incoming.context().run(host.submit, agent)``, with
 	``group="called"`` for a host that gives called runs a group of their own:
 	``AgentHost.submit`` runs the agent in a copy of the caller's context, so
-	its own calls find this one there (``incoming()``), and its spans join the
-	caller's trace. When the run's caller gives the call up, as with A2A's
-	CancelTask, the serving code calls ``give_up()`` before it cancels the run."""
+	its own calls find this one there (``incoming()``), its spans join the
+	caller's trace, and its host records its lineage in its ``AgentResult``
+	(``caller``, ``agent_id``, ``conversation`` and ``hops``) and on its
+	``invoke_agent`` span. The lineage is the first run's to start in the
+	call's context: an agent that the run submits to a host itself inherits
+	the call for its own calls (their hop count, deadline and give-up), but
+	is not a called run, so its result and span name no caller. When the
+	run's caller gives the call up, as with A2A's CancelTask, the serving code
+	calls ``give_up()`` before it cancels the run."""
 
 	caller: str | None = None
 	hops: int = 0
 	deadline: float | None = None
 	trace: Mapping[str, str] = field(default_factory=dict)
+	agent_id: str | None = None
+	conversation: str | None = None
 	# The run's calls that are out, by key: how to cancel each; and whether
 	# the run was given up.
 	_out: dict[str, Callable[[], None]] = field(
@@ -375,6 +398,10 @@ class Incoming:
 	)
 	_gave_up: list[bool] = field(
 		default_factory=lambda: [False], init=False, repr=False, compare=False
+	)
+	# The id of the run the call started: the first to start in its context.
+	_run: list[str | None] = field(
+		default_factory=lambda: [None], init=False, repr=False, compare=False
 	)
 
 	@classmethod
@@ -384,7 +411,14 @@ class Incoming:
 		deadline = None
 		if call.deadline_s is not None:
 			deadline = asyncio.get_running_loop().time() + call.deadline_s
-		return cls(call.caller, call.hops, deadline, dict(call.trace))
+		return cls(
+			caller=call.caller,
+			hops=call.hops,
+			deadline=deadline,
+			trace=dict(call.trace),
+			agent_id=call.agent_id,
+			conversation=call.conversation,
+		)
 
 	def left(self) -> float | None:
 		"""The seconds the call has left now, on the running loop's clock, or
@@ -426,22 +460,52 @@ class Incoming:
 	def _unwatch(self, key: str) -> None:
 		self._out.pop(key, None)
 
-
-_incoming: contextvars.ContextVar[Incoming | None] = contextvars.ContextVar(
-	"flowgentic_incoming", default=None
-)
+	def _started(self, run_id: str) -> bool:
+		"""Whether the run ``run_id``, starting in this call's context, is the
+		run the call started: the first to start in it, or that run again."""
+		if self._run[0] is None:
+			self._run[0] = run_id
+		return self._run[0] == run_id
 
 
 def _enter(call: Incoming) -> None:
 	_incoming.set(call)
 	if call.trace:
-		otel_context.attach(propagate.extract(dict(call.trace)))
+		otel_context.attach(read_trace(call.trace))
 
 
 def incoming() -> Incoming | None:
 	"""The call that started the current run, or ``None`` for a run no call
 	started."""
 	return _incoming.get()
+
+
+# --- trace context over a transport ------------------------------------------------
+
+
+def write_trace(carrier: dict[str, str] | None = None) -> dict[str, str]:
+	"""Write the current trace context into ``carrier``, a new dict by
+	default, and return it: W3C trace context (``traceparent``, and
+	``tracestate`` if any), as the process's propagators write it.
+
+	A transport carries it with a message, as the runtime fills
+	``AgentCall.trace`` from the call's ``execute_tool`` span. With no span
+	current, as with no OpenTelemetry SDK, it writes nothing."""
+	return _telemetry.inject_context(carrier)
+
+
+def read_trace(carrier: Mapping[str, object]) -> otel_context.Context:
+	"""The trace context in a carrier that ``write_trace`` wrote, as an
+	OpenTelemetry context: a span started in it, as with
+	``tracer.start_as_current_span(name, context=read_trace(carrier))``,
+	joins the writer's trace, under the span that was current there. A carrier
+	with no readable trace context gives a context with no span, in which a
+	span starts a trace of its own.
+
+	A called run needs neither: ``Incoming.context()`` makes the trace in
+	``Incoming.trace`` current for it. A transport reads a carrier for spans of
+	its own, such as the serving side's around a message."""
+	return _telemetry.extract_context(carrier)
 
 
 # --- the in-process transport ----------------------------------------------------
