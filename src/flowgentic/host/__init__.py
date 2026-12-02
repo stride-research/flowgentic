@@ -153,6 +153,7 @@ def _from_record(record: Any, result: AgentResult) -> Any:  # noqa: ANN401
 	result.callback_error = record.callback_error
 	result.interrupts = record.interrupts
 	result.suspensions = record.suspensions
+	result.model_calls = record.model_calls
 	result.recorded = True
 	return record.output
 
@@ -205,7 +206,8 @@ class Runner(Protocol):
 	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
 	the agent's state from a suspension, maybe another process's. A host with
 	a campaign resumes such an agent, with no tasks done, and starts every
-	other; with no ``saved``, it starts them all (``LoopRunner`` has one)."""
+	other; with no ``saved``, it starts them all (``LoopRunner`` and
+	``GraphRunner`` have one)."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -267,7 +269,11 @@ class AgentResult:
 	process (``stop(leave=True)``); ``on_done`` does not receive it.
 	``recorded``: the agent had ended in an earlier process, and its
 	campaign's record gave this result; nothing ran. ``suspensions`` counts
-	those of every process, in a campaign.
+	those of every process, in a campaign. ``model_calls`` counts the model
+	requests its runner reported (``activity(MODEL_REQUEST)``, as
+	``LoopRunner`` and a fleet report each request): of this run, or, in a
+	campaign, of every run and process, as its record keeps them
+	(``AgentRecord.model_calls``).
 
 	A run that another agent called carries its lineage, from the call that
 	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
@@ -296,6 +302,7 @@ class AgentResult:
 	callback_error: str | None = None
 	group: str | None = None
 	recorded: bool = False
+	model_calls: int = 0
 	caller: str | None = None
 	callee: str | None = None
 	conversation: str | None = None
@@ -1392,8 +1399,11 @@ class AgentHost:
 			# Whether the campaign's record, and the runner's state, were read:
 			# an agent whose were not did not run, and its record stays.
 			read = campaign is None
+			calls = 0  # its model calls before this process, in a campaign
 			try:
 				record = None if campaign is None else await campaign.record(agent.id)
+				if record is not None:
+					calls = record.model_calls
 				if record is not None and record.ended:
 					# It ended in an earlier process: nothing runs again.
 					read = True
@@ -1408,6 +1418,7 @@ class AgentHost:
 					stalled, last = 0, None
 					while isinstance(step, Suspended):
 						result.suspensions += 1
+						result.model_calls = calls + handle.model_calls
 						if campaign is not None:
 							await self._suspended(campaign, agent, step, result)
 						done, waited = await self._wait(s, g, agent, step)
@@ -1461,6 +1472,8 @@ class AgentHost:
 					span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
 			finally:
 				result.t_end = time.time()
+				if not result.recorded:
+					result.model_calls = calls + handle.model_calls
 				if result.status != "left":
 					handle.leaving = False  # it ended: its runner forgets it
 				if campaign is None:
@@ -1520,7 +1533,7 @@ class AgentHost:
 		never waits: the step's tasks that their order has not admitted yet,
 		and that nothing else waits on, are withdrawn, as a cancelled wait
 		withdraws them."""
-		write = campaign.suspended(agent, step, result.suspensions)
+		write = campaign.suspended(agent, step, result.suspensions, result.model_calls)
 		try:
 			await self._note(write, agent, ended=False)
 		except asyncio.CancelledError:

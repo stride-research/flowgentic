@@ -38,8 +38,89 @@ The next allocation runs the same code. Each agent goes on from its record:
 The runner's state decides whether an agent resumes, not its record, which
 can lag: a process killed after the runner saved an agent's state and before
 the host wrote its record leaves a record one suspension behind. `LoopRunner`
-says whether it holds an agent's state (`saved`); a runner without `saved`
-starts every agent that has not ended.
+and `GraphRunner` say whether they hold an agent's state (`saved`); a runner
+without `saved` starts every agent that has not ended.
+
+## LangGraph agents
+
+A `GraphRunner` keeps each agent's state in its graph's checkpointer. Give it
+one on the campaign's store, and its agents resume in the next allocation
+from their threads:
+
+```python
+from flowgentic.langgraph import GraphRunner, KeyValueSaver, bind_tools
+
+tools = bind_tools(runtime, [task_tool(simulate, suspend=True)])
+graph = build_graph(model, tools).compile(checkpointer=KeyValueSaver(campaign.store))
+async with AgentHost(GraphRunner(graph), campaign=campaign) as host:
+    ...
+```
+
+The graph goes on from its last checkpoint, as LangGraph's own fault
+tolerance does. A tool call that suspended runs again, under the same key:
+from the same checkpoint, LangGraph gives a step's tasks the same ids. Its
+task is looked up in the campaign first: one that ended is not run again,
+and the tool returns its outcome without suspending; one that did not, as
+one cancelled with its allocation, runs again under the same uid. Calls that
+ended before the run stopped are not made again: LangGraph saved their
+results with the checkpoint. An agent that left in the middle of a step goes
+on from the last step it finished. A thread whose run finished, or stopped
+on another interrupt, ends its agent as it did, without running: the
+process before ended it, but its record lost the end.
+
+With `delete_finished=True`, a finished agent's thread goes once the host
+has recorded its end.
+
+## Ids across processes
+
+The agent loop keys each task call by the agent, its turn (the number of the
+model call that made it) and the call's id. In a campaign, the turn is
+named by the agent's token in the campaign (`Campaign.token`), derived from
+the campaign's uid and the agent's id: the same in every process. So when a
+later process makes a model call again, as for an agent that never
+suspended and starts again from its input, or one resumed from an earlier
+state than the process before reached, its task calls look for what the same
+turn ran before. A model server gives each reply's calls new ids, so the
+calls are matched by tool and arguments: a call with the same tool and
+arguments as a task the turn ran before gets that task's outcome, and runs
+nothing; any other call runs. Each kept task answers one call.
+
+The runner lists an agent's kept tasks once per run, from the campaign's
+second process on: a directory listing on a `FileStore`.
+
+A second run of an agent id in one process, as one resubmitted after it left
+a host, keys its turns by a token of its own, so that its calls never meet
+the first run's.
+
+## Rebuilding the history
+
+No KV cache outlives the wait between allocations: the first model call
+after a resume in a new process pays its whole prompt again.
+`LoopRunner(rebuild=...)` is called once then, with the agent's messages,
+and returns its history from then on. The default, `prune_results`, keeps
+the task, every reply, and the results of the calls the agent resumes on,
+and replaces the content of older tool results with a short note (`DROPPED`):
+the model can call a tool again if it needs a result. `rebuild=None` keeps
+the history whole. A rebuild must keep each tool call with its result.
+
+A graph prunes its history in its own nodes, as before a model call:
+`GraphRunner` has no `rebuild`, since a change of a thread's state makes a new
+checkpoint, whose tasks have new ids, and so new keys.
+
+## Model calls and limits
+
+`AgentRecord.model_calls` counts an agent's model requests over all its runs
+and processes, failed runs included, as its host counted them: one per
+`MODEL_REQUEST` its runner reports, as the agent loop and a fleet do (a
+LangChain chat model in a graph reports none unless it is the fleet's
+`FleetChatModel`). Each record write stores the total. Requests a killed
+process made after its last write are made again, and count again: they are
+real requests. `AgentResult.model_calls` carries the same count.
+
+`await campaign.open(limits={...})` before the host starts keeps the
+campaign's limits in its meta, such as a bound on each agent's model calls
+over all its runs, for what steers the campaign to check against the record.
+An `open` without `limits` keeps those the meta holds.
 
 In a campaign an id names one agent, in every process: an agent submitted
 again after it ended, in the same process or a later one, gets its recorded
@@ -53,7 +134,7 @@ disk. A put writes a file of its own, flushes it, and renames it over the
 key's file, so a process killed during a put leaves the old value. Values are
 pickled: use a directory only you can write.
 
-A campaign's keys start with `campaign/<name>/`: `meta` (its epoch and owner),
+A campaign's keys start with `campaign/<name>/`: `meta` (its uid, epoch, owner and limits),
 `agents/<id>` (one record per agent), `tasks/<task key>` (each ended task's
 outcome) and `state/`, where the runner keeps its agents' state.
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
@@ -120,19 +201,19 @@ a slot too.
   deletes states the first reads: an agent the first finished can end `failed`
   in the second, and the record keeps whichever end lands last.
 - An agent that never suspended restarts from its input in the next
-  allocation, and its tasks run again. Only a resumed agent's pending tasks
-  are looked up in the campaign: a task that ended after its agent's last
-  suspension, as one the agent did not suspend on, runs again when the model
-  call that made it is made again. Recovery is at least once.
+  allocation, and its model calls are made again: their tasks are found only
+  if the model asks for the same tools with the same arguments in the same
+  turns. Recovery is at least once.
+- A LangGraph agent that starts again from its input, as one whose process
+  was killed before its first suspension, runs its tasks again: a new run's
+  tasks have new ids.
 - A call to another agent (`agent_tool`) lasts only as long as its
   transport keeps it. A resumed caller fetches the reply by the callee's task
   id, which it saved, but `InProcessAgents` keeps its calls in the process:
   in the next allocation the call is `lost`. The campaign does not keep
   agent calls' replies yet.
-- `GraphRunner` keeps its agents' state through its checkpointer, but cannot
-  resume them in a new process yet: a campaign's host starts them again from
-  their input, on a fresh thread. Its `saved` deletes the thread the
-  checkpointer kept first, which a run started on it would otherwise extend.
+- A `GraphRunner` whose checkpointer does not outlive the process, as
+  LangGraph's `InMemorySaver`, starts its agents again in the next one.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
   its campaign in memory.
 - An `interrupted` agent has ended: its record keeps its interruptions, and

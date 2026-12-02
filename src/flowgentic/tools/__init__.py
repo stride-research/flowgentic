@@ -45,7 +45,10 @@ committed to it, when it was submitted, started and ended.
 In a campaign (``flowgentic.campaign``), a task's outcome outlives the process:
 the runtime keeps it in the campaign before the agent is told, and a runner
 that resumes an agent another process saved has the runtime ``recall`` the
-agent's pending calls, so a task that ended there is found, not run again.
+agent's pending calls, so a task that ended there is found, not run again. A
+model call that a later process makes again, as for an agent restarted from
+its input, finds the tasks the same call made before by their tool and
+arguments (``recall_turn``), though the model server gave the calls new ids.
 
 Task tools need the ``rhapsody`` extra when they run on a session, and the
 ``asyncflow`` extra on an engine; declaring them, MCP tools, agent tools and
@@ -61,7 +64,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -855,6 +858,118 @@ class ToolRuntime:
 			self._ended.popitem(last=False)
 		self.recalled += 1
 		return True
+
+	async def kept_turns(self, agent_id: str, token: str) -> dict[int, list[str]]:
+		"""The keys of the tasks whose outcomes the campaign keeps, of the
+		agent's turns under ``token`` (a scope ``<token>-<turn>``), by turn:
+		what the agent's model calls, made again, may find (``recall_turn``).
+		Empty without a campaign, in a store that cannot list its keys, or
+		when the listing fails, which is logged."""
+		if self.campaign is None:
+			return {}
+		agent = _key_part(agent_id)
+		try:
+			keys = await self.campaign.task_keys(f"{agent}/{_key_part(token)}-")
+		except Exception as exc:
+			log.warning(
+				"could not list agent %s's tasks in campaign %s (%s: %s); its "
+				"model calls made again run their tasks again",
+				agent_id,
+				self.campaign.name,
+				type(exc).__name__,
+				exc,
+			)
+			return {}
+		turns: dict[int, list[str]] = {}
+		for key in keys:
+			scope = key[len(agent) + 1 :].split("/", 1)[0]
+			turn = scope[len(_key_part(token)) + 1 :]
+			if turn.isdigit():
+				turns.setdefault(int(turn), []).append(key)
+		return turns
+
+	async def recall_turn(
+		self,
+		agent_id: str,
+		scope: str,
+		calls: Sequence[tuple[TaskTool, str, dict[str, Any]]],
+		kept: Sequence[str] | None = None,
+	) -> int:
+		"""Read back, for a model call made again in another process, the
+		outcomes the campaign kept of the tasks the same call made there: the
+		same agent's, under the same ``scope``, its turn. ``calls`` are the
+		reply's task calls, each its tool, its id and its arguments. Each call
+		this process does not know gets the outcome of a kept task of the same
+		tool and arguments, that of the same call id first, so that ``submit``
+		returns it and runs nothing; each kept task goes to one call at most.
+		A model server that gives each reply's calls new ids still finds them.
+		``kept``: the turn's kept task keys, if the caller has listed them
+		(``kept_turns``); else they are listed here. How many it read back. An
+		outcome the campaign cannot read is logged, and its call runs."""
+		if self.campaign is None or not calls:
+			return 0
+		wanted = [
+			(self.key(agent_id, call_id, scope), tool, args)
+			for tool, call_id, args in calls
+		]
+		wanted = [w for w in wanted if not self._known(w[0])]
+		if not wanted:
+			return 0
+		if kept is None:
+			prefix = f"{_key_part(agent_id)}/{_key_part(scope)}/"
+			try:
+				kept = await self.campaign.task_keys(prefix)
+			except Exception as exc:
+				log.warning(
+					"could not list the tasks of agent %s's turn %s in campaign %s "
+					"(%s: %s); its calls run again",
+					agent_id,
+					scope,
+					self.campaign.name,
+					type(exc).__name__,
+					exc,
+				)
+				return 0
+		outcomes = await asyncio.gather(
+			*(self.campaign.task_outcome(k) for k in kept), return_exceptions=True
+		)
+		free: list = []
+		for k, outcome in zip(kept, outcomes, strict=True):
+			if isinstance(outcome, BaseException):
+				log.warning(
+					"could not read task %s's outcome from campaign %s (%s: %s); "
+					"a call it would answer runs again",
+					k,
+					self.campaign.name,
+					type(outcome).__name__,
+					outcome,
+				)
+			elif outcome is not None:
+				free.append(outcome)
+		matched: list[tuple[str, Any]] = []
+
+		def take(key: str, tool: TaskTool, args: dict, same_key: bool) -> bool:
+			for i, outcome in enumerate(free):
+				if same_key and outcome.key != key:
+					continue
+				if outcome.tool == tool.name and outcome.args == dict(args):
+					matched.append((key, free.pop(i)))
+					return True
+			return False
+
+		rest = [w for w in wanted if not take(*w, same_key=True)]
+		for w in rest:
+			take(*w, same_key=False)
+		n = 0
+		for key, outcome in matched:
+			if self._known(key):  # submitted meanwhile
+				continue
+			self._ended[key] = outcome.value if outcome.ok else _Failed(outcome.error)
+			n += 1
+		while len(self._ended) > self.retained:
+			self._ended.popitem(last=False)
+		self.recalled += n
+		return n
 
 	def _known(self, key: str) -> bool:
 		"""Whether this process has the task of ``key``, running or ended."""

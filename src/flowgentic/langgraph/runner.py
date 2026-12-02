@@ -11,7 +11,33 @@ with the campaign. With ``delete_finished=True`` the runner deletes it when the
 agent finishes, so that the store holds the agents still running: what a store
 of fixed size, such as a Dragon dictionary, needs. An interrupted agent's
 thread is kept even then, for a human-in-the-loop interrupt resumes from it,
-and so is a failed or cancelled agent's, to debug or retry it.
+and so is a failed or cancelled agent's, to debug or retry it. In a campaign
+the thread goes once the host has recorded the agent's end, so that a process
+killed between the two finds one or the other.
+
+**Across processes.** With a checkpointer that outlives the process, as
+``KeyValueSaver(campaign.store)`` on a ``FileStore``, an agent resumes in a
+later process from the thread its checkpointer kept, for a host with a
+campaign (``AgentHost(campaign=...)``): ``saved`` reads the thread, and
+``resume`` runs it on from its last checkpoint, as LangGraph's own fault
+tolerance does. A run that stopped on task tools' interrupts runs the calls
+that interrupted again, under the same keys: LangGraph gives a step's tasks
+the same ids from the same checkpoint. Each such task call has the runtime
+read back what its campaign kept of the call's task (``ToolRuntime.recall``):
+a task that ended before is found, and the call returns its outcome without
+suspending; one that did not, as one cancelled with its allocation, runs
+again under the same uid, and the agent suspends on it again. Calls that
+ended before the run stopped are not made again: LangGraph saved their
+results with the checkpoint. A run that left its process mid-way, as by
+``stop(leave=True)``, goes on from the last step it finished. A thread
+whose run finished, or stopped on another interrupt, ends the agent as it
+did, without running: the host's record of the end was lost. The model calls
+since the last checkpoint are made again. A graph prunes the history it
+resumes with in its own nodes: a change of state would make a new
+checkpoint, whose tasks have new ids, and so new keys.
+
+An agent that starts again from its input, as one with no thread kept, runs
+its tasks again: a new run's tasks have new ids.
 
 ``route_tool_calls`` sends each tool call of the model's last message to the
 tool node as its own task (LangGraph's ``Send``). LangGraph saves the result of
@@ -71,11 +97,12 @@ that one's frames are left to the collector.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import traceback
 from contextvars import ContextVar
 from functools import partial
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
@@ -86,6 +113,11 @@ from flowgentic import _agents
 from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
 from flowgentic.tools.conversations import Turn, TurnOrder, conversation_key
 
+if TYPE_CHECKING:
+	from langgraph.types import StateSnapshot
+
+	from flowgentic.tools import TaskTool, ToolRuntime
+
 try:  # LangGraph's limit for a run whose config sets none
 	from langgraph._internal._config import DEFAULT_RECURSION_LIMIT as _DEFAULT_LIMIT
 except ImportError:  # pragma: no cover - a LangGraph that moved it
@@ -94,6 +126,7 @@ except ImportError:  # pragma: no cover - a LangGraph that moved it
 __all__ = [
 	"GraphRunner",
 	"PENDING_KEY",
+	"recall_pending",
 	"record_interrupt",
 	"route_tool_calls",
 	"saved_interrupt",
@@ -117,15 +150,26 @@ _raised: ContextVar[list[BaseException] | None] = ContextVar(
 
 class _Resumed:
 	"""The interrupts a resumed run picks up: their keys, from the host's
-	values, and their saved values, read from the checkpoint once asked."""
+	values, and their saved values, read from the checkpoint once asked. For a
+	run resumed from a thread another process kept, also ``scopes``: the ids
+	of the tasks pending in its checkpoint, whose task calls the runtime
+	recalls."""
 
-	__slots__ = ("_values", "config", "graph", "keys")
+	__slots__ = ("_values", "config", "graph", "keys", "scopes")
 
-	def __init__(self, graph: Any, config: dict, keys: frozenset[str]) -> None:
+	def __init__(
+		self,
+		graph: Any,
+		config: dict,
+		keys: frozenset[str],
+		scopes: frozenset[str] = frozenset(),
+		values: dict[str, dict] | None = None,
+	) -> None:
 		self.graph = graph
 		self.config = config
 		self.keys = keys
-		self._values: dict[str, dict] | None = None
+		self.scopes = scopes
+		self._values = values
 
 	async def value(self, key: str) -> dict | None:
 		if key not in self.keys:
@@ -143,6 +187,10 @@ class _Resumed:
 # The interrupts the current run resumes. Unset outside a GraphRunner's resume.
 _resumed: ContextVar[_Resumed | None] = ContextVar("flowgentic_resumed", default=None)
 
+# The thread ``saved`` read, for the ``resume`` that follows it in the same task:
+# (runner, task, agent id, state).
+_READ: ContextVar[tuple | None] = ContextVar("flowgentic_graph_read", default=None)
+
 
 async def saved_interrupt(key: str) -> dict | None:
 	"""The value of the interrupt with ``key`` that the current run resumes,
@@ -151,6 +199,26 @@ async def saved_interrupt(key: str) -> dict | None:
 	task id from it when its runtime does not know the call."""
 	resumed = _resumed.get()
 	return None if resumed is None else await resumed.value(key)
+
+
+async def recall_pending(
+	runtime: ToolRuntime,
+	tool: TaskTool,
+	agent_id: str,
+	call_id: str,
+	args: dict,
+	scope: str,
+) -> bool:
+	"""For a task tool's call in a run resumed from a thread another process
+	kept, if the call's task was pending in its checkpoint: have the runtime
+	read back what its campaign kept of the task (``ToolRuntime.recall``).
+	Whether the call is such a one: if its task has ended, the tool returns
+	its outcome rather than suspend."""
+	resumed = _resumed.get()
+	if resumed is None or scope not in resumed.scopes:
+		return False
+	await runtime.recall(tool, agent_id, call_id, args, scope=scope)
+	return True
 
 
 def record_interrupt(exc: BaseException) -> None:
@@ -217,6 +285,7 @@ class GraphRunner:
 		self._turns = TurnOrder()
 		self.delete_failures = 0
 		self._cannot_delete = False
+		self._deleting: set[asyncio.Task] = set()  # deletes after an end record
 		# Resumes per suspended agent, each in a cell of its own, so that a
 		# count dropped and made again for the same id is not dropped twice.
 		self._resumes: dict[str, list[int]] = {}
@@ -250,6 +319,7 @@ class GraphRunner:
 		return _DEFAULT_LIMIT if limit is None else limit
 
 	async def start(self, agent: Agent) -> Step:
+		self._take_read(agent.id)
 		self._resumes.pop(agent.id, None)
 		config = self._config(agent)
 		if isinstance(agent.input, Turn):
@@ -300,30 +370,43 @@ class GraphRunner:
 			await saver.adelete_thread(thread)
 
 	async def saved(self, agent_id: str) -> bool:
-		"""Whether the agent resumes from a state saved in an earlier process;
-		for a host with a campaign (``AgentHost(campaign=...)``). Not yet: the
-		agent starts again, from its input, on a thread of its own. The thread
-		the graph's checkpointer kept is deleted first: LangGraph would add the
-		input to a suspended run's messages, after a tool call with no result.
-		A thread that cannot be deleted is logged, and the agent starts on it."""
-		saver = getattr(self.graph, "checkpointer", None)
-		if isinstance(saver, BaseCheckpointSaver):
-			try:
-				await saver.adelete_thread(agent_id)
-			except Exception as exc:
-				log.warning(
-					"could not delete agent %s's thread before it starts again "
-					"(%s: %s): it starts on the thread its checkpointer kept",
-					agent_id,
-					type(exc).__name__,
-					exc,
-				)
-		return False
+		"""Whether the graph's checkpointer keeps the agent's thread, as from a
+		suspension in an earlier process; for a host with a campaign
+		(``AgentHost(campaign=...)``), which then resumes the agent rather than
+		start it. It reads the thread, and the ``resume`` that follows in the
+		same task takes it: a checkpointer that fails, fails here, before the
+		agent runs. Without a checkpointer, nothing is kept."""
+		_READ.set(None)
+		if self._saver() is None:
+			return False
+		configurable = {
+			**self.config.get("configurable", {}),
+			"thread_id": agent_id,
+		}
+		config = {**self.config, "configurable": configurable}
+		state = await self.graph.aget_state(config, subgraphs=True)
+		if state.created_at is None:  # no checkpoint
+			return False
+		_READ.set((self, asyncio.current_task(), agent_id, state))
+		return True
+
+	def _take_read(self, agent_id: str) -> StateSnapshot | None:
+		"""The thread ``saved`` read for this agent in this task, once."""
+		read = _READ.get()
+		if read is None:
+			return None
+		_READ.set(None)
+		runner, task, read_id, state = read
+		mine = runner is self and task is asyncio.current_task() and read_id == agent_id
+		return state if mine else None
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		if isinstance(agent.input, Turn):
 			_agents.set_conversation(agent.input.conversation)
 		config = self._config(agent)
+		kept = self._take_read(agent.id)
+		if kept is not None:
+			return await self._resume_kept(agent, config, kept)
 		limit = self._limit(config)
 		count = self._count(agent.id)
 		count[0] += 1
@@ -341,6 +424,36 @@ class GraphRunner:
 		)
 		resumed = _Resumed(self.graph, config, keys) if keys else None
 		return await self._run(Command(resume=done), agent, config, resumed)
+
+	async def _resume_kept(
+		self, agent: Agent, config: dict, state: StateSnapshot
+	) -> Step:
+		"""Run on the thread ``saved`` read, which an earlier run, maybe of
+		another process, left. A run that finished, or stopped on an interrupt
+		not a task tool's, ends the agent as it did, without running."""
+		self._resumes.pop(agent.id, None)
+		if any(_foreign(i) for i in state.interrupts):
+			return Interrupted(tuple(state.interrupts))
+		if not state.next and not state.interrupts:
+			step = Finished(state.values)
+			await self._ended(agent, step)
+			return step
+		pending = {
+			i.value[PENDING_KEY]: i.value
+			for i in state.interrupts
+			if isinstance(i.value, dict) and PENDING_KEY in i.value
+		}
+		resumed = _Resumed(
+			self.graph,
+			config,
+			frozenset(pending),
+			frozenset(_task_ids(state)),
+			pending,
+		)
+		count = self._count(agent.id)
+		count[0] += 1
+		value = Command(resume={}) if state.interrupts else None
+		return await self._run(value, agent, config, resumed)
 
 	def _count(self, agent_id: str) -> list[int]:
 		count = self._resumes.get(agent_id)
@@ -373,13 +486,28 @@ class GraphRunner:
 		step = _step(out)
 		if not isinstance(step, Suspended):
 			self._resumes.pop(agent.id, None)
-		if (
+		await self._ended(agent, step)
+		return step
+
+	async def _ended(self, agent: Agent, step: Step) -> None:
+		"""Delete a finished agent's thread, with ``delete_finished``: in a
+		campaign once the host has recorded its end, else now."""
+		if not (
 			isinstance(step, Finished)
 			and self.delete_finished
 			and not isinstance(agent.input, Turn)
 		):
-			await self._delete(agent.id)
-		return step
+			return
+		if _agents.durable() and _agents.at_agent_end(
+			agent.id, partial(self._delete_later, agent.id)
+		):
+			return
+		await self._delete(agent.id)
+
+	def _delete_later(self, thread_id: str) -> None:
+		task = asyncio.ensure_future(self._delete(thread_id))
+		self._deleting.add(task)
+		task.add_done_callback(self._deleting.discard)
 
 	async def _delete(self, thread_id: str) -> None:
 		saver = getattr(self.graph, "checkpointer", None)
@@ -407,6 +535,17 @@ class GraphRunner:
 				exc,
 				exc_info=self.delete_failures == 1,
 			)
+
+
+def _task_ids(state: StateSnapshot) -> set[str]:
+	"""The ids of the tasks pending in a thread's checkpoint, and in its
+	subgraphs' (``aget_state(..., subgraphs=True)``)."""
+	ids = set()
+	for task in state.tasks:
+		ids.add(task.id)
+		if task.state is not None and hasattr(task.state, "tasks"):
+			ids |= _task_ids(task.state)
+	return ids
 
 
 def _foreign(interrupt: Any) -> bool:

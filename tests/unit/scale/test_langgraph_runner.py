@@ -509,11 +509,12 @@ async def test_a_suspension_leaves_nothing_for_the_collector(calls):
     assert left_at_end == []
 
 
-async def test_a_campaigns_host_starts_a_graph_agent_on_a_fresh_thread(tmp_path):
-    """GraphRunner cannot resume from another process yet: a campaign's host
-    starts its agents again (``saved`` is False). The thread a durable
-    checkpointer kept goes first: started on it, LangGraph would add the input
-    to the suspended run's messages, after a tool call with no result."""
+async def test_a_campaigns_host_resumes_a_graph_agent_from_its_thread(tmp_path):
+    """A campaign's host resumes a graph agent from the thread a durable
+    checkpointer kept (``saved`` is True): the tool that suspended runs again,
+    and the model is asked only for the answer. Started on the thread
+    instead, LangGraph would add the input to the suspended run's messages,
+    after a tool call with no result."""
     from flowgentic.campaign import Campaign
     from flowgentic.langgraph import KeyValueSaver
     from flowgentic.store import FileStore
@@ -541,7 +542,8 @@ async def test_a_campaigns_host_starts_a_graph_agent_on_a_fresh_thread(tmp_path)
     host = AgentHost(runner(), stagger=FAST, campaign=Campaign(store, "c"), on_done=collect_outputs(outputs))
     report = await host.run([agent])
     assert report.outcomes == {"done": 1}
-    assert seen == [["human"], ["human", "ai", "tool"]]
+    assert seen == [["human", "ai", "tool"]]
+    assert RUNS == {"submitted": 2}  # this test's task is not a runtime's: no recall
     assert "result 2.0" in outputs["agent-0"]["messages"][-1].content
 
 
@@ -549,12 +551,14 @@ def collect_outputs(outputs: dict):
     return lambda result, output: outputs.__setitem__(result.id, output)
 
 
-async def test_saved_logs_a_thread_it_cannot_delete(caplog):
-    class Stuck(InMemorySaver):
-        async def adelete_thread(self, thread_id):
-            raise OSError("read-only")
+async def test_saved_raises_what_the_checkpointer_raises():
+    """A checkpointer that cannot read the thread fails ``saved``, before the
+    agent runs: its host fails the agent, and leaves its record as it was."""
 
-    graph = react_graph(Scripted(script=calls_then_answer()), [], Stuck())
-    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
-        assert await GraphRunner(graph).saved("agent-0") is False
-    assert "could not delete agent agent-0's thread" in caplog.text
+    class Unreadable(InMemorySaver):
+        async def aget_tuple(self, config):
+            raise OSError("unreadable")
+
+    graph = react_graph(Scripted(script=calls_then_answer()), [], Unreadable())
+    with pytest.raises(OSError, match="unreadable"):
+        await GraphRunner(graph).saved("agent-0")

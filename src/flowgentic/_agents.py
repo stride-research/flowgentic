@@ -244,6 +244,7 @@ class _Agent:
 		"conversation",
 		"leaving",
 		"durable",
+		"model_calls",
 	)
 
 	def __init__(
@@ -265,8 +266,12 @@ class _Agent:
 		self.leaving = False
 		# Its host records its end in a campaign (``durable``).
 		self.durable = False
+		# The model requests its runner reported: one per MODEL_REQUEST opened.
+		self.model_calls = 0
 
 	def open(self, state: AgentState) -> None:
+		if state == AgentState.MODEL_REQUEST:
+			self.model_calls += 1
 		self._open[state] += 1
 		self._update()
 

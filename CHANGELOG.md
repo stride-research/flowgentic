@@ -180,8 +180,38 @@ agent sooner than 0.7.1 did.
   nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
   from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
   agent's state; a runner may have one, and a host with a campaign resumes
-  an agent only when it says so. `GraphRunner.saved` says no, and deletes
-  the thread its checkpointer kept, so that the agent starts on a fresh one.
+  an agent only when it says so.
+- **LangGraph agents resume across processes.** `GraphRunner.saved(agent_id)`
+  says whether the graph's checkpointer keeps the agent's thread, and a
+  campaign's host then resumes the agent from it: with a checkpointer on the
+  campaign's store (`KeyValueSaver(campaign.store)`), an agent suspended or
+  left in one process goes on in the next from its last checkpoint, rather
+  than start again from its input. Its task tools that interrupted run again
+  under the same keys, and have the runtime recall what the campaign kept of
+  their tasks: one that ended is not run again, and its tool returns without
+  suspending. A thread whose run finished, or stopped on another interrupt,
+  ends its agent so without running. With `delete_finished`, a campaign's
+  thread goes once the host has recorded the agent's end.
+- **Ids that outlive the process.** `Campaign.open()` gives a campaign a uid,
+  and `Campaign.token(agent_id)` the token the agent loop keys the agent's
+  turns by in a campaign, the same in every process. A model call made again
+  in a later process, as by an agent restarted from its input, or resumed
+  from an earlier state than the process before reached, finds the tasks the
+  same turn ran before, matched by tool and arguments, whatever ids the
+  model server gives the calls this time (`ToolRuntime.recall_turn`,
+  `ToolRuntime.kept_turns`, `Campaign.task_keys`). A second run of an agent
+  id in one process keys its turns by a token of its own.
+- **`LoopRunner(rebuild=...)`**: called once when the runner resumes an agent
+  from a state another runner saved, as in an earlier process, to rebuild
+  the history the first model call pays for in full. The default,
+  `prune_results`, drops the content of tool results older than the last
+  reply's (`DROPPED`); `rebuild=None` keeps the history whole.
+- **Model calls in the record.** `AgentRecord.model_calls` and
+  `AgentResult.model_calls` count an agent's model requests, one per
+  `MODEL_REQUEST` its runner reports (the agent loop and a fleet do): in a
+  campaign over every run and process, written with each record.
+  `Campaign.open(limits=...)` keeps the campaign's limits in its meta, such
+  as a bound on each agent's model calls, for what steers it to check.
 - **`StateNotSaved`** (`flowgentic.host`): in a campaign, `LoopRunner` raises
   it when its store fails to save an agent's state, and the host makes the
   agent leave rather than fail, to resume from the state saved before.
@@ -197,9 +227,11 @@ agent sooner than 0.7.1 did.
 - The agent loop's key token is a full UUID rather than 8 hex digits: an
   agent call's key is its message's id at a callee that many processes
   reach.
-- `LoopRunner.resume` of an agent another runner saved gives the turns after
-  its pending calls this runner's token, so their task keys never meet those
-  of turns the other runner made after it saved the agent.
+- `LoopRunner.resume` of an agent another runner saved, or a new run of an
+  agent this runner saved, gives the turns after its pending calls a token
+  of this run's (in a campaign, the agent's own), so their task keys never
+  meet those of turns an earlier run in the process made after it saved the
+  agent. The state a suspension saves names the runner that saved it.
 - `MemoryStore.keys()` returns its keys sorted, not in the order they were
   put, and takes a prefix, as `FileStore.keys()` does.
 
