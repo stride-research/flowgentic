@@ -497,6 +497,16 @@ class InProcessAgents:
 	calls carry its hop count and what is left of its deadline, and its
 	``invoke_agent`` span is a child of the caller's ``execute_tool`` span.
 
+	``group``: the host's group of slots that called runs go to (``None``,
+	the default group); the host must have it. A host whose agents call one
+	another gives its called runs a group of their own
+	(``AgentHost(groups={"called": n})``), so callers cannot hold every slot
+	their calls need. A called run that calls in turn holds its group's
+	slot while it waits, so chains of calls also need callers that suspend
+	(``agent_tool(suspend=True)``) on a host with ``count_suspended=False``;
+	callers that wait for their calls in place keep their slots, and a chain
+	of them can still fill a group and wait for good.
+
 	``accepts(agent_id)``: whether an agent id can be called; one it refuses
 	gets ``rejected``. ``text(output)``: a finished run's answer, as text
 	(``output_text`` by default). A run that fails, is interrupted or is
@@ -514,6 +524,7 @@ class InProcessAgents:
 		self,
 		host: Any,
 		*,
+		group: str | None = None,
 		accepts: Callable[[str], bool] | None = None,
 		input: Callable[[AgentCall], Any] | None = None,
 		text: Callable[[Any], str] | None = None,
@@ -521,10 +532,14 @@ class InProcessAgents:
 	) -> None:
 		if retained < 1:
 			raise ValueError("retained must be at least 1")
+		groups = getattr(host, "groups", None)
+		if group is not None and groups is not None and group not in groups:
+			raise ValueError(f"the host has no group {group!r}")
 		from flowgentic.host import Agent, QueueFull
 
 		self._agent, self._queue_full = Agent, QueueFull
 		self.host = host
+		self.group = group
 		self.accepts = accepts
 		self.input = input
 		self.text = text or output_text
@@ -549,8 +564,9 @@ class InProcessAgents:
 		message = call.message if self.input is None else self.input(call)
 		agent = self._agent(f"{call.agent_id}:{task_id}", message)
 		came = Incoming.of(call)
+		kwargs = {} if self.group is None else {"group": self.group}
 		try:
-			future = came.context().run(self.host.submit, agent)
+			future = came.context().run(self.host.submit, agent, **kwargs)
 		except self._queue_full as exc:
 			return AgentReply("busy", str(exc))
 		except RuntimeError as exc:  # not running, or stopping

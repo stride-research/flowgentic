@@ -469,13 +469,22 @@ async with serving:                       # serves calls while the batch runs
   deadline on one process's clock means nothing on another's. Held, the
   default, the agent waits in memory and reads the reply at once: fine for
   calls of seconds, one level deep.
-- **Chains of calls suspend.** When called runs call in turn, use
-  `suspend=True`, with a serving host that does not count suspended agents
-  against its cap (`AgentHost(..., count_suspended=False)`) and gives called
-  runs slots of their own (a group, `groups={"called": N}`). A held caller
-  keeps its slot while its call is out, and so does a suspended one in a host
-  that counts it, so in a chain the called runs that call again can fill
-  their host and wait on one another until their deadlines.
+- **Calls among one host's agents.** When a host's agents call agents of the
+  same host, callers can fill its slots while their calls wait to start. Give
+  the called runs a group of slots of their own,
+  `AgentHost(..., groups={"called": N})` with
+  `InProcessAgents(host, group="called")`: callers one level deep, held or
+  suspended, then get their replies. When called runs call in turn, a called
+  run that waits for its call holds its group's slot, so chains of calls
+  need `suspend=True` on a host that does not count suspended agents against
+  their caps (`count_suspended=False`): each caller gives its slot back while
+  its call is out, and the chains end, as long as the agents with no slot
+  stay under the host's `max_suspended`. A held caller keeps its slot while
+  its call is out, and so does a suspended one on a host that counts it, so
+  chains of such callers can fill their group and wait on one another until
+  their deadlines: they are not covered.
+  [Agents that call agents](agent-host.md#agents-that-call-agents) sets out
+  both settings.
 - **A hop limit.** A call carries its hop count, the calls before it in its
   chain: 0 from an agent that no call started, and a called run's own plus
   one. A call with the runtime's `max_hops` calls before it (8 by default) is
@@ -539,8 +548,10 @@ level: most often the task has just ended.
 `InProcessAgents(host)` is the one Flowgentic ships: each call runs as an
 agent of `host`, a started `AgentHost` in the same process, and needs no
 network. A host's agents that call other agents of the same host can wait
-for a slot behind each other, so called runs get a host of their own, as
-above. `accepts(agent_id)` says which agents may be called; `input(call)`
+for a slot behind each other, so called runs get a host of their own, as in
+the example above, or a group of slots of their own:
+`InProcessAgents(host, group="called")` submits each called run to that
+group, which the host must have. `accepts(agent_id)` says which agents may be called; `input(call)`
 makes a called run's input of the call, the message by default, as a
 LangGraph state for a `GraphRunner`:
 `InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})`.

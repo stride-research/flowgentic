@@ -9,7 +9,7 @@ import pytest
 from _basics import FAST, ScriptedTransport, reply, until
 from pydantic import BaseModel
 
-from flowgentic.host import Agent, AgentHost, Stagger, Suspended
+from flowgentic.host import Agent, AgentHost, Slots, Stagger, Suspended
 from flowgentic.loop import LoopRunner
 from flowgentic.store import MemoryStore
 from flowgentic.tools import (
@@ -468,6 +468,123 @@ async def test_a_run_given_up_cancels_the_calls_it_sends_after():
         )
     assert out.status == "canceled"
     assert agents.transport.stats()["cancelled"] == 1
+
+
+# --- calls among one host's agents: a group for called runs ---------------------
+
+
+class Watching(ScriptedTransport):
+    """The chain's model, which notes at each turn the most agents live in
+    each of ``host``'s groups, and any moment a group held more than its cap."""
+
+    def __init__(self, host):
+        super().__init__(chain, latency_s=0.01)
+        self.host = host
+        self.most = {}
+        self.over = []
+
+    async def complete(self, messages, tools=None, **kwargs):
+        for name in (None, *self.host.groups):
+            slots = self.host.slots(name)
+            self.most[name] = max(self.most.get(name, 0), slots.live)
+            if slots.live > slots.cap:
+                self.over.append((name, slots))
+        return await super().complete(messages, tools, **kwargs)
+
+
+class OneHost:
+    """One host whose agents call one another, as a server's batch and its
+    A2A called runs do: the batch has 2 slots (the default group), and the
+    called runs, sent to ``group``, 2 more ("called")."""
+
+    def __init__(self, *, suspend, count_suspended, group="called"):
+        self.host = AgentHost(
+            None,
+            max_live_agents=2,
+            groups={"called": 2},
+            count_suspended=count_suspended,
+            stagger=None,
+            collector=None,
+            on_done=lambda r, out: self.ended.append(r),
+        )
+        self.model = Watching(self.host)
+        self.transport = InProcessAgents(self.host, group=group)
+        self.runtime = ToolRuntime(agents=self.transport)
+        self.records = []
+        self.runtime.add_listener(self.records.append)
+        self.host.runner = LoopRunner(
+            self.model,
+            [agent_tool(suspend=suspend)],
+            runtime=self.runtime,
+            store=MemoryStore(),
+        )
+        self.ended = []
+
+    async def sticks(self, futures, calls):
+        """Whether the agents wait for good, as the host's slots show; then
+        stop the host, and wait for its ``calls`` calls to end."""
+        _, pending = await asyncio.wait(futures, timeout=0.5)
+        await self.host.stop(drain=False)
+        await until(lambda: len(self.records) == calls)
+        return bool(pending)
+
+
+async def test_chains_of_calls_end_when_suspended_callers_give_back_their_slots():
+    """a calls b, which calls c: six such chains in one host. Each caller
+    suspends once its call is sent and gives its slot back, so the chains
+    end, and no group ever holds more than its cap. The calls fill the
+    "called" group, apart from the batch."""
+    one = OneHost(suspend=True, count_suspended=False)
+    async with one.host:
+        results = await asyncio.gather(
+            *(one.host.submit(Agent(f"a{i}", "chain:b,c")) for i in range(6))
+        )
+
+    assert [out.messages[-1]["content"] for _, out in results] == ["via b: via c: end"] * 6
+    assert all(r.suspensions == 1 for r, _ in results)
+    assert one.transport.stats() == {"sent": 12, "repeats": 0, "cancelled": 0, "retained": 12}
+    assert sorted({(r.id[0], r.group) for r in one.ended}) == [
+        ("a", None),
+        ("b", "called"),
+        ("c", "called"),
+    ]
+    assert one.model.most == {None: 2, "called": 2} and not one.model.over
+    assert [r.outcome for r in one.records] == ["completed"] * 12
+
+
+async def test_chains_of_calls_stick_when_suspended_callers_keep_their_slots():
+    """The same chains on a host whose suspended agents keep their slots: the
+    b's fill the "called" group while they wait, and the c's wait for good."""
+    one = OneHost(suspend=True, count_suspended=True)
+    await one.host.start()
+    futures = [one.host.submit(Agent(f"a{i}", "chain:b,c")) for i in range(6)]
+    await until(lambda: one.transport.stats()["sent"] == 4)
+    assert one.host.slots("called") == Slots(cap=2, live=2, suspended=0, resuming=0, waiting=2)
+    assert await one.sticks(futures, calls=4)
+
+
+@pytest.mark.parametrize("group", ["called", None], ids=["called-group", "batch-group"])
+async def test_held_calls_one_level_deep_need_a_group_for_called_runs(group):
+    """Callers that wait for their calls in place fill the batch's slots.
+    Their calls end in a group of their own, and wait for good behind the
+    batch otherwise. Callers that wait in place and are called in turn are
+    not covered: they hold their group's slots, given back or not."""
+    one = OneHost(suspend=False, count_suspended=False, group=group)
+    await one.host.start()
+    futures = [one.host.submit(Agent(f"a{i}", "chain:b")) for i in range(6)]
+    if group is None:
+        assert await one.sticks(futures, calls=2)
+        return
+    results = await asyncio.gather(*futures)
+    await one.host.stop()
+    assert [out.messages[-1]["content"] for _, out in results] == ["via b: end"] * 6
+    assert all(r.suspensions == 0 for r, _ in results)
+    assert one.model.most == {None: 2, "called": 2} and not one.model.over
+
+
+async def test_a_transport_to_a_group_the_host_does_not_have_is_refused():
+    with pytest.raises(ValueError, match="no group 'called'"):
+        InProcessAgents(AgentHost(None), group="called")
 
 
 # --- records and admission ------------------------------------------------------
