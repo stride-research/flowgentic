@@ -77,6 +77,10 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   its messages that returns one call's: as a thinking budget for an agent's
   decision calls. It is called once per model call, after ``trim``, with the
   history the call sends without the system prompt, which it must not change.
+- **An inbox.** ``inbox``, a function or a coroutine function of the agent's
+  id, is called before each model call, before ``trim``. The messages it
+  returns, strings as user messages, join the agent's history there: how a
+  person steers an agent while it runs. It returns each message once.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
   the value, the call and the history. The store keeps nothing of it.
@@ -142,6 +146,7 @@ ANSWERED = "Answer recorded."
 NOT_RUN = "Error: this call was not run: the conversation went on without its result."
 
 Trim = Callable[[list[dict]], Sequence[dict] | Awaitable[Sequence[dict]]]
+Inbox = Callable[[str], Sequence[Any] | Awaitable[Sequence[Any]]]
 ModelKwargs = Callable[
 	[str, list[dict]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]
 ]
@@ -241,7 +246,7 @@ class LoopRunner:
 	``max_tokens``; given as a function of the agent's id and its messages,
 	they are that function's for each call. With a fleet, ``reserve`` and
 	``meta`` among them are the fleet's (``Fleet.ainvoke``). ``response_format``,
-	``max_model_calls`` and ``trim``: see the module's docstring.
+	``max_model_calls``, ``trim`` and ``inbox``: see the module's docstring.
 	``store_threads``: the threads that call a store without async calls, off
 	the event loop, up to that many calls at once: such a store must be safe to
 	call from several threads (``KeyValueStore``). 0 calls it on the event loop,
@@ -262,6 +267,7 @@ class LoopRunner:
 		model_kwargs: Mapping[str, Any] | ModelKwargs | None = None,
 		key_prefix: str = "loop/",
 		store_threads: int = 8,
+		inbox: Inbox | None = None,
 	) -> None:
 		if max_model_calls < 1:
 			raise ValueError("max_model_calls must be at least 1")
@@ -285,6 +291,7 @@ class LoopRunner:
 		self.response_format = response_format
 		self.max_model_calls = max_model_calls
 		self.trim = trim
+		self.inbox = inbox
 		self.model_kwargs: dict | ModelKwargs = (
 			model_kwargs
 			if callable(model_kwargs) and not isinstance(model_kwargs, Mapping)
@@ -580,6 +587,8 @@ class LoopRunner:
 					f"agent {agent_id!r} reached its limit of {calls} model calls "
 					"without an answer"
 				)
+			if self.inbox is not None:
+				messages.extend(await self._inboxed(agent_id))
 			if self.trim is not None:
 				messages = await self._trimmed(messages)
 			reply = await self._ask(agent_id, messages)
@@ -597,6 +606,13 @@ class LoopRunner:
 				return Finished(LoopOutput(messages, answer, calls))
 			nudge = f"Answer by calling the {self._answer} tool, on its own."
 			messages.append({"role": "user", "content": nudge})
+
+	async def _inboxed(self, agent_id: str) -> list[dict]:
+		"""The messages the inbox holds for the agent, as OpenAI-format messages."""
+		out = self.inbox(agent_id)
+		if inspect.isawaitable(out):
+			out = await out
+		return _messages(list(out)) if out else []
 
 	async def _trimmed(self, messages: list[dict]) -> list[dict]:
 		out = self.trim(messages)

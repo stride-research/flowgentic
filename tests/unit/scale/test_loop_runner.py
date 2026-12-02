@@ -1245,6 +1245,61 @@ async def test_the_trim_hook_shapes_what_the_model_sees_and_what_is_saved(kind):
     assert outputs["agent-0"].model_calls == 4  # trimming keeps the count
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+async def test_the_inbox_adds_messages_before_a_model_call_once(kind):
+    """What the inbox returns for an agent joins its history before its next
+    model call, here the first after a suspension, before ``trim``, and stays
+    in it: strings as user messages, messages as given."""
+    session = await thread_session()
+    store = CountingStore()
+    seen = []
+    boxes = {"agent-0": []}
+    asked = []
+
+    def script(messages):
+        seen.append([(m["role"], m.get("content")) for m in messages])
+        if not tool_results(messages):
+            # the first call: after it, the agent gets a message while its task runs
+            boxes["agent-0"].append("use x=2")
+            boxes["agent-0"].append({"role": "user", "content": "and be brief"})
+            return reply(calls=[("c1", "simulate", {"x": 1.0})])
+        return reply("done")
+
+    def inbox(agent_id):
+        asked.append(agent_id)
+        out, boxes[agent_id][:] = list(boxes[agent_id]), []
+        return out
+
+    async def inbox_async(agent_id):
+        return inbox(agent_id)
+
+    seen_by_trim = []
+
+    def trim(messages):
+        seen_by_trim.append(len(messages))
+        return messages
+
+    runner = LoopRunner(
+        ScriptedTransport(script),
+        [task_tool(simulate, suspend=True)],
+        runtime=ToolRuntime(session),
+        store=store,
+        trim=trim,
+        inbox=inbox if kind == "sync" else inbox_async,
+    )
+    outputs = {}
+    report = await AgentHost(runner, stagger=FAST, on_done=collect(outputs)).run(inputs(1))
+    await session.close()
+
+    assert report.finished == 1
+    assert asked == ["agent-0", "agent-0"]  # before each of its two model calls
+    assert seen[1][-2:] == [("user", "use x=2"), ("user", "and be brief")]
+    assert seen_by_trim == [1, 5]  # the trim sees the inbox's messages
+    roles = [m["role"] for m in outputs["agent-0"].messages]
+    assert roles == ["user", "assistant", "tool", "user", "user", "assistant"]
+    assert boxes["agent-0"] == []
+
+
 async def test_inputs_in_every_form_and_the_callers_list_unchanged():
     given = [{"role": "user", "content": "go"}]
     agents = [

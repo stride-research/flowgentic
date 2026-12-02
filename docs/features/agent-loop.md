@@ -146,6 +146,11 @@ on a laptop.
   is the agent's history from then on: what the model sees, what a suspension
   saves, and what the output holds. The count of model calls is kept apart, so
   trimming never resets the limit. Keep each tool call with its result.
+- **It reads an inbox before each model call.** `inbox(agent_id)`, a function
+  or a coroutine function, returns the messages a person has sent the agent
+  since its last model call, strings as user messages; they join its history
+  before `trim` sees it. Each message is returned once. The
+  [front door](door.md) steers running agents through it.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
