@@ -69,6 +69,7 @@ async def test_the_runtime_keeps_outcomes_not_tasks():
         "lost": 0,
         "retries": 0,
         "retained": n,
+        "recalled": 0,
     }
     assert runtime._jobs == {}
 

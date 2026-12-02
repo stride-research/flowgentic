@@ -1,0 +1,442 @@
+"""Campaigns: agents that outlive the batch job.
+
+A ``Campaign`` is a small, durable record of a set of agents, kept in a store
+that outlives the process, its batch job and its allocation, such as a
+``flowgentic.store.FileStore`` on a filesystem every allocation sees. An agent
+suspended in one allocation resumes in the next, from where it was, and no
+task that ended is run again.
+
+- **What it holds.** For each agent an ``AgentRecord``: its last durable point
+  (``queued``, ``suspended``, or how it ended), its input, the tasks it waits
+  on, and its output once it has ended. For each task its agents ran, the
+  outcome: its value, or its own error. Beside them, under ``store``, the
+  runner keeps where each agent is: ``LoopRunner(store=campaign.store)``.
+- **Who writes it.** ``AgentHost(campaign=...)`` writes an agent's record at
+  each suspension and at its end, and reads it before the agent runs.
+  ``ToolRuntime(campaign=...)`` writes each task's outcome before its agent is
+  told. ``add`` queues agents, for a campaign whose agents are listed before
+  any runs. One process holds a campaign at a time: ``open``, which the host
+  calls, takes the next ``epoch``, and every record it writes carries it.
+- **Leaving and resuming.** At the end of an allocation, ``stop(leave=True)``
+  ends the host and leaves its agents as they are: each keeps its state and
+  its record. A process killed meanwhile leaves them at their last
+  suspension. In the next allocation, the same agents, submitted to a host
+  with the same campaign, go on: one that ended is not run again (its future
+  gets the recorded result and output), one suspended resumes from its state,
+  its tasks that ended found and the others run again under the same keys,
+  and one queued or never seen starts.
+
+Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
+``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
+``tasks/<task key>``, and ``state/``, the runner's. Values are dicts of plain
+values, the input, output and task values pickled within them, so that a
+record written by one version is read by the next.
+
+Listing the agents (``agents``) needs a store that lists its keys, as
+``MemoryStore`` and ``FileStore`` do. The store's calls run off the event loop:
+its own async calls, if it has them, or calls on the campaign's threads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import pickle  # nosec B403
+import socket
+import time
+import weakref
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+from flowgentic.store import MISSING, KeyValueStore
+
+if TYPE_CHECKING:
+	from flowgentic.host import Agent, AgentResult, Suspended
+	from flowgentic.tools import TaskInfo
+
+__all__ = ["ENDED", "AgentRecord", "Campaign", "TaskOutcome"]
+
+log = logging.getLogger(__name__)
+
+ENDED = frozenset({"done", "failed", "interrupted", "cancelled"})
+"""The statuses of an agent that has ended: it is not run again."""
+
+_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRecord:
+	"""One agent of a campaign, at its last durable point.
+
+	``status``: ``queued`` (added, not yet suspended or ended), ``suspended``
+	(its runner holds its state, and it waits on ``waits``, task keys), or how
+	it ended, one of ``ENDED``. An agent resumed from a suspension stays
+	``suspended`` here until its next suspension or its end: the host's
+	``AgentStates`` say what it does now. ``suspensions`` counts them over
+	every process the agent ran in. ``output``, ``error`` and ``interrupts``
+	are its end's, as the host gave them to ``on_done``. ``epoch``: the
+	campaign's epoch when it was written; ``updated``: when, ``time.time()``.
+	"""
+
+	id: str
+	status: str = "queued"
+	input: Any = None
+	waits: tuple[str, ...] = ()
+	suspensions: int = 0
+	output: Any = None
+	error: str | None = None
+	interrupts: tuple[Any, ...] = ()
+	epoch: int = 0
+	updated: float = 0.0
+
+	@property
+	def ended(self) -> bool:
+		"""Whether the agent has ended: it is not run again."""
+		return self.status in ENDED
+
+
+@dataclass(frozen=True, slots=True)
+class TaskOutcome:
+	"""What a campaign keeps of a task that ended: its key, the tool and
+	arguments of the call, and its value (``ok``) or its error."""
+
+	key: str
+	tool: str
+	agent_id: str
+	args: dict[str, Any] = field(default_factory=dict)
+	ok: bool = True
+	value: Any = None
+	error: BaseException | None = None
+	uid: str | None = None
+	epoch: int = 0
+	t_end: float = 0.0
+
+
+class Campaign:
+	"""A campaign's durable record in ``store``; see the module's docstring.
+
+	``name``: the campaign's name, unique in the store, without ``/``.
+	``threads``: the threads that call a store without async calls."""
+
+	def __init__(self, store: KeyValueStore, name: str, *, threads: int = 4) -> None:
+		if not name or "/" in name:
+			raise ValueError(f"a campaign's name is not empty and has no '/': {name!r}")
+		if threads < 1:
+			raise ValueError("threads must be at least 1")
+		self.name = name
+		self.backend = store
+		self.prefix = f"campaign/{name}/"
+		self.store: KeyValueStore = _view(store, self.prefix + "state/")
+		self.epoch = 0
+		self.owner: str | None = None
+		self._threads = threads
+		self._executor: ThreadPoolExecutor | None = None
+		# The last write of each agent's record, so that its writes land in
+		# the order they were made, whoever stops waiting for them.
+		self._writes: dict[str, asyncio.Future] = {}
+
+	# --- the campaign ----------------------------------------------------------
+
+	@property
+	def opened(self) -> bool:
+		"""Whether this process holds the campaign: ``open`` has run."""
+		return self.epoch > 0
+
+	async def open(self) -> int:
+		"""Take the campaign for this process: the next epoch, written to its
+		meta with this process as the owner. Its epoch."""
+		meta = await self.meta() or {"name": self.name, "created": time.time()}
+		self.epoch = int(meta.get("epoch", 0)) + 1
+		self.owner = _owner()
+		meta.update(epoch=self.epoch, owner=self.owner, opened=time.time())
+		meta["v"] = _VERSION
+		await self._call("put", self.prefix + "meta", meta)
+		return self.epoch
+
+	async def meta(self) -> dict | None:
+		"""The campaign's meta: its name, epoch and owner; ``None`` if it has
+		never been opened."""
+		return await self._call("get", self.prefix + "meta", None)
+
+	def close(self) -> None:
+		"""End the campaign's threads, once their calls end."""
+		executor, self._executor = self._executor, None
+		if executor is not None:
+			executor.shutdown(wait=False)
+
+	# --- agents ---------------------------------------------------------------------
+
+	def agent_key(self, agent_id: str) -> str:
+		"""The store key of an agent's record."""
+		return f"{self.prefix}agents/{_escape(agent_id)}"
+
+	async def add(self, agents: Iterable[Agent]) -> int:
+		"""Queue the agents the campaign has no record of; how many it queued."""
+		agents = list(agents)
+		known = await asyncio.gather(*(self.record(a.id) for a in agents))
+		new = [a for a, record in zip(agents, known, strict=True) if record is None]
+		await asyncio.gather(
+			*(self._write(a.id, {"status": "queued", "input": a.input}) for a in new)
+		)
+		return len(new)
+
+	async def record(self, agent_id: str) -> AgentRecord | None:
+		"""The agent's record; ``None`` if the campaign has none."""
+		data = await self._call("get", self.agent_key(agent_id), None)
+		return None if data is None else _record(agent_id, data)
+
+	async def agents(self) -> list[AgentRecord]:
+		"""Every agent's record, by id."""
+		keys = getattr(self.backend, "keys", None)
+		if keys is None:
+			raise TypeError(
+				f"{type(self.backend).__name__} cannot list its keys: a campaign "
+				"lists its agents in a store that can, such as a FileStore"
+			)
+		start = f"{self.prefix}agents/"
+		found = await self._call("keys", start)
+		ids = [_unescape(k[len(start) :]) for k in found if "/" not in k[len(start) :]]
+		records = await asyncio.gather(*(self.record(i) for i in ids))
+		return sorted((r for r in records if r is not None), key=lambda r: r.id)
+
+	def suspended(
+		self, agent: Agent, step: Suspended, suspensions: int
+	) -> asyncio.Future:
+		"""Record that the agent waits on the step's tasks; for the host. The
+		write begins now, after the agent's earlier ones, and goes on if its
+		caller stops waiting: await the future it returns."""
+		return self._write(
+			agent.id,
+			{
+				"status": "suspended",
+				"input": agent.input,
+				"waits": [key for _, key in step.waits],
+				"suspensions": suspensions,
+			},
+		)
+
+	def ended(self, agent: Agent, result: AgentResult, output: Any) -> asyncio.Future:
+		"""Record how the agent ended, with its output; for the host, as
+		``suspended``. An output or interrupts that cannot be pickled are left
+		out, and logged."""
+		data = {
+			"status": result.status,
+			"input": agent.input,
+			"suspensions": result.suspensions,
+			"output": output,
+			"error": result.error,
+			"interrupts": list(result.interrupts),
+		}
+		return self._write(agent.id, data)
+
+	async def flush(self) -> None:
+		"""Wait for the records' writes on their way."""
+		while self._writes:
+			await asyncio.gather(*self._writes.values(), return_exceptions=True)
+
+	def _write(self, agent_id: str, data: dict) -> asyncio.Future:
+		"""Write the agent's record, after its earlier writes, as a task of its
+		own: a caller that stops waiting leaves it to land. Its error goes to
+		the caller that awaits it."""
+		data.update(v=_VERSION, epoch=self.epoch, updated=time.time())
+		before = self._writes.get(agent_id)
+		write = asyncio.ensure_future(self._write_after(before, agent_id, data))
+		self._writes[agent_id] = write
+		write.add_done_callback(partial(self._written, agent_id))
+		return write
+
+	async def _write_after(
+		self, before: asyncio.Future | None, agent_id: str, data: dict
+	) -> None:
+		if before is not None:
+			# However it ended: ``wait`` raises nothing of it.
+			await asyncio.wait({before})
+		key = self.agent_key(agent_id)
+		try:
+			await self._call("put", key, data)
+		except (pickle.PicklingError, TypeError, AttributeError) as exc:
+			# What the agent returned cannot go to the store: its end can.
+			log.warning(
+				"agent %s's record keeps no output (%s: %s)",
+				agent_id,
+				type(exc).__name__,
+				exc,
+			)
+			data = {**data, "output": None, "interrupts": []}
+			await self._call("put", key, data)
+
+	def _written(self, agent_id: str, write: asyncio.Future) -> None:
+		if self._writes.get(agent_id) is write:
+			del self._writes[agent_id]
+		if not write.cancelled():
+			write.exception()  # read by whoever awaits it, or by no one
+
+	# --- tasks ----------------------------------------------------------------------
+
+	def task_key(self, key: str) -> str:
+		"""The store key of a task's outcome, by the task's key."""
+		return f"{self.prefix}tasks/{key}"
+
+	async def task_outcome(self, key: str) -> TaskOutcome | None:
+		"""The outcome kept of the task of ``key``; ``None`` if none."""
+		data = await self._call("get", self.task_key(key), None)
+		if data is None:
+			return None
+		return TaskOutcome(
+			key=key,
+			tool=data["tool"],
+			agent_id=data["agent_id"],
+			args=data.get("args") or {},
+			ok=data["ok"],
+			value=data.get("value"),
+			error=data.get("error"),
+			uid=data.get("uid"),
+			epoch=data.get("epoch", 0),
+			t_end=data.get("t_end", 0.0),
+		)
+
+	async def keep_task(
+		self,
+		key: str,
+		info: TaskInfo,
+		uid: str | None,
+		value: Any = None,
+		error: BaseException | None = None,
+	) -> None:
+		"""Keep a task's outcome: its value, or, given ``error``, its error. A
+		value that cannot be pickled is not kept, nor is an error, which is kept
+		as a ``RuntimeError`` with its type and message when it cannot be
+		unpickled as it is. A store that fails is logged: the task's outcome
+		stands, and only a process that resumes its agent runs it again."""
+		data = {
+			"v": _VERSION,
+			"tool": info.tool,
+			"agent_id": info.agent_id,
+			"args": dict(info.args),
+			"ok": error is None,
+			"value": value,
+			"error": None if error is None else _portable(error),
+			"uid": uid,
+			"epoch": self.epoch,
+			"t_end": time.time(),
+		}
+		try:
+			await self._call("put", self.task_key(key), data)
+		except Exception as exc:
+			log.warning(
+				"could not keep task %s's outcome in campaign %s (%s: %s): a process "
+				"that resumes its agent runs it again",
+				key,
+				self.name,
+				type(exc).__name__,
+				exc,
+			)
+
+	# --- the store ------------------------------------------------------------------
+
+	async def _call(self, name: str, *args: Any) -> Any:
+		"""The store's call ``name(*args)``, off the event loop."""
+		acall = getattr(self.backend, "a" + name, None)
+		if acall is not None:
+			return await acall(*args)
+		if self._executor is None:
+			self._executor = ThreadPoolExecutor(
+				max_workers=self._threads, thread_name_prefix="flowgentic-campaign"
+			)
+			weakref.finalize(self, self._executor.shutdown, wait=False)
+		call = partial(getattr(self.backend, name), *args)
+		return await asyncio.get_running_loop().run_in_executor(self._executor, call)
+
+
+def _record(agent_id: str, data: dict) -> AgentRecord:
+	return AgentRecord(
+		id=agent_id,
+		status=data.get("status", "queued"),
+		input=data.get("input"),
+		waits=tuple(data.get("waits") or ()),
+		suspensions=data.get("suspensions", 0),
+		output=data.get("output"),
+		error=data.get("error"),
+		interrupts=tuple(data.get("interrupts") or ()),
+		epoch=data.get("epoch", 0),
+		updated=data.get("updated", 0.0),
+	)
+
+
+def _portable(error: BaseException) -> BaseException:
+	"""``error``, if it comes back from a pickle as it went in; else a
+	``RuntimeError`` that says what it was."""
+	try:
+		# Our own bytes, back at once.
+		back = pickle.loads(pickle.dumps(error))  # nosec B301
+		if type(back) is type(error) and str(back) == str(error):
+			return error
+	except Exception:  # noqa: S110  # any failure: the fallback below
+		pass
+	return RuntimeError(f"{type(error).__name__}: {error}")
+
+
+def _escape(part: str) -> str:
+	return part.replace("%", "%25").replace("/", "%2F")
+
+
+def _unescape(part: str) -> str:
+	return part.replace("%2F", "/").replace("%25", "%")
+
+
+def _owner() -> str:
+	"""This process: its host, its pid, and its Slurm job, if it has one."""
+	owner = f"{socket.gethostname()}:{os.getpid()}"
+	job = os.environ.get("SLURM_JOB_ID")
+	return f"{owner}:slurm-{job}" if job else owner
+
+
+class _View:
+	"""A store's keys under a prefix, as a store of their own."""
+
+	def __init__(self, store: KeyValueStore, prefix: str) -> None:
+		self._store = store
+		self.prefix = prefix
+
+	def get(self, key: str, default: Any = MISSING) -> Any:
+		return self._store.get(self.prefix + key, default)
+
+	def put(self, key: str, value: Any) -> None:
+		self._store.put(self.prefix + key, value)
+
+	def delete(self, key: str) -> None:
+		self._store.delete(self.prefix + key)
+
+	def contains(self, key: str) -> bool:
+		return self._store.contains(self.prefix + key)
+
+	def keys(self, prefix: str = "") -> list[str]:
+		n = len(self.prefix)
+		return [k[n:] for k in self._store.keys(self.prefix + prefix)]
+
+
+class _AsyncView(_View):
+	"""A view of a store that has async calls, with its async calls."""
+
+	async def aget(self, key: str, default: Any = MISSING) -> Any:
+		return await self._store.aget(self.prefix + key, default)
+
+	async def aput(self, key: str, value: Any) -> None:
+		await self._store.aput(self.prefix + key, value)
+
+	async def adelete(self, key: str) -> None:
+		await self._store.adelete(self.prefix + key)
+
+	async def acontains(self, key: str) -> bool:
+		return await self._store.acontains(self.prefix + key)
+
+
+def _view(store: KeyValueStore, prefix: str) -> KeyValueStore:
+	async_calls = all(
+		hasattr(store, f"a{n}") for n in ("get", "put", "delete", "contains")
+	)
+	return (_AsyncView if async_calls else _View)(store, prefix)

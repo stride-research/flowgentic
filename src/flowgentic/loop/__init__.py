@@ -44,7 +44,14 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   when the agent was cancelled: it goes on, and its delete follows in the
   background. A new run of the same agent id waits until what an earlier run
   left on its way has ended, and a process that ends meanwhile awaits
-  ``runner.aclose()``.
+  ``runner.aclose()``. An agent that leaves its process
+  (``AgentHost.stop(leave=True)``) keeps its state, to resume in another;
+  with a durable store, as a campaign's (``flowgentic.campaign``), so does an
+  agent whose process is killed.
+- **Resuming elsewhere.** A runner resumes an agent another runner saved, in
+  this process or one that has ended: its pending calls are made again under
+  their saved keys, after the runtime recalls those whose tasks ended
+  (``ToolRuntime.recall``), and the turns after them take this runner's token.
 - **Repeat safety.** A task or MCP call is keyed by the agent, the turn (the
   number of the model call that made it) and the call's id. On resume the
   suspended task is found again, not run again; a later turn that reuses a call
@@ -396,12 +403,20 @@ class LoopRunner:
 		# keyed by that runner's token, saved with it.
 		self._saved.add(agent.id)
 		token = state.get("token", self._token)
+		fresh = None
+		if not token.startswith(f"{self._token}-"):
+			# Saved by another runner, maybe in a process that has ended: what its
+			# pending tasks gave may be in the runtime's campaign, and the turns
+			# from here on are this runner's, so that their keys never meet those
+			# of turns the other runner made after it saved this state.
+			fresh = f"{self._token}-{next(self._runs)}"
 		return await self._run(
 			agent.id,
 			state["messages"],
 			state["model_calls"],
 			token,
 			state.get("agent_tasks") or {},
+			fresh=fresh,
 		)
 
 	def close(self) -> None:
@@ -544,9 +559,18 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		tasks: Mapping[str, dict] | None = None,
+		*,
+		fresh: str | None = None,
 	) -> Step:
+		"""Run the agent from its messages. ``fresh``: for an agent another
+		runner saved, the token of the turns after its pending calls, which the
+		runtime first recalls (``ToolRuntime.recall``)."""
 		try:
-			step = await self._loop(agent_id, messages, calls, token, tasks or {})
+			if fresh is not None:
+				await self._recall(agent_id, messages, calls, token)
+			step = await self._loop(
+				agent_id, messages, calls, token, tasks or {}, fresh
+			)
 		except Exception:
 			await self._finish(agent_id)
 			raise
@@ -565,7 +589,10 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		tasks: Mapping[str, dict],
+		fresh: str | None = None,
 	) -> Step:
+		"""Run the agent's turns. ``fresh``: the token of the turns after the
+		pending calls, for an agent another runner saved."""
 		i, made, pending = _pending(messages)
 		while True:
 			if pending:
@@ -575,6 +602,8 @@ class LoopRunner:
 				tasks = {}  # the task ids saved for the calls that suspended
 				if step is not None:
 					return step
+			if fresh is not None:
+				token, fresh = fresh, None
 			if calls >= self.max_model_calls:
 				raise ModelCallLimitExceeded(
 					f"agent {agent_id!r} reached its limit of {calls} model calls "
@@ -941,8 +970,10 @@ class LoopRunner:
 				await asyncio.shield(put)
 			except asyncio.CancelledError:
 				# Ended while its state went in: the state goes once it is in, and
-				# a new run of this id waits until it has (``_settled``).
-				self._track(agent_id, put, self._put_after_end)
+				# a new run of this id waits until it has (``_settled``). One that
+				# leaves the process keeps it, to resume elsewhere.
+				then = self._put_kept if _agents.leaving() else self._put_after_end
+				self._track(agent_id, put, then)
 				raise
 		self.store_puts += 1
 		self.suspensions += 1
@@ -950,6 +981,29 @@ class LoopRunner:
 		# An agent the host cancels or fails while it waits never comes back
 		# here: its state goes when the host ends it.
 		_agents.at_agent_end(agent_id, partial(self._abandoned, agent_id))
+
+	async def _recall(
+		self, agent_id: str, messages: list[dict], calls: int, token: str
+	) -> None:
+		"""Have the runtime read back what its campaign kept of the agent's
+		pending task calls (``ToolRuntime.recall``): a task that ended in the
+		process that saved the agent is then found, not run again."""
+		if self.runtime is None or getattr(self.runtime, "campaign", None) is None:
+			return
+		scope = f"{token}-{calls}"
+		recalls = []
+		for call in _pending(messages)[2]:
+			tool = self._tools.get(call.name)
+			if not isinstance(tool, TaskTool) or call.args is None:
+				continue
+			try:
+				args = _validate(self._arg_schemas[call.name], call.args)
+			except ValidationError:
+				continue  # the call fails again, without a task
+			recalls.append(
+				self.runtime.recall(tool, agent_id, call.id, args, scope=scope)
+			)
+		await asyncio.gather(*recalls)
 
 	def _abandoned(self, agent_id: str) -> None:
 		if agent_id in self._saved:
@@ -972,6 +1026,10 @@ class LoopRunner:
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
+				if _agents.leaving():
+					# Not ended: its host stopped it to resume in another process,
+					# which reads this state back.
+					return
 				try:
 					self.store.delete(self.key(agent_id))
 					self.store_deletes += 1
@@ -1085,6 +1143,21 @@ class LoopRunner:
 				self._left(1)
 		elif put.exception() is None:
 			self._delete(agent_id)
+
+	def _put_kept(self, agent_id: str, put: asyncio.Future, left: bool) -> None:
+		"""A put its agent left running when it left the process has ended: the
+		state stays, for the process the agent resumes in."""
+		if put.cancelled():
+			return  # with its loop: whether it went in is not known
+		error = put.exception()
+		if error is not None:
+			log.warning(
+				"could not save agent %s's state as it left the process (%s: %s): "
+				"it resumes from the state saved before, if any",
+				agent_id,
+				type(error).__name__,
+				error,
+			)
 
 	def _delete_failed(self, agent_id: str, exc: BaseException) -> None:
 		# The agent's own outcome stands; only its state stays behind.

@@ -74,11 +74,32 @@ exception: under an eager task factory, an agent counts as live from its
 first, eager step, so `max_queued` can refuse an agent submitted there one
 agent sooner than 0.7.1 did.
 
+- **Campaigns: agents that outlive the batch job.** `flowgentic.campaign.Campaign`
+  keeps a small, durable record of a campaign's agents: for each, its last
+  suspension or how it ended, the tasks it waits on and its output; for each
+  task, its outcome. `AgentHost(campaign=...)` reads an agent's record before
+  it runs, so that in the next allocation an agent that ended is not run
+  again, one suspended resumes from its runner's state, and one queued
+  starts. `ToolRuntime(campaign=...)` keeps each task's outcome before its
+  agent is told, and `LoopRunner` has the runtime recall a resumed agent's
+  pending tasks, so a task that ended is not run again. Docs: "Campaigns".
+- **`FileStore`**, a key-value store on a directory, one file per key, written
+  with an atomic rename: it outlives the process and the allocation.
+  `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys.
+- **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
+  each leaves as `left`, its runner keeps its state, and its tasks are not
+  cancelled for it, so it can resume in another process.
+  `flowgentic.host.AgentResult` has `recorded`, and `ToolRuntime.stats()` has
+  `recalled`.
+
 ### Changed
 
 - The agent loop's key token is a full UUID rather than 8 hex digits: an
   agent call's key is its message's id at a callee that many processes
   reach.
+- `LoopRunner.resume` of an agent another runner saved gives the turns after
+  its pending calls this runner's token, so their task keys never meet those
+  of turns the other runner made after it saved the agent.
 
 ## [0.7.1] - 2026-11-30
 

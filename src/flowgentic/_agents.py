@@ -237,6 +237,7 @@ class _Agent:
 		"finished",
 		"at_end",
 		"replies",
+		"leaving",
 	)
 
 	def __init__(
@@ -253,6 +254,8 @@ class _Agent:
 		self._open = [0] * _N
 		self.registered: dict[str, asyncio.Future] = {}
 		self.at_end: list[Callable[[], None]] = []
+		# Its host stops it to resume elsewhere: not a cancel (``leaving``).
+		self.leaving = False
 
 	def open(self, state: AgentState) -> None:
 		self._open[state] += 1
@@ -277,11 +280,22 @@ _current: ContextVar[_Agent | None] = ContextVar("flowgentic_agent", default=Non
 
 def set_current_agent(
 	agent_id: str, states: AgentStates, host: object | None = None
-) -> None:
-	"""Make ``agent_id`` the current task's agent. The host calls it in each
-	agent's own task, so it reaches that agent's nodes and tools only; ``host``
-	is the token of the host's period that runs it."""
-	_current.set(_Agent(agent_id, states, host))
+) -> _Agent:
+	"""Make ``agent_id`` the current task's agent, and return its record. The
+	host calls it in each agent's own task, so it reaches that agent's nodes
+	and tools only; ``host`` is the token of the host's period that runs it."""
+	agent = _Agent(agent_id, states, host)
+	_current.set(agent)
+	return agent
+
+
+def leaving() -> bool:
+	"""Whether the current agent is leaving its process rather than ending: its
+	host stops it, with ``stop(leave=True)``, so that it resumes in another
+	process from what its runner saved. A runner keeps such an agent's state,
+	where a cancel would delete it, and leaves its tasks and calls running."""
+	agent = _current.get()
+	return agent is not None and agent.leaving
 
 
 def agent_of(host: object) -> _Agent | None:
