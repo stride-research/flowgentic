@@ -870,6 +870,73 @@ def test_a_fork_unread_reads_the_kept_checkpoints_until_the_one_it_copies():
 	assert costs == {"f1": 3, "f2": 5, "p1": 2}
 
 
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_fork_whose_copy_is_gone_names_its_parents_campaign_if_kept(kept):
+	"""Unread, a fork whose copied checkpoint the store no longer holds, or
+	never did, names the campaign of its parent, if kept, read on the way
+	there, without reading older ones; else none, at no further read."""
+	costs = {}
+	store = CountingStore()
+	put_named(KeyValueSaver(store, keep_last=4), "c1", campaign="v")
+	put_named(KeyValueSaver(store, keep_last=4), "c2", parent="c1", campaign="u")
+	put_named(KeyValueSaver(store, keep_last=4), "c3", parent="c2", campaign="w")
+	put_named(KeyValueSaver(store, keep_last=4), "c4", parent="c3")
+	store.delete("lg/t//c/c3")  # the checkpoint the fork copies
+	if not kept:
+		store.delete("lg/t//c/c2")
+	store.take()
+	saver = KeyValueSaver(store, keep_last=4)
+	saver._kept_carrier = counted(saver._kept_carrier, costs, "f1", store)
+	put_named(saver, "f1", parent="c2", fork=True)
+	# head, index, c3, then c2, the parent: c1 is older than the parent
+	assert costs == {"f1": 4}
+	assert campaign_of(KeyValueSaver(store)) == ("u" if kept else None)
+
+
+@pytest.mark.parametrize("keep_last", [1, 2, 3])
+async def test_a_fork_of_delta_state_whose_parent_is_gone_keeps_its_history(
+	keep_last,
+):
+	"""A fork copies a checkpoint as a new child of that checkpoint's parent.
+	With a delta channel not snapshotted since, it takes the history of the
+	checkpoint it copies when the saver no longer keeps the parent: a fork of
+	the head at ``keep_last=1``, of the oldest kept checkpoint above."""
+	from typing import Annotated, TypedDict
+
+	DeltaChannel = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+
+	def accumulate(state, batches):
+		return state + [value for batch in batches for value in batch]
+
+	class State(TypedDict):
+		history: Annotated[list[str], DeltaChannel(accumulate, snapshot_frequency=100)]
+
+	builder = StateGraph(State)
+	builder.add_node("append", lambda state: {"history": ["node"]})
+	builder.add_edge(START, "append")
+	builder.add_edge("append", END)
+	store = MemoryStore()
+	graph = builder.compile(checkpointer=KeyValueSaver(store, keep_last=keep_last))
+	config = {"configurable": {"thread_id": "delta"}}
+	for label in ["one", "two"]:
+		await graph.ainvoke({"history": [label]}, config)
+	states = [s async for s in graph.aget_state_history(config)]
+	assert len(states) == keep_last
+	copied = states[-1]
+	assert copied.parent_config is not None
+	assert copied.values["history"]
+	forked = await graph.aupdate_state(copied.config, None, as_node="__copy__")
+	assert (await graph.aget_state(forked)).values == copied.values
+	again = builder.compile(checkpointer=KeyValueSaver(store, keep_last=keep_last))
+	assert (await again.aget_state(config)).values == copied.values
+	await again.ainvoke({"history": ["three"]}, config)
+	assert (await again.aget_state(config)).values["history"] == [
+		*copied.values["history"],
+		"three",
+		"node",
+	]
+
+
 def counted(carrier, costs, name, store):
 	"""``carrier``, noting under ``name`` the gets made up to its return."""
 
