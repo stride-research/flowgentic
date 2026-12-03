@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from _basics import FAST, ScriptedTransport, reply, tool_results, until
 
-from flowgentic.campaign import APPROVED, DENIED, Campaign, Holder, escalation_id
+from flowgentic.campaign import APPROVED, DENIED, Campaign, Holder, _settle, escalation_id
 from flowgentic.door import request_approval
 from flowgentic.fleet import Fleet
 from flowgentic.host import Agent, AgentHost, Finished
@@ -93,8 +93,7 @@ class Gate:
 async def landed(campaign):
     """Wait for the log's entries on their way: notes are written a few at a
     time, and a slow machine may not have written one yet."""
-    while campaign._log_puts:
-        await asyncio.gather(*campaign._log_puts, return_exceptions=True)
+    await _settle(lambda: campaign._log_puts)
 
 
 async def entries(campaign, kind=None):
@@ -1195,3 +1194,89 @@ async def test_a_fleet_counts_no_error_for_an_agent_at_its_bound():
     assert record.status == "failed" and "ModelCallLimitExceeded" in record.error
     assert record.model_calls == 1
     assert fleet.stats()["errors"] == {}
+
+
+# --- waits for what is on its way ------------------------------------------------------
+#
+# A future in a set that its own callback takes it out of: once it ends, the
+# callback is queued, and runs only when the event loop next runs. Since
+# Python 3.12, ``gather`` of futures that have all ended returns without
+# yielding to the loop, so a wait that loops until the set is empty never ends.
+
+
+@pytest.fixture
+def no_spin(monkeypatch):
+    """``asyncio.gather``, failing a wait that calls it again and again."""
+    gather = asyncio.gather
+    calls = []
+
+    def counted(*aws, **kwargs):
+        calls.append(len(aws))
+        assert len(calls) < 1000, "the wait calls gather again and again"
+        return gather(*aws, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", counted)
+    return calls
+
+
+def ended(add, remove):
+    """A future put in a set by ``add``, ended, its ``remove`` queued."""
+    future = asyncio.get_running_loop().create_future()
+    add(future)
+    future.add_done_callback(remove)
+    future.set_result(None)
+    return future
+
+
+async def test_a_wait_ends_for_futures_that_ended_before_their_callbacks_ran(no_spin):
+    campaign = Campaign(MemoryStore(), "screen")
+    ended(campaign._log_puts.add, campaign._log_puts.discard)
+    await campaign._flush_log()
+    ended(campaign._kept.add, campaign._kept.discard)
+    ended(lambda f: campaign._writes.__setitem__("a", f), lambda f: campaign._written("a", f))
+    await campaign.flush()
+    ended(campaign._log_puts.add, campaign._log_puts.discard)
+    await landed(campaign)
+    assert len(no_spin) == 3  # one round each
+
+
+async def test_a_wait_takes_the_errors_of_the_futures_that_ended(no_spin):
+    campaign = Campaign(MemoryStore(), "screen")
+    failed = asyncio.get_running_loop().create_future()
+    campaign._kept.add(failed)
+    failed.add_done_callback(campaign._kept.discard)
+    failed.set_exception(RuntimeError("the store went away"))
+    await campaign.flush()
+    assert failed._log_traceback is False  # taken: no "never retrieved" warning
+
+
+async def test_a_wait_goes_on_for_the_futures_that_start_meanwhile(no_spin):
+    loop = asyncio.get_running_loop()
+    pending = set()
+    first, second = loop.create_future(), loop.create_future()
+    pending.add(first)
+    first.add_done_callback(pending.discard)
+    second.add_done_callback(pending.discard)
+
+    def then():
+        pending.add(second)
+        first.set_result(None)
+        loop.call_soon(second.set_result, None)
+
+    loop.call_soon(then)
+    await _settle(lambda: pending)
+    assert first.done() and second.done()
+
+
+async def test_a_holder_stops_with_a_task_that_ends_as_it_stops(no_spin):
+    campaign = Campaign(MemoryStore(), "screen")
+    holder = Holder(campaign)
+    await holder.start()
+    future = asyncio.get_running_loop().create_future()
+    holder._track(future)
+    # It ends as the holder's look does, just before ``stop`` goes on: its
+    # callback is queued behind ``stop``.
+    holder._watch.add_done_callback(lambda _: future.set_result(None))
+    await holder.stop()
+    assert future.done() and not holder.running
+

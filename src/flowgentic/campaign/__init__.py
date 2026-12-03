@@ -475,10 +475,7 @@ class Campaign:
 	async def flush(self) -> None:
 		"""Wait for the writes on their way: agents' records and tasks'
 		outcomes. Not the log's entries: the holder waits for those."""
-		while self._writes or self._kept:
-			await asyncio.gather(
-				*self._writes.values(), *self._kept, return_exceptions=True
-			)
+		await _settle(lambda: [*self._writes.values(), *self._kept])
 
 	def _write(
 		self,
@@ -753,8 +750,7 @@ class Campaign:
 	async def _flush_log(self) -> None:
 		"""Wait for the log's entries on their way, and write the lost ones as
 		``lost``, if the store takes them now."""
-		while self._log_puts:
-			await asyncio.gather(*self._log_puts, return_exceptions=True)
+		await _settle(lambda: self._log_puts)
 		await self._fill_lost()
 
 	async def _keep_log(self) -> int:
@@ -949,6 +945,21 @@ class Campaign:
 			)
 		call = partial(getattr(self.backend, name), *args)
 		return await asyncio.get_running_loop().run_in_executor(self._executor, call)
+
+
+async def _settle(pending: Callable[[], Iterable[asyncio.Future]]) -> None:
+	"""Wait for the futures ``pending()`` gives, and for those it gives once
+	they end, until it gives none still on its way; their errors are taken.
+	Each wait has a future on its way: since Python 3.12, ``gather`` of
+	futures that have all ended returns without yielding to the event loop,
+	so the callbacks that take them out of ``pending()`` would not run, and a
+	loop until ``pending()`` is empty would never end."""
+	while True:
+		futures = list(pending())
+		on_their_way = any(not f.done() for f in futures)
+		await asyncio.gather(*futures, return_exceptions=True)
+		if not on_their_way:
+			return
 
 
 def _record(agent_id: str, data: dict) -> AgentRecord:
