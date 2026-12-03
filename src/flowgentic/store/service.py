@@ -24,9 +24,12 @@ How the connection is protected: nothing is encrypted, so the service
 listens on a loopback address, the default, or a socket file (mode 0600),
 and processes on other machines reach it through an SSH tunnel, such as
 ``ssh -L 7461:127.0.0.1:7461 <the service's machine>``, whose encryption and
-authentication are SSH's. A service started on another address logs a
-warning. The token keeps out the machine's other users: it is read from a
-file, never from the command line, and no log, error or repr holds it.
+authentication are SSH's. A service refuses any other address unless it is
+allowed to (``allow_network``, ``--allow-network``), on a network its user
+trusts, and then logs a warning: whoever reads the token there can put
+values that every client unpickles. The token keeps out the machine's other
+users: it is read from a file, never from the command line, a file others
+can read is warned of, and no log, error or repr holds it.
 """
 
 from __future__ import annotations
@@ -82,15 +85,23 @@ class StoreService:
 	socket file. ``start`` listens; ``address`` then holds the address taken
 	(a port 0 becomes a free one). A client has 10 s to send the token, in a
 	frame of 4 KiB at most, and the service keeps 1,024 connections at
-	most."""
+	most. ``allow_network``: listen on a TCP address other than loopback,
+	where the token and the values cross the network unencrypted; else
+	``start`` refuses one."""
 
 	def __init__(
-		self, store: FileStore | MemoryStore, address: str, token: str
+		self,
+		store: FileStore | MemoryStore,
+		address: str,
+		token: str,
+		*,
+		allow_network: bool = False,
 	) -> None:
 		if not token:
 			raise ValueError("a service needs a token")
 		self.store = store
 		self.address = address
+		self.allow_network = allow_network
 		self._token = token.encode()
 		self._server: asyncio.base_events.Server | None = None
 		self._writes = asyncio.Lock()  # a fence's check and its write, at once
@@ -114,6 +125,13 @@ class StoreService:
 			self._socket_file = path
 			return
 		host, port = _host_port(self.address)
+		if not _loopback(host) and not self.allow_network:
+			raise ValueError(
+				f"store service on {self.address}: nothing is encrypted, so it "
+				"listens on a loopback address or a socket file, reached from other "
+				"machines through an SSH tunnel; allow_network=True "
+				"(--allow-network) listens on others, on a network you trust"
+			)
 		self._server = await asyncio.start_server(self._serve, host, port)
 		bound = self._server.sockets[0].getsockname()
 		self.address = f"{host}:{bound[1]}"
@@ -194,7 +212,10 @@ class StoreService:
 			asyncio.TimeoutError,
 			ValueError,
 		) as exc:
-			log.debug("store service: a client's connection ended: %r", exc)
+			# Its name only: an error's repr may hold the frame, and the token.
+			log.debug(
+				"store service: a client's connection ended (%s)", type(exc).__name__
+			)
 		finally:
 			self._clients.discard(writer)
 			writer.close()
@@ -282,7 +303,7 @@ class ServiceStore:
 		if token is None:
 			if token_file is None:
 				raise ValueError("give the service's token, or the file that holds it")
-			token = Path(token_file).expanduser().read_text().strip()
+			token = _read_token(Path(token_file).expanduser())
 		self.address = address
 		self.timeout = timeout
 		self._token = token
@@ -490,6 +511,17 @@ def _socket_path(address: str) -> str | None:
 	return address if "/" in address else None
 
 
+def _read_token(path: Path) -> str:
+	"""The token in the file at ``path``; a warning if others than its owner
+	can read the file."""
+	if path.stat().st_mode & 0o077:
+		log.warning(
+			"the token file %s can be read by others than its owner: chmod 600 it",
+			path,
+		)
+	return path.read_text().strip()
+
+
 def _loopback(host: str) -> bool:
 	if host == "localhost":
 		return True
@@ -518,7 +550,13 @@ def _parsed(
 	their values, which may be a token typed by mistake."""
 	args, unknown = parser.parse_known_args(argv)
 	if unknown:
-		named = sorted({a.split("=", 1)[0] for a in unknown if a.startswith("-")})
+		named = sorted(
+			{
+				a.split("=", 1)[0] if a.startswith("--") else a[:2]  # -tVALUE: -t
+				for a in unknown
+				if a.startswith("-")
+			}
+		)
 		parser.error(
 			f"unrecognized options: {' '.join(named)}"
 			if named
@@ -543,6 +581,12 @@ def main(argv: list[str] | None = None) -> None:
 	parser.add_argument(
 		"--token-file", help="the file that holds the token (default <root>/.token)"
 	)
+	parser.add_argument(
+		"--allow-network",
+		action="store_true",
+		help="listen on an address other than loopback: nothing is encrypted, so "
+		"only on a network you trust",
+	)
 	args = _parsed(parser, argv)
 	logging.basicConfig(level=logging.INFO)
 	store = FileStore(args.root)
@@ -551,10 +595,12 @@ def main(argv: list[str] | None = None) -> None:
 		fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 		with os.fdopen(fd, "w") as f:
 			f.write(secrets.token_hex(32))
-	token = token_file.read_text().strip()
+	token = _read_token(token_file)
 
 	async def run() -> None:
-		service = StoreService(store, args.listen, token)
+		service = StoreService(
+			store, args.listen, token, allow_network=args.allow_network
+		)
 		await service.start()
 		print(f"serving {args.root} on {service.address}", flush=True)  # noqa: T201
 		await service.serve_forever()

@@ -8,6 +8,7 @@ LangChain's models and tools, through its adapter: ``test_loop_langchain``."""
 import asyncio
 import gc
 import json
+import pickle
 import re
 import threading
 import time
@@ -1322,6 +1323,27 @@ async def test_an_inbox_that_returns_a_string_gives_one_message_and_one_that_rai
     assert seen == [["go", "use x=2"]]  # one message, not one for each character
     [failed] = [r for r in report.agents if r.id == "b"]
     assert failed.status == "failed" and "no more for b" in failed.error
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        LoopOutput([{"role": "user", "content": "go"}], None, 2),
+        Interruption({"q": "go on?"}, {"id": "c1"}, [{"role": "user", "content": "go"}], 1),
+    ],
+    ids=["output", "interruption"],
+)
+def test_a_pickle_made_before_read_was_added_loads_with_no_keys(made, monkeypatch):
+    """A campaign's records keep outputs and interruptions pickled: one made
+    before they had ``read`` loads with it empty, rather than unset."""
+    cls = type(made)
+    before = [f for f in cls.__dataclass_fields__ if f != "read"]
+    monkeypatch.setattr(cls, "__getstate__", lambda self: [getattr(self, f) for f in before])
+    old = pickle.dumps(made)
+    monkeypatch.undo()
+    loaded = pickle.loads(old)
+    assert loaded.read == () and loaded == made and repr(loaded) == repr(made)
+    assert pickle.loads(pickle.dumps(loaded)) == made
 
 
 async def test_an_inbox_message_given_again_is_taken_once_and_its_key_goes_with_the_history():

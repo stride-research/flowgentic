@@ -11,7 +11,7 @@ from _basics import ScriptedTransport, reply, until
 
 from flowgentic.fleet import Fleet
 from flowgentic.host import Agent, AgentHost, Stagger
-from flowgentic.loop import NOT_ANSWERED, Interrupt, LoopRunner
+from flowgentic.loop import NOT_ANSWERED, InboxMessage, Interrupt, LoopRunner
 from flowgentic.store import MemoryStore
 from flowgentic.tools import (
     AgentCall,
@@ -117,6 +117,21 @@ async def test_two_messages_in_one_conversation_share_state():
     assert sorted(served.store.keys()) == served.store.conversations()  # no suspension state left
     stats = served.conversations.stats()
     assert stats["started"] == 1 and stats["turns"] == 2 and stats["kept"] == 1
+
+
+async def test_a_conversation_takes_an_inbox_message_once_across_its_turns():
+    """An inbox that gives a message again, as an ``InboxMessage``: the
+    conversation's state keeps the keys its history took, and a later turn
+    takes none of them again."""
+    served = Served()
+    served.runner.inbox = lambda agent_id: [InboxMessage("k1", "use x=2")]
+    async with served.host:
+        first = await served.say("hello")
+        second = await served.say("again", first.conversation)
+    assert first.text == "seen: hello | use x=2"
+    assert second.text == "seen: hello | use x=2 | again"
+    (key,) = served.store.conversations()
+    assert served.store.get(key)["read"] == ["k1"]
 
 
 async def test_two_conversations_are_kept_apart():
