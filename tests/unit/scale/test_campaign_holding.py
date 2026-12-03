@@ -716,7 +716,7 @@ async def test_the_service_drops_a_client_that_sends_no_token_in_time(
     assert time.monotonic() - start < 3
 
 
-async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, monkeypatch):
+async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, capsys, monkeypatch):
     """The token keeps the service's machine's other users out: no log,
     error or repr holds it, and the command line takes only its file. A
     service on an address other machines reach logs that nothing is
@@ -749,11 +749,18 @@ async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, monkeypatc
     finally:
         task.cancel()
         await server.stop()
-    # No --token: a prefix of --token-file is no option. (Parsed, the address
-    # would fail at once, rather than serve.)
+    # No --token: a prefix of --token-file is no option, and the error names
+    # the option, not its value. (Parsed, the address would fail at once,
+    # rather than serve.)
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit):
-        service_module.main(["--root", str(tmp_path), "--listen", "no address", "--token", token])
+    capsys.readouterr()
+    for typed in (["--token", token], [f"--token={token}"], [token]):
+        with pytest.raises(SystemExit):
+            service_module.main(["--root", str(tmp_path), "--listen", "no address", *typed])
+        said = capsys.readouterr()
+        assert token not in said.out + said.err
+        why = "unexpected arguments" if typed == [token] else "unrecognized options: --token\n"
+        assert why in said.err
 
 
 def test_the_service_runs_from_the_command_line(tmp_path):

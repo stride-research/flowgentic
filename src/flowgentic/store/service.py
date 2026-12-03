@@ -511,6 +511,22 @@ def _host_port(address: str) -> tuple[str, int]:
 # --- the command line --------------------------------------------------
 
 
+def _parsed(
+	parser: argparse.ArgumentParser, argv: list[str] | None
+) -> argparse.Namespace:
+	"""``argv`` parsed. An error names the options it does not know, never
+	their values, which may be a token typed by mistake."""
+	args, unknown = parser.parse_known_args(argv)
+	if unknown:
+		named = sorted({a.split("=", 1)[0] for a in unknown if a.startswith("-")})
+		parser.error(
+			f"unrecognized options: {' '.join(named)}"
+			if named
+			else "unexpected arguments"
+		)
+	return args
+
+
 def main(argv: list[str] | None = None) -> None:
 	"""``python -m flowgentic.store.service``: serve a directory."""
 	parser = argparse.ArgumentParser(
@@ -527,7 +543,7 @@ def main(argv: list[str] | None = None) -> None:
 	parser.add_argument(
 		"--token-file", help="the file that holds the token (default <root>/.token)"
 	)
-	args = parser.parse_args(argv)
+	args = _parsed(parser, argv)
 	logging.basicConfig(level=logging.INFO)
 	store = FileStore(args.root)
 	token_file = Path(args.token_file or Path(args.root) / ".token")
