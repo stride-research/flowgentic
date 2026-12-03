@@ -716,6 +716,46 @@ async def test_the_service_drops_a_client_that_sends_no_token_in_time(
     assert time.monotonic() - start < 3
 
 
+async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, monkeypatch):
+    """The token keeps the service's machine's other users out: no log,
+    error or repr holds it, and the command line takes only its file. A
+    service on an address other machines reach logs that nothing is
+    encrypted."""
+    caplog.set_level(logging.DEBUG)
+    token, wrong = "t0ken-of-the-service", "t0ken-of-no-one"
+    server = StoreService(FileStore(tmp_path, fsync=False), "0.0.0.0:0", token)  # noqa: S104
+    await server.start()
+    task = asyncio.ensure_future(server.serve_forever())
+    try:
+        assert "nothing is encrypted" in caplog.text
+        address = f"127.0.0.1:{server.address.rsplit(':', 1)[1]}"
+        store = ServiceStore(address, token=token)
+        await asyncio.to_thread(store.put, "k", 1)
+        with pytest.raises(PermissionError) as refused:
+            await asyncio.to_thread(ServiceStore(address, token=wrong).get, "k")
+        host, port = address.rsplit(":", 1)
+
+        def garbled():  # a hello cut short, its token in it
+            with socket.create_connection((host, int(port)), timeout=5) as sock:
+                body = json.dumps({"token": token}).encode()[:-2]
+                sock.sendall(struct.pack(">I", len(body)) + body)
+                return sock.recv(1)
+
+        assert await asyncio.to_thread(garbled) == b""
+        await until(lambda: "a client's connection ended" in caplog.text)
+        said = " ".join([caplog.text, str(refused.value), repr(refused.value), repr(store), repr(server)])
+        assert token not in said and wrong not in said
+        store.close()
+    finally:
+        task.cancel()
+        await server.stop()
+    # No --token: a prefix of --token-file is no option. (Parsed, the address
+    # would fail at once, rather than serve.)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        service_module.main(["--root", str(tmp_path), "--listen", "no address", "--token", token])
+
+
 def test_the_service_runs_from_the_command_line(tmp_path):
     process = subprocess.Popen(
         [

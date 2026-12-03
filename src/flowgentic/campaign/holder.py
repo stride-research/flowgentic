@@ -17,8 +17,9 @@ applies each once, in the order sent:
   finishes before it reads its messages goes on with them, if its run read
   its inbox at all.
 - ``answer``: decides one of an interrupted agent's escalations. Once all are
-  decided, the agent goes on from its history, each decision its call's
-  result.
+  decided, the agent goes on: an agent loop's from its history, each
+  decision its call's result; a graph's from the thread its runner kept,
+  each question's ``interrupt()`` returning its decision.
 - ``limits``: changes limits within the ceilings its author set
   (``Campaign.open(limits=...)``): any limit given a ceiling, such as the
   host's cap on live agents (``max_live_agents``), the agents the campaign
@@ -32,7 +33,14 @@ applies each once, in the order sent:
 
 An agent reopened by a message, an answer or a wake starts again from what
 it goes on from (``AgentRecord.restart``): the host deletes its runner's
-saved state, if any, rather than resume it.
+saved state, if any, rather than resume it. But a graph's agent answered
+resumes its thread with its decisions (``AgentRecord.answers``).
+
+Messages reach an agent at least once: a holder killed after an agent's
+history took a message, before the message left the store, gives it again.
+So each goes as ``InboxMessage``, keyed by its command, and the agent loop
+takes each key once: the keys its history holds go with it, into its saved
+state, its output, its interruptions and the input it goes on from.
 
 Applying a command writes its effect, then its outcome to the log, naming
 the command, then deletes it. A holder killed between two of those finds the
@@ -60,6 +68,7 @@ import contextlib
 import json
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from flowgentic.campaign import (
@@ -69,9 +78,11 @@ from flowgentic.campaign import (
 	Campaign,
 	CampaignHeld,
 	Command,
+	_asked_by,
 	_escape,
 	_record,
 	_settle,
+	_waits_on_task,
 )
 from flowgentic.host import _SERVED, Agent, QueueFull
 from flowgentic.store import StaleEpoch
@@ -217,6 +228,7 @@ class Holder:
 			await self._recover()
 			for agent_id, key, data in await c.messages():
 				self._pending.setdefault(agent_id, []).append((key, data))
+			await self._drop_taken()
 			if self._reads:
 				host.runner.inbox = self._inbox
 			if host is not None and not host.running:
@@ -449,6 +461,27 @@ class Holder:
 				exc,
 			)
 
+	async def _drop_taken(self) -> None:
+		"""Take out of the inbox the messages an agent's record says its
+		history holds already: a process killed after the record was written,
+		before their deletes, left them there. Those a saved state holds, the
+		runner leaves out."""
+		c = self.campaign
+		for agent_id in list(self._pending):
+			record = await c.record(agent_id)
+			taken = set() if record is None else _taken(record)
+			if not taken:
+				continue
+			pending = self._pending[agent_id]
+			for key, _ in pending:
+				if key in taken:
+					self._track(c._call("delete", c.message_key(agent_id, key)))
+			left = [(k, m) for k, m in pending if k not in taken]
+			if left:
+				self._pending[agent_id] = left
+			else:
+				del self._pending[agent_id]
+
 	async def _recover(self) -> None:
 		"""Finish the command the holder before was closing when it ended: log
 		its outcome, unless the log has it, and delete it."""
@@ -602,7 +635,7 @@ class Holder:
 					f"agent {agent_id} is {record.status}: no escalation of it waits "
 					"for an answer"
 				)
-			asking = {s.tool_call["id"]: (e, s) for e, s in record.escalations()}
+			asking = {_asked_by(s): (e, s) for e, s in record.escalations()}
 			if call_id not in asking:
 				raise _Refused(
 					f"agent {agent_id} has no escalation for call {call_id!r}"
@@ -635,9 +668,8 @@ class Holder:
 					f"(max_model_calls={bound}): it cannot go on"
 				)
 				return new
-			history = _decided(asking, decisions)
 			out["reopened"] = True
-			return _reopening(command.key, history)(new)
+			return _reopening(command.key, _decided(asking, decisions))(new)
 
 		await self.campaign._update(agent_id, change, "decided")
 		detail = {
@@ -906,28 +938,29 @@ class Holder:
 		c.note("agent_ended", agent=agent_id, **detail)
 		escalations = record.escalations()
 		for esc, stop in escalations:
-			call = stop.tool_call
+			call = getattr(stop, "tool_call", None) or {}
 			c.note(
 				"escalation",
 				agent=agent_id,
 				escalation=esc,
-				call_id=call["id"],
+				call_id=_asked_by(stop),
 				tool=(call.get("function") or {}).get("name", ""),
 				request=_bounded(getattr(stop, "value", None)),
 			)
-		asked = {id(stop) for _, stop in escalations}
-		for stop in record.interrupts:
-			if id(stop) not in asked:  # a graph's: no command answers it
-				c.note(
-					"escalation",
-					agent=agent_id,
-					escalation=None,
-					request=_bounded(getattr(stop, "value", stop)),
-				)
+		for stop in _unanswerable(record):
+			c.note(
+				"escalation",
+				agent=agent_id,
+				escalation=None,
+				request=_bounded(getattr(stop, "value", stop)),
+			)
 
-	def _inbox(self, agent_id: str) -> list[str]:
+	def _inbox(self, agent_id: str) -> list[Any]:
 		"""The runner's inbox, asked before each model call: the agent's
-		messages not read yet, once."""
+		messages not read yet, once, each keyed by its command: a run that
+		resumes from a state that holds one leaves it out."""
+		from flowgentic.loop import InboxMessage  # its runner's: imported by now
+
 		self._asked.add(agent_id)
 		pending = self._pending.pop(agent_id, None)
 		if not pending:
@@ -939,7 +972,7 @@ class Holder:
 			count=len(pending),
 			commands=[key for key, _ in pending],
 		)
-		return [message["text"] for _, message in pending]
+		return [InboxMessage(key, message["text"]) for key, message in pending]
 
 	# --- helpers ----------------------------------------------------------
 
@@ -954,16 +987,18 @@ class Holder:
 
 	def _goes_on(self, record: AgentRecord) -> tuple[Any, str] | None:
 		"""What an agent that ended goes on from, and how, said: its history,
-		if it finished; if interrupted, its history with its decisions, once
-		all its escalations are decided, or its input if its record kept no
+		if it finished; if interrupted, once all its escalations are decided,
+		its history with its decisions, or, for a graph's, the thread its
+		runner kept (``_Resume``), or its input if its record kept no
 		interrupt; else its input, which is its last decision's history once
-		it has one. ``None`` for an interrupted agent that waits: for an
-		answer, or for its runner, whose interrupts no command answers.
-		``_Refused`` at its bound, or with nothing to go on from."""
+		it has one. A history carries the keys of the messages it holds.
+		``None`` for an interrupted agent that waits: for an answer, or for
+		its runner, whose interrupts no command answers. ``_Refused`` at its
+		bound, or with nothing to go on from."""
 		asking: dict[str, tuple[str, Any]] = {}
 		if record.status == "interrupted":
-			asking = {s.tool_call["id"]: (e, s) for e, s in record.escalations()}
-			if len(asking) < len(record.interrupts):
+			asking = {_asked_by(s): (e, s) for e, s in record.escalations()}
+			if _unanswerable(record):
 				return None
 			if any(k not in record.decisions for k in asking):
 				return None
@@ -981,7 +1016,8 @@ class Holder:
 				raise _Refused(
 					f"agent {record.id} finished with no history to go on from"
 				)
-			return history, _GOES_ON["done"]
+			read = getattr(record.output, "read", ())
+			return _carrying(history, read), _GOES_ON["done"]
 		if record.input is None:
 			raise _Refused(f"agent {record.id} has no input to start again from")
 		if record.status == "interrupted":  # no interrupt kept to answer
@@ -1001,25 +1037,33 @@ def _marker(c: Campaign) -> str:
 	return f"{c.prefix}applied"
 
 
+@dataclass(frozen=True, slots=True)
+class _Resume:
+	"""What a graph's agent goes on from once its questions are decided: the
+	thread its runner kept, each interrupt resumed with its decision."""
+
+	answers: dict[str, Any]
+
+
 def _reopening(
 	command: str | None,
 	goes_on: Any,  # noqa: ANN401  # what the agent's runner starts from
 	updated: float | None = None,
 ) -> Callable[[dict | None], dict | None]:
 	"""A change that reopens an agent that ended: ``queued`` again, to start
-	again from ``goes_on`` (``restart``), its model calls, suspensions and
-	decisions kept. Nothing if it has not ended, or, given ``updated``, if
-	its record changed since."""
+	again from ``goes_on`` (``restart``), or, given a ``_Resume``, to resume
+	its kept thread with its answers (``answers``); its model calls,
+	suspensions and decisions kept. Nothing if it has not ended, or, given
+	``updated``, if its record changed since."""
 
 	def change(old: dict | None) -> dict | None:
 		if old is None or old.get("status") not in ENDED:
 			return None
 		if updated is not None and old.get("updated") != updated:
 			return None
-		return {
+		new = {
 			**old,
 			"status": "queued",
-			"input": goes_on,
 			"waits": [],
 			"output": None,
 			"error": None,
@@ -1027,30 +1071,80 @@ def _reopening(
 			"interrupts": [],
 			"reopened": int(old.get("reopened") or 0) + 1,
 			"command": command,
-			"restart": True,
 		}
+		if isinstance(goes_on, _Resume):
+			new.update(answers=goes_on.answers, restart=False)
+		else:
+			new.update(input=goes_on, answers={}, restart=True)
+		return new
 
 	return change
 
 
 def _waits(record: AgentRecord) -> str:
 	"""When an interrupted agent that waits reads a message."""
-	if len(record.escalations()) < len(record.interrupts):
+	if _unanswerable(record):
 		return "once its runner's interrupts are resumed: no command answers them"
 	return "once its escalations are decided"
 
 
+def _unanswerable(record: AgentRecord) -> list[Any]:
+	"""An interrupted agent's interrupts that no command answers: neither an
+	escalation nor a graph's wait on a task."""
+	return [
+		s for s in record.interrupts if _asked_by(s) is None and not _waits_on_task(s)
+	]
+
+
 def _decided(
 	asking: Mapping[str, tuple[str, Any]], decisions: Mapping[str, Mapping[str, Any]]
-) -> list[dict]:
-	"""The history an interrupted agent goes on from once its escalations,
-	``asking`` by call id, are all decided: its last reply's, with each
-	decision its call's result."""
+) -> Any:  # noqa: ANN401  # a history, or a _Resume
+	"""What an interrupted agent goes on from once its escalations, ``asking``
+	by call id, are all decided: an agent loop's, its last reply's history,
+	with each decision its call's result, and the keys of the messages it
+	holds; a graph's, its kept thread, each question's ``interrupt()``
+	returning ``{"decision", "note"}``."""
 	stop = next(iter(asking.values()))[1]
-	return _answered(
+	if not isinstance(getattr(stop, "tool_call", None), Mapping):
+		return _Resume(
+			{
+				k: {"decision": d["decision"], "note": d.get("note") or ""}
+				for k, d in decisions.items()
+				if k in asking
+			}
+		)
+	history = _answered(
 		list(stop.messages),
 		{k: _result(v) for k, v in decisions.items() if k in asking},
 	)
+	return _carrying(history, getattr(stop, "read", ()))
+
+
+def _carrying(history: list[dict], read: Any) -> Any:  # noqa: ANN401
+	"""An input that starts an agent loop from ``history``, with the keys of
+	the inbox's messages it holds, if any (``InboxMessage``)."""
+	read = (
+		[k for k in read if isinstance(k, str)]
+		if isinstance(read, (list, tuple))
+		else []
+	)
+	return {"messages": history, "read": read} if read else history
+
+
+def _taken(record: AgentRecord) -> set[str]:
+	"""The keys of the messages an agent's record says its history holds:
+	those of the input it goes on from, of its output, and of its
+	interruptions."""
+	held = [getattr(s, "read", None) for s in (*record.interrupts, record.output)]
+	if isinstance(record.input, dict) and "messages" in record.input:
+		held.append(record.input.get("read"))
+	return {
+		k
+		for keys in held
+		if isinstance(keys, (list, tuple))
+		for k in keys
+		if isinstance(k, str)
+	}
 
 
 def _result(decision: Mapping[str, Any]) -> str:

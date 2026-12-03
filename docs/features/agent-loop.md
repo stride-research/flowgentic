@@ -159,7 +159,13 @@ on a laptop.
   since its last model call, strings as user messages (a string alone is one
   message); they join its history before `trim` sees it. Each message is
   returned once. An inbox that raises fails the agent's run. The
-  [front door](door.md) steers running agents through it.
+  [front door](door.md) steers running agents through it. An inbox that may
+  give a message again, as a [campaign](campaigns.md)'s holder gives its
+  messages at least once across processes, gives it as
+  `InboxMessage(key, message)`: the agent takes each key once. The keys its
+  history holds go with it: in its saved state, in `LoopOutput.read`, in each
+  `Interruption.read`, and in an input `{"messages": [...], "read": [...]}`,
+  which starts a run with them.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
@@ -172,7 +178,8 @@ on a laptop.
   that only raises `Interrupt` is.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
-`messages`, `structured_response` (or `None`) and `model_calls`. An agent's
+`messages`, `structured_response` (or `None`), `model_calls` and `read`, the
+keys of the inbox's messages its history holds. An agent's
 input is a string, a message (a dict with a `role`, or a `(role, content)`
 tuple), a list of messages, or a dict with `messages`, as a LangGraph graph
 takes it; anything else fails the agent with a `TypeError` before its first

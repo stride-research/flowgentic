@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from flowgentic.fleet import Fleet
 from flowgentic.host import Agent, AgentHost, AgentState, AgentStates, Finished, Suspended, current_agent
 from flowgentic.loop import (
+    InboxMessage,
     Interrupt,
     Interruption,
     LoopOutput,
@@ -1321,6 +1322,68 @@ async def test_an_inbox_that_returns_a_string_gives_one_message_and_one_that_rai
     assert seen == [["go", "use x=2"]]  # one message, not one for each character
     [failed] = [r for r in report.agents if r.id == "b"]
     assert failed.status == "failed" and "no more for b" in failed.error
+
+
+async def test_an_inbox_message_given_again_is_taken_once_and_its_key_goes_with_the_history():
+    """An inbox that may give a message again gives it as an ``InboxMessage``:
+    the agent takes each key once. The keys it took go with its history: in
+    the state a suspension saves, in its output and in its interruptions; an
+    input that carries them starts a run with them."""
+    session = await thread_session()
+    store = CountingStore()
+    given = {"agent-0": 0, "b": 0, "c": 0}
+
+    def inbox(agent_id):
+        # "k1" before every model call, as an inbox that gives it at least once;
+        # "k2" before the first only, as a message.
+        given[agent_id] += 1
+        out = [InboxMessage("k1", "use x=2")]
+        if given[agent_id] == 1:
+            out.append(InboxMessage("k2", {"role": "user", "content": "be brief"}))
+        return out
+
+    def script(messages):
+        if not tool_results(messages):
+            return reply(calls=[("c1", "simulate", {"x": 1.0})])
+        return reply(" / ".join(m["content"] for m in messages if m["role"] == "user"))
+
+    runner = LoopRunner(
+        ScriptedTransport(script),
+        [task_tool(simulate, suspend=True)],
+        runtime=ToolRuntime(session),
+        store=store,
+        inbox=inbox,
+    )
+    outputs = {}
+    host = AgentHost(runner, stagger=FAST, on_done=collect(outputs))
+    report = await host.run([Agent("agent-0", "go")])
+    assert report.finished == 1 and given["agent-0"] == 2
+    output = outputs["agent-0"]
+    assert output.messages[-1]["content"] == "go / use x=2 / be brief"
+    assert output.read == ("k1", "k2")
+    assert store.last_put["read"] == ["k1", "k2"]  # its suspension's state
+
+    # A run that goes on from that history takes neither again, but a new key.
+    def inbox_again(agent_id):
+        return [InboxMessage("k1", "use x=2"), InboxMessage("k3", "and x=3"), "plain"]
+
+    runner.inbox = inbox_again
+    carried = {"messages": output.messages, "read": list(output.read)}
+    report = await host.run([Agent("b", carried)])
+    assert outputs["b"].messages[-1]["content"] == "go / use x=2 / be brief / and x=3 / plain"
+    assert outputs["b"].read == ("k1", "k2", "k3")
+
+    # An interruption holds the keys of the messages its history holds.
+    runner = LoopRunner(
+        ScriptedTransport(lambda m: reply(calls=[("c9", "ask_a_human", {"question": "ok?"})])),
+        [ask_a_human],
+        inbox=inbox,
+    )
+    report = await AgentHost(runner, stagger=FAST).run([Agent("c", "go")])
+    await session.close()
+    (stop,) = report.agents[0].interrupts
+    assert stop.read == ("k1", "k2")
+    assert [m["content"] for m in stop.messages if m["role"] == "user"] == ["go", "use x=2", "be brief"]
 
 
 async def test_inputs_in_every_form_and_the_callers_list_unchanged():

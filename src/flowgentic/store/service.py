@@ -18,8 +18,15 @@ but not at once: the service fences only the writes it serves.
 What it speaks: frames of a 4-byte length and JSON. A client first sends
 the token, then requests; values travel as the bytes a client pickled,
 base64-encoded, and the service stores them as they are, never unpickling
-them. Nothing is encrypted: listen on a loopback address or a socket file,
-and reach it from other machines through an SSH tunnel.
+them.
+
+How the connection is protected: nothing is encrypted, so the service
+listens on a loopback address, the default, or a socket file (mode 0600),
+and processes on other machines reach it through an SSH tunnel, such as
+``ssh -L 7461:127.0.0.1:7461 <the service's machine>``, whose encryption and
+authentication are SSH's. A service started on another address logs a
+warning. The token keeps out the machine's other users: it is read from a
+file, never from the command line, and no log, error or repr holds it.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -109,6 +117,14 @@ class StoreService:
 		self._server = await asyncio.start_server(self._serve, host, port)
 		bound = self._server.sockets[0].getsockname()
 		self.address = f"{host}:{bound[1]}"
+		if not _loopback(host):
+			log.warning(
+				"store service on %s: nothing is encrypted, and the token and the "
+				"values cross the network as they are. Listen on a loopback address "
+				"or a socket file, and reach it from other machines through an SSH "
+				"tunnel",
+				self.address,
+			)
 
 	async def stop(self) -> None:
 		"""Stop listening, and close the clients' connections."""
@@ -474,6 +490,15 @@ def _socket_path(address: str) -> str | None:
 	return address if "/" in address else None
 
 
+def _loopback(host: str) -> bool:
+	if host == "localhost":
+		return True
+	try:
+		return ipaddress.ip_address(host).is_loopback
+	except ValueError:  # a name: it may reach any address
+		return False
+
+
 def _host_port(address: str) -> tuple[str, int]:
 	host, sep, port = address.rpartition(":")
 	if not sep or not port.isdigit():
@@ -491,6 +516,7 @@ def main(argv: list[str] | None = None) -> None:
 	parser = argparse.ArgumentParser(
 		prog="python -m flowgentic.store.service",
 		description="Serve a FileStore to the processes of many jobs.",
+		allow_abbrev=False,  # --token would be --token-file
 	)
 	parser.add_argument("--root", required=True, help="the FileStore's directory")
 	parser.add_argument(

@@ -25,9 +25,10 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.types import interrupt
 
 from flowgentic import _agents
-from flowgentic.campaign import Campaign
+from flowgentic.campaign import Campaign, Holder
+from flowgentic.campaign import _PENDING as CAMPAIGNS_PENDING
 from flowgentic.host import Agent, AgentHost, AgentState
-from flowgentic.langgraph import CAMPAIGN_KEY, GraphRunner, KeyValueSaver, bind_tools, recall_pending
+from flowgentic.langgraph import CAMPAIGN_KEY, PENDING_KEY, GraphRunner, KeyValueSaver, bind_tools, recall_pending
 from flowgentic.store import FileStore
 from flowgentic.tools import ToolRuntime, task_tool
 
@@ -883,6 +884,7 @@ async def test_an_agent_left_before_its_first_suspension_and_written_over(tmp_pa
 def test_the_campaign_names_of_langgraph_are_exported():
     assert CAMPAIGN_KEY == "flowgentic_campaign"
     assert recall_pending.__module__ == "flowgentic.langgraph.runner"
+    assert CAMPAIGNS_PENDING == PENDING_KEY  # a campaign tells a task's interrupt by it
 
 
 class Frozen(FileStore):
@@ -952,3 +954,176 @@ async def test_discard_deletes_the_thread_of_an_agent_that_starts_again(saver):
     await runner.discard("a")
     assert (await graph.aget_state(thread)).created_at is None
     await GraphRunner(react_graph(Scripted(script=calls_then_answer()), [])).discard("a")
+
+
+# --- answers to a graph's questions ---------------------------------------------------
+
+
+@tool
+def ask_twice(question: str) -> str:
+    """Ask a human, then ask again."""
+    count("ask twice")
+    first = interrupt({"question": question})
+    second = interrupt({"question": f"surely {question}"})
+    return f"{first['decision']} then {second['decision']} ({second['note']})"
+
+
+async def held(store, script, inline, tools=()):
+    """A holder of the campaign ``g`` with an allocation's host of its own."""
+    made = await allocation(store, script, tools, inline=inline)
+    made.holder = Holder(made.campaign, made.host, every=3600.0)
+    return made
+
+
+async def asked(campaign, n):
+    """The ``n`` escalations of agent ``a``, interrupted: (id, interrupt id)."""
+    record = await campaign.record("a")
+    assert record.status == "interrupted"
+    out = [(esc, stop.id) for esc, stop in record.escalations()]
+    assert len(out) == n
+    return out
+
+
+async def answer(made, call_id, decision="approved", note=""):
+    key = await made.campaign.send(
+        "answer", actor="ana", agent="a", call_id=call_id, decision=decision, note=note
+    )
+    await made.holder.poll()
+    (entry,) = [e for e in await made.campaign.log(0, 10_000) if e.detail.get("command") == key]
+    return entry
+
+
+async def test_a_graph_agent_answered_in_the_next_process_resumes_its_thread(tmp_path):
+    """A graph's question (``interrupt()`` in a tool) is an escalation, by the
+    interrupt's id. Answered in the next process, the agent resumes the thread
+    its checkpointer kept, rather than start again: ``interrupt()`` returns
+    the decision, and the model is asked only for the answer."""
+    script = calls_then_answer(("ask_a_human", {"question": "go on?"}))
+    first = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    async with first.holder:
+        await first.campaign.send("add", actor="h", agents=[{"id": "a", "input": {"messages": [("user", "go")]}}])
+        await first.holder.poll()
+        await first.holder.idle()
+    await first.session.close()
+    ((esc, call_id),) = await asked(first.campaign, 1)
+    assert esc == f"a:0:{call_id}"
+    (entry,) = [e for e in await first.campaign.log(0, 10_000) if e.kind == "escalation"]
+    assert entry.detail == {"escalation": esc, "call_id": call_id, "tool": "", "request": {"question": "go on?"}}
+
+    second = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    async with second.holder:
+        decided = await answer(second, call_id, note="carefully")
+        assert decided.detail["escalation"] == esc and decided.detail["reopened"] is True
+        record = await second.campaign.record("a")
+        assert (record.status, record.restart) == ("queued", False)
+        assert record.answers == {call_id: {"decision": "approved", "note": "carefully"}}
+        await second.holder.idle()
+    await second.session.close()
+    record = await second.campaign.record("a")
+    assert record.status == "done" and record.answers == {} and record.decisions == {}
+    assert "approved" in last(record.output) and "carefully" in last(record.output)
+    assert second.seen == [["human", "ai", "tool"]]  # its thread, with the answer
+    assert RUNS == {"ask": 2}  # the node that asked runs again, and takes it
+
+
+async def test_two_questions_of_one_turn_are_answered_each_by_its_id(tmp_path):
+    """A reply that asks two questions at once stops on two interrupts: the
+    agent goes on once both are decided, here one in each process, and each
+    question's ``interrupt()`` returns its own decision."""
+    script = calls_then_answer(("ask_a_human", {"question": "one?"}), ("ask_a_human", {"question": "two?"}))
+    first = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    async with first.holder:
+        await first.campaign.add([go()])
+        await first.holder.resume_agents()
+        await first.holder.idle()
+        (one, _), (two, _) = asked_ = await asked(first.campaign, 2)
+        requests = {s.id: s.value["question"] for _, s in (await first.campaign.record("a")).escalations()}
+        by_question = {q: i for i, q in requests.items()}
+        waiting = await answer(first, by_question["two?"], "denied", "no")
+        assert waiting.detail["reopened"] is False
+        assert waiting.detail["waiting_for"] == [e for e, i in asked_ if i == by_question["one?"]]
+    await first.session.close()
+
+    second = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    async with second.holder:
+        assert (await answer(second, by_question["one?"])).detail["reopened"] is True
+        await second.holder.idle()
+    await second.session.close()
+    record = await second.campaign.record("a")
+    assert record.status == "done"
+    results = [m.content for m in record.output["messages"] if m.type == "tool"]
+    assert len(results) == 2
+    assert "approved" in results[0] and "denied" in results[1] and "no" in results[1]
+    assert second.seen == [["human", "ai", "tool", "tool"]]
+
+
+async def test_a_tool_that_asks_twice_is_answered_twice(tmp_path):
+    """A tool that asks again once answered stops its agent on a new
+    interrupt, with an id of its own: a second escalation."""
+    script = calls_then_answer(("ask_twice", {"question": "go on?"}))
+    made = await held(FileStore(tmp_path, fsync=False), script, [ask_twice])
+    async with made.holder:
+        await made.campaign.add([go()])
+        await made.holder.resume_agents()
+        await made.holder.idle()
+        ((_, first),) = await asked(made.campaign, 1)
+        assert (await answer(made, first)).detail["reopened"] is True
+        await made.holder.idle()
+        ((_, second),) = await asked(made.campaign, 1)
+        assert second != first
+        assert (await answer(made, second, "denied", "too late")).detail["reopened"] is True
+        await made.holder.idle()
+    await made.session.close()
+    record = await made.campaign.record("a")
+    assert record.status == "done"
+    assert last(record.output) == "approved then denied (too late)"
+    assert RUNS == {"ask twice": 3} and made.seen == [["human"], ["human", "ai", "tool"]]
+
+
+async def test_a_graph_agent_answered_whose_thread_is_gone_fails(tmp_path):
+    """Answers resume a kept thread: an agent whose thread is gone cannot go
+    on with them, and fails, rather than start again without them."""
+    script = calls_then_answer(("ask_a_human", {"question": "go on?"}))
+    made = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    async with made.holder:
+        await made.campaign.add([go()])
+        await made.holder.resume_agents()
+        await made.holder.idle()
+        ((_, call_id),) = await asked(made.campaign, 1)
+        await made.graph.checkpointer.adelete_thread("a")
+        await answer(made, call_id)
+        await made.holder.idle()
+    await made.session.close()
+    record = await made.campaign.record("a")
+    assert record.status == "failed"
+    assert "keeps no state to resume with them" in record.error
+    assert made.seen == [["human"]]
+
+
+async def test_a_question_asked_beside_a_task_is_the_only_escalation(tmp_path):
+    """A reply that starts a task and asks a question at once stops on both
+    interrupts: only the question is an escalation. Answered in the next
+    process, the agent goes on from its thread, and its task call finds the
+    task's outcome in the campaign, rather than run it again."""
+    script = calls_then_answer(("long_sim", {"x": 1.0}), ("ask_a_human", {"question": "go on?"}))
+    tools = [task_tool(long_sim, suspend=True)]
+    first = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human], tools)
+    async with first.holder:
+        await first.campaign.add([go()])
+        await first.holder.resume_agents()
+        await first.holder.idle()
+        await until(lambda: RUNS.get("long_sim ended") == 1)
+        await first.campaign.flush()
+    await first.session.close()
+    ((_, call_id),) = await asked(first.campaign, 1)
+    assert len((await first.campaign.record("a")).interrupts) == 2
+
+    second = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human], tools)
+    async with second.holder:
+        assert (await answer(second, call_id)).detail["reopened"] is True
+        await second.holder.idle()
+    await second.session.close()
+    record = await second.campaign.record("a")
+    assert record.status == "done"
+    assert "y" in last(record.output) and "approved" in last(record.output)
+    assert RUNS["long_sim"] == 1 and second.found == ["long_sim"]
