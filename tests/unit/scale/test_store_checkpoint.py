@@ -3,6 +3,7 @@ checkpointer over a store."""
 
 import asyncio
 import contextlib
+import functools
 import math
 import operator
 import os
@@ -293,9 +294,7 @@ async def test_a_wait_for_a_lane_without_a_deadline_ends_when_the_lane_frees():
 	assert lanes._busy == {0}
 
 
-def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(
-	monkeypatch, caplog
-):
+def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(monkeypatch, caplog):
 	fake = FakeRadex()
 	fake.install(monkeypatch)
 	s = RadexStore("d", deadline=0)  # out of time at the first timeout
@@ -358,15 +357,11 @@ async def test_a_call_that_waits_for_a_lane_is_out_of_time_at_its_deadline(monke
 	# half a second after it was made, with the error of a call that timed out
 	# on its manager; they do not wait for the one in flight, and one another.
 	waiting = [asyncio.ensure_future(s.aget(f"k-{2 * i}", None)) for i in (1, 2, 3)]
-	results = await asyncio.wait_for(
-		asyncio.gather(*waiting, return_exceptions=True), 5
-	)
+	results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 5)
 	assert all(isinstance(r, FakeRadex.TimeoutError) for r in results)
 	assert s.timeouts == 3 and not held.done()
 	lanes = s._lanes_of(asyncio.get_running_loop())
-	assert (
-		lanes._busy == {0} and not lanes._waiting
-	)  # consistent: only the call in flight
+	assert lanes._busy == {0} and not lanes._waiting  # consistent: only the call in flight
 	fake.release(0)
 	assert await held is None
 	assert await asyncio.wait_for(s.aget("k-2", None), 5) is None  # the lane is free
@@ -392,9 +387,7 @@ async def test_a_cancelled_call_keeps_its_lanes_until_its_thread_is_done(monkeyp
 	assert "k-0" not in fake.data  # the put landed first, then the delete
 
 
-async def test_a_call_cancelled_before_its_thread_starts_it_gives_its_lanes_back(
-	monkeypatch,
-):
+async def test_a_call_cancelled_before_its_thread_starts_it_gives_its_lanes_back(monkeypatch):
 	fake = FakeRadex(managers=2)
 	fake.install(monkeypatch)
 	s = RadexStore("d", timeout=1, clients=1)
@@ -658,10 +651,12 @@ def test_namespaces_are_listed_and_deleted_with_the_thread():
 	assert store.keys() == []
 
 
-def put_named(saver, checkpoint_id, parent=None, campaign=None, ns="") -> None:
+def put_named(
+	saver, checkpoint_id, parent=None, campaign=None, ns="", thread="t"
+) -> None:
 	"""Put an empty checkpoint, named after ``campaign`` as a campaign's
 	host's config names it, or with a plain config."""
-	configurable = {"thread_id": "t", "checkpoint_ns": ns}
+	configurable = {"thread_id": thread, "checkpoint_ns": ns}
 	if parent:
 		configurable["checkpoint_id"] = parent
 	config = {"configurable": configurable}
@@ -672,8 +667,8 @@ def put_named(saver, checkpoint_id, parent=None, campaign=None, ns="") -> None:
 	saver.put(config, cp, {"step": 0}, {})
 
 
-def campaign_of(saver, ns="", checkpoint_id=None):
-	configurable = {"thread_id": "t", "checkpoint_ns": ns}
+def campaign_of(saver, ns="", checkpoint_id=None, thread="t"):
+	configurable = {"thread_id": thread, "checkpoint_ns": ns}
 	if checkpoint_id:
 		configurable["checkpoint_id"] = checkpoint_id
 	return saver.get_tuple({"configurable": configurable}).metadata.get(CAMPAIGN_KEY)
@@ -690,6 +685,10 @@ def test_a_plain_write_keeps_the_campaign_of_the_checkpoint_it_follows(keep_last
 	put_named(saver, "c1", campaign="u")
 	put_named(saver, "c2", parent="c1")
 	assert campaign_of(KeyValueSaver(store)) == "u"
+	# the same put made again, after it replaced its parent
+	put_named(saver, "c2", parent="c1")
+	put_named(KeyValueSaver(store, keep_last=keep_last), "c2", parent="c1")
+	assert campaign_of(KeyValueSaver(store)) == "u"
 	put_named(KeyValueSaver(store, keep_last=keep_last), "c3", parent="c2")
 	assert campaign_of(KeyValueSaver(store)) == "u"
 	put_named(saver, "s1", ns="child:1", campaign="u")
@@ -702,7 +701,8 @@ def test_a_plain_write_keeps_the_campaign_of_the_checkpoint_it_follows(keep_last
 		put_named(KeyValueSaver(store, keep_last=2), "c6", parent="c4")
 		assert campaign_of(KeyValueSaver(store)) == "v"
 	saver.delete_thread("t")
-	put_named(saver, "c7")
+	put_named(saver, "c7", parent="c6" if keep_last == 2 else "c5")  # deleted
+	assert campaign_of(KeyValueSaver(store)) is None
 	put_named(saver, "c8", parent="c7")
 	assert campaign_of(KeyValueSaver(store)) is None
 	# Another saver deletes the thread and makes it again: what this one
@@ -713,6 +713,34 @@ def test_a_plain_write_keeps_the_campaign_of_the_checkpoint_it_follows(keep_last
 	put_named(other, "d1")
 	put_named(saver, "d2", parent="d1")
 	assert campaign_of(KeyValueSaver(store)) is None
+
+
+def test_a_plain_write_reads_one_checkpoint_when_the_saver_forgot_the_thread(
+	monkeypatch,
+):
+	"""A saver remembers the threads it touched last; over one it forgot, or
+	never saw, as in a new process, a plain write reads the head alone."""
+	from flowgentic.langgraph import checkpoint as module
+
+	monkeypatch.setattr(module._Heads, "kept", 2)
+	store = CountingStore()
+	saver = KeyValueSaver(store)
+	for thread in ("t1", "t2", "t3"):
+		put_named(saver, "c1", campaign=thread, thread=thread)
+	store.take()
+	put_named(saver, "c2", parent="c1", thread="t3")  # remembered
+	put_named(saver, "c2", parent="c1", thread="t3")  # made again
+	assert store.take() == {"put": 2}
+	put_named(saver, "c2", parent="c1", thread="t1")  # forgotten
+	assert store.take() == {"get": 1, "put": 1}
+	put_named(KeyValueSaver(store), "c2", parent="c1", thread="t2")  # never seen
+	assert store.take() == {"get": 1, "put": 1}
+	assert [campaign_of(KeyValueSaver(store), thread=t) for t in ("t1", "t2", "t3")] == [
+		"t1",
+		"t2",
+		"t3",
+	]
+	assert len(saver._heads._seen) == 2
 
 
 def test_a_plain_write_after_an_evicted_parent_names_no_campaign():
@@ -775,30 +803,60 @@ async def test_an_agent_that_suspends_costs_six_store_calls_per_suspension():
 	assert store.take() == {"get": 6, "put": 3}  # the same, on a thread with history
 
 
-async def test_carrying_a_campaign_costs_no_store_call():
-	"""A write with a plain config over a campaign's thread, from a saver in
-	a new process, costs what one over a thread that names no campaign costs:
-	the saver knows the name from the read that starts the write. The update
-	reads the head and its writes, and puts a checkpoint and its writes; the
-	resume reads them back and puts the last checkpoint."""
+def nested(saver):
+	"""``graph``'s nodes, the second of which waits for an answer, in a
+	subgraph."""
+	g = StateGraph(MessagesState)
+	g.add_node("inner", graph(None, stop_inside=True))
+	g.add_edge(START, "inner")
+	g.add_edge("inner", END)
+	return g.compile(checkpointer=saver)
+
+
+async def plain_writes_over(
+	saver, build, named: bool, durability: str, update: bool
+) -> list:
+	"""A thread named after a campaign, or not; then, from a saver in a new
+	process, a write (if ``update``) and a resume with plain configs: their
+	store calls, and the name the thread ends with. Without the write, a
+	subgraph resumes from its own checkpoint."""
+	store = saver.store
+	config = {"configurable": {"thread_id": "agent-1"}}
+	if named:
+		config["metadata"] = {CAMPAIGN_KEY: "u"}
+	await build(KeyValueSaver(store)).ainvoke(
+		{"messages": [("human", "hi")]}, config, durability=durability
+	)
+	store.take()
+	g = build(saver)
+	plain = {"configurable": {"thread_id": "agent-1"}}
+	if update:
+		await g.aupdate_state(plain, {"messages": [("human", "a note")]})
+	updated = store.take()
+	await g.ainvoke(Command(resume="done"), plain, durability=durability)
+	resumed = store.take()
+	return [updated, resumed, (await g.aget_state(plain)).metadata.get(CAMPAIGN_KEY)]
+
+
+@pytest.mark.parametrize("update", [True, False], ids=["update", "resume"])
+@pytest.mark.parametrize("durability", ["exit", "sync"])
+@pytest.mark.parametrize("build", [functools.partial(graph, stop_inside=True), nested], ids=["flat", "nested"])
+async def test_carrying_a_campaign_costs_no_store_call(durability, build, update):
+	"""Writes with a plain config over a campaign's thread, from a saver in a
+	new process, cost the store calls they would cost with no name to carry:
+	the saver knows the name from the read that starts the update and from
+	each checkpoint it put since, a subgraph's reads aside."""
 	for named in (False, True):
-		store = CountingStore()
-		config = {"configurable": {"thread_id": "agent-1"}}
-		if named:
-			config["metadata"] = {CAMPAIGN_KEY: "u"}
-		await graph(KeyValueSaver(store), stop_inside=True).ainvoke(
-			{"messages": [("human", "hi")]}, config, durability="exit"
-		)
-		store.take()
-		fresh = graph(KeyValueSaver(store), stop_inside=True)
-		plain = {"configurable": {"thread_id": "agent-1"}}
-		await fresh.aupdate_state(plain, {"messages": [("human", "a note")]})
-		assert store.take() == {"get": 4, "put": 2}
-		await fresh.ainvoke(Command(resume="done"), plain, durability="exit")
-		assert store.take() == {"get": 2, "put": 1}
-		assert (await fresh.aget_state(plain)).metadata.get(CAMPAIGN_KEY) == (
-			"u" if named else None
-		)
+		carrying = await plain_writes_over(KeyValueSaver(CountingStore()), build, named, durability, update)
+		without = KeyValueSaver(CountingStore())
+		without._carried = lambda *args: None  # as before names were carried
+		baseline = await plain_writes_over(without, build, named, durability, update)
+		assert carrying[:2] == baseline[:2]
+		assert carrying[2] == ("u" if named else None)
+	if durability == "exit" and build is not nested and update:
+		# the update reads the head and its writes, and puts a checkpoint and
+		# its writes; the resume reads them back and puts the last checkpoint
+		assert carrying[:2] == [{"get": 4, "put": 2}, {"get": 2, "put": 1}]
 
 
 @pytest.mark.parametrize("keep_last", [1, 2])

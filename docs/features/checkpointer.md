@@ -73,8 +73,8 @@ calls few. For thread `t` and checkpoint namespace `ns`:
   name of the checkpoint it follows, so a write over a campaign's thread
   leaves it the campaign's; a thread deleted and made again names none (see
   [Campaigns](campaigns.md)). The saver remembers the name of the root
-  checkpoint it last read or put for each thread, so this costs no store call
-  after the read that starts a run or an update.
+  checkpoint it last read or put, for the last 65,536 threads it touched, so
+  this costs no store call after the read that starts a run or an update.
 - **One process writes each thread.** The store has no atomic update, so the
   saver reads, changes and writes back the pending writes. That is safe
   because one process owns the thread, and updates in that process take a
