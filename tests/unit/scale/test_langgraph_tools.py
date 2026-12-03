@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from flowgentic import _agents
@@ -1063,6 +1064,111 @@ def tool_node_graph(model, tools, saver):
     g.add_conditional_edges("model", tools_condition)
     g.add_edge("tools", "model")
     return g.compile(checkpointer=saver)
+
+
+GATE = threading.Event()
+
+
+def quick(x: float) -> dict:
+    """A simulation that ends at once."""
+    return {"quick": x}
+
+
+def gated(x: float) -> dict:
+    """A simulation that ends once the test opens the gate."""
+    GATE.wait(10)
+    return {"gated": x}
+
+
+async def test_a_tool_node_suspends_on_each_of_its_calls_and_frees_its_slot_meanwhile():
+    """A ``ToolNode`` runs a reply's calls in one LangGraph task, which gives
+    the task's resume values to its interrupts in order. With two calls that
+    suspend, the agent suspends on the first, then, resumed with its value,
+    on the second: the first call, its task ended, asks for its value again,
+    and the second does not take it. Holding no slot while it waits, the
+    agent lets another run."""
+    GATE.clear()
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    tools = bind_tools(runtime, [task_tool(quick, suspend=True), task_tool(gated, suspend=True)])
+    two = calls_then_answer(("quick", {"x": 1.0}), ("gated", {"x": 2.0}))
+
+    def script(messages):
+        return AIMessage("answered") if messages[0].content == "answer" else two(messages)
+
+    graph = tool_node_graph(Scripted(script=script), tools, KeyValueSaver(MemoryStore()))
+    ended = {}
+    host = AgentHost(
+        GraphRunner(graph),
+        stagger=FAST,
+        max_live_agents=1,
+        count_suspended=False,
+        on_done=lambda r, o: ended.__setitem__(r.id, (r, o)),
+    )
+    await host.start()
+    try:
+        host.submit(Agent("a", {"messages": [HumanMessage("go")]}))
+        host.submit(Agent("b", {"messages": [HumanMessage("answer")]}))
+        await until(lambda: "b" in ended, 3)  # while a waits on gated
+        assert "a" not in ended
+    finally:
+        GATE.set()
+        await host.stop()
+        await session.close()
+    result, output = ended["a"]
+    assert result.status == "done" and result.suspensions == 2
+    assert output["messages"][-1].content == '{"quick": 1.0} | {"gated": 2.0}'
+
+
+ASKED = []
+
+
+@tool
+async def ask_a_human(question: str) -> str:
+    """Ask a human."""
+    answer = interrupt({"question": question})
+    ASKED.append(answer)
+    return f"the human said {answer}"
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [("quick", "ask_a_human"), ("ask_a_human", "quick"), ("quick", "gated", "ask_a_human")],
+)
+async def test_a_question_beside_task_calls_in_a_tool_node_reaches_the_human(calls):
+    """A question to a human, as a LangChain tool's ``interrupt()``, among
+    task calls that suspend in one ``ToolNode`` task: the agent suspends on
+    each task first, and then ends interrupted on the question. The question
+    never takes a resume value meant for a task call: each task call asks for
+    its value in every run, its task ended or not, which keeps the question
+    in its place."""
+    GATE.clear()
+    ASKED.clear()
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    tools = bind_tools(runtime, [task_tool(quick, suspend=True), task_tool(gated, suspend=True), ask_a_human])
+    args = {"quick": {"x": 1.0}, "gated": {"x": 2.0}, "ask_a_human": {"question": "go on?"}}
+    script = calls_then_answer(*[(name, args[name]) for name in calls])
+    graph = tool_node_graph(Scripted(script=script), tools, KeyValueSaver(MemoryStore()))
+    runner = GraphRunner(graph)
+    resume = runner.resume
+
+    async def resumed(agent, done):
+        step = await resume(agent, done)
+        if isinstance(step, Suspended):  # on gated: it ends now, while the agent waits
+            GATE.set()
+        return step
+
+    runner.resume = resumed
+    try:
+        report = await AgentHost(runner, stagger=FAST).run(inputs(1))
+    finally:
+        GATE.set()
+        await session.close()
+    (result,) = report.agents
+    assert result.status == "interrupted" and ASKED == []
+    assert [i.value for i in result.interrupts] == [{"question": "go on?"}]
+    assert result.suspensions == (0 if calls[0] == "ask_a_human" else len(calls) - 1)
 
 
 def in_a_subgraph(model, tools, saver):

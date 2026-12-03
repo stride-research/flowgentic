@@ -28,6 +28,17 @@ task that ended is run again.
   the same keys; and any other starts, from its recorded input if it is
   submitted with none. The runner's state decides, not the record, which a
   process killed between the two writes leaves behind.
+- **Ids that outlive a process.** ``open`` gives a campaign a uid when it
+  first opens, kept in its meta, and ``token(agent_id)`` derives from it, and
+  from the agent's id, a token that is the same in every process.
+  ``take_token`` gives an agent's run that token and the epoch, which a
+  runner keys the run's calls by (``LoopRunner``): the agent's calls of every
+  process are listed under its token, so that a model call made again after
+  a restart can find the tasks the same call made before
+  (``ToolRuntime.recall_turn``), and a key never names two calls.
+- **Limits.** ``open(limits=...)`` keeps the campaign's limits in its meta,
+  such as a bound on each agent's model calls over all its runs, for what
+  steers the campaign to check against ``AgentRecord.model_calls``.
 
 Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
 ``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
@@ -44,13 +55,15 @@ its own async calls, if it has them, or calls on the campaign's threads.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import pickle  # nosec B403
 import socket
 import time
+import uuid
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -84,7 +97,13 @@ class AgentRecord:
 	it ended, one of ``ENDED``. An agent resumed from a suspension stays
 	``suspended`` here until its next suspension or its end: the host's
 	``AgentStates`` say what it does now. ``suspensions`` counts them over
-	every process the agent ran in. ``output``, ``error`` and ``interrupts``
+	every process the agent ran in. ``model_calls`` counts its model requests
+	over every run and process, failed runs included, up to the write: the
+	host counts one per request its runner reports, and a fleet reports each
+	request it sends, a resend after an outage included. The host writes it
+	at each suspension, at the end, and when the agent leaves its process.
+	Requests a process made after its last write, before it was killed, are
+	made again, and count again. ``output``, ``error`` and ``interrupts``
 	are its end's, as the host gave them to ``on_done``; ``callback_error``,
 	the error ``on_done`` raised, if it did. ``epoch``: the
 	campaign's epoch when it was written; ``updated``: when, ``time.time()``.
@@ -101,6 +120,7 @@ class AgentRecord:
 	interrupts: tuple[Any, ...] = ()
 	epoch: int = 0
 	updated: float = 0.0
+	model_calls: int = 0
 
 	@property
 	def ended(self) -> bool:
@@ -142,6 +162,9 @@ class Campaign:
 		self.store: KeyValueStore = _view(store, self.prefix + "state/")
 		self.epoch = 0
 		self.owner: str | None = None
+		self.uid: str | None = None
+		self.limits: dict[str, Any] = {}
+		self._taken: set[str] = set()  # the agents whose run took its token
 		self._threads = threads
 		self._executor: ThreadPoolExecutor | None = None
 		self._finalizer: weakref.finalize | None = None
@@ -157,21 +180,50 @@ class Campaign:
 		"""Whether this process holds the campaign: ``open`` has run."""
 		return self.epoch > 0
 
-	async def open(self) -> int:
+	async def open(self, *, limits: Mapping[str, Any] | None = None) -> int:
 		"""Take the campaign for this process: the next epoch, written to its
-		meta with this process as the owner. Its epoch."""
+		meta with this process as the owner. Its epoch. The first open gives
+		the campaign its uid. ``limits``, given, replace the limits the meta
+		keeps; not given, those kept stand (``limits``)."""
 		meta = await self.meta() or {"name": self.name, "created": time.time()}
 		self.epoch = int(meta.get("epoch", 0)) + 1
 		self.owner = _owner()
 		meta.update(epoch=self.epoch, owner=self.owner, opened=time.time())
+		meta.setdefault("uid", uuid.uuid4().hex)
+		if limits is not None:
+			meta["limits"] = dict(limits)
 		meta["v"] = _VERSION
 		await self._call("put", self.prefix + "meta", meta)
+		self.uid = meta["uid"]
+		self.limits = dict(meta.get("limits") or {})
 		return self.epoch
 
 	async def meta(self) -> dict | None:
-		"""The campaign's meta: its name, epoch and owner; ``None`` if it has
-		never been opened."""
+		"""The campaign's meta: its name, uid, epoch and owner, and its
+		``limits``; ``None`` if it has never been opened."""
 		return await self._call("get", self.prefix + "meta", None)
+
+	def token(self, agent_id: str) -> str | None:
+		"""The token a runner keys the agent's calls by, the same in every
+		process that opens the campaign: 32 hex digits from the campaign's uid
+		and the agent's id. ``None`` until the campaign is open."""
+		if self.uid is None:
+			return None
+		digest = hashlib.sha256(f"{self.uid}\0{agent_id}".encode())
+		return digest.hexdigest()[:32]
+
+	def take_token(self, agent_id: str) -> str | None:
+		"""The token a run of the agent keys its calls by: ``token(agent_id)``,
+		a ``.`` and this process's epoch, so that a key never names two calls
+		of different processes. Given once per agent and campaign object: a
+		second run of the agent in this process, as one resubmitted after it
+		left a host, gets ``None`` and keys its calls by a token of its own.
+		``None`` until the campaign is open."""
+		token = self.token(agent_id)
+		if token is None or agent_id in self._taken:
+			return None
+		self._taken.add(agent_id)
+		return f"{token}.{self.epoch}"
 
 	def close(self) -> None:
 		"""End the campaign's threads, once their calls end."""
@@ -216,7 +268,7 @@ class Campaign:
 		return sorted((r for r in records if r is not None), key=lambda r: r.id)
 
 	def suspended(
-		self, agent: Agent, step: Suspended, suspensions: int
+		self, agent: Agent, step: Suspended, suspensions: int, model_calls: int = 0
 	) -> asyncio.Future:
 		"""Record that the agent waits on the step's tasks; for the host. The
 		write begins now, after the agent's earlier ones, and goes on if its
@@ -228,6 +280,7 @@ class Campaign:
 				"input": agent.input,
 				"waits": [key for _, key in step.waits],
 				"suspensions": suspensions,
+				"model_calls": model_calls,
 			},
 		)
 
@@ -244,12 +297,24 @@ class Campaign:
 			"status": result.status,
 			"input": agent.input,
 			"suspensions": result.suspensions,
+			"model_calls": result.model_calls,
 			"output": output,
 			"error": result.error,
 			"callback_error": result.callback_error,
 			"interrupts": list(result.interrupts),
 		}
 		return self._write(agent.id, data, unrun=not ran)
+
+	def left(self, agent: Agent, model_calls: int) -> asyncio.Future:
+		"""Record the model calls of an agent that left this process, as
+		``suspended``: its status, its waits and its suspensions stay as its
+		last write left them, and one with no record is recorded ``queued``.
+		A record of an end stands."""
+		return self._write(
+			agent.id,
+			{"status": "queued", "input": agent.input, "model_calls": model_calls},
+			merge=True,
+		)
 
 	async def flush(self) -> None:
 		"""Wait for the writes on their way: agents' records and tasks'
@@ -260,15 +325,19 @@ class Campaign:
 			)
 
 	def _write(
-		self, agent_id: str, data: dict, *, unrun: bool = False
+		self, agent_id: str, data: dict, *, unrun: bool = False, merge: bool = False
 	) -> asyncio.Future:
 		"""Write the agent's record, after its earlier writes, as a task of its
 		own: a caller that stops waiting leaves it to land. Its error goes to
 		the caller that awaits it. ``unrun``: the agent did not run in this
-		process, so the record it replaces says more (``ended``)."""
+		process, so the record it replaces says more (``ended``). ``merge``:
+		``data``'s ``model_calls`` go into the record there is, if any, and
+		the rest of ``data`` only makes a new one (``left``)."""
 		data.update(v=_VERSION, epoch=self.epoch, updated=time.time())
 		before = self._writes.get(agent_id)
-		write = asyncio.ensure_future(self._write_after(before, agent_id, data, unrun))
+		write = asyncio.ensure_future(
+			self._write_after(before, agent_id, data, unrun, merge)
+		)
 		self._writes[agent_id] = write
 		write.add_done_callback(partial(self._written, agent_id))
 		return write
@@ -279,17 +348,34 @@ class Campaign:
 		agent_id: str,
 		data: dict,
 		unrun: bool,
+		merge: bool = False,
 	) -> None:
 		if before is not None:
 			# However it ended: ``wait`` raises nothing of it.
 			await asyncio.wait({before})
 		key = self.agent_key(agent_id)
+		if merge:
+			old = await self._call("get", key, None)
+			if isinstance(old, dict):
+				if old.get("status") in ENDED:
+					return  # it ended: that end stands
+				data = {
+					**old,
+					"model_calls": data["model_calls"],
+					"v": _VERSION,
+					"epoch": self.epoch,
+					"updated": data["updated"],
+				}
 		if unrun:
 			old = await self._call("get", key, None)
 			if isinstance(old, dict):
 				if old.get("status") in ENDED:
 					return  # it ended in an earlier process: that end stands
-				data = {**data, "suspensions": old.get("suspensions", 0)}
+				data = {
+					**data,
+					"suspensions": old.get("suspensions", 0),
+					"model_calls": old.get("model_calls", 0),
+				}
 				if data["input"] is None:
 					data["input"] = old.get("input")
 		try:
@@ -344,6 +430,16 @@ class Campaign:
 			epoch=data.get("epoch", 0),
 			t_end=data.get("t_end", 0.0),
 		)
+
+	async def task_keys(self, prefix: str) -> list[str]:
+		"""The keys of the tasks whose outcomes the campaign keeps, of those
+		that start with ``prefix``, sorted; none in a store that cannot list
+		its keys."""
+		if getattr(self.backend, "keys", None) is None:
+			return []
+		start = f"{self.prefix}tasks/"
+		found = await self._call("keys", start + prefix)
+		return [k[len(start) :] for k in found]
 
 	def keep_task(
 		self,
@@ -421,6 +517,7 @@ def _record(agent_id: str, data: dict) -> AgentRecord:
 		interrupts=tuple(data.get("interrupts") or ()),
 		epoch=data.get("epoch", 0),
 		updated=data.get("updated", 0.0),
+		model_calls=data.get("model_calls", 0),
 	)
 
 

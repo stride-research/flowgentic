@@ -595,7 +595,8 @@ process, through `InProcessAgents(host, group="called")`
   slot again. It takes a free slot of its group at once, or else the next
   one that frees, before any new agent of the group starts. Agents waiting to
   resume take slots in the order their tasks ended. Meanwhile they count as
-  `TOOL_WAIT`.
+  `TOOL_WAIT`, or as a call of theirs that their framework left running while
+  it runs (another call of a LangGraph `ToolNode`).
 - **A bound on agents with no slot.** `max_suspended` bounds the agents of
   every group that hold no slot at once, those waiting to resume included.
   Past it, an agent that suspends keeps its slot, as with the defaults, so

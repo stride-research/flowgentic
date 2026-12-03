@@ -67,6 +67,17 @@ calls few. For thread `t` and checkpoint namespace `ns`:
 - LangGraph delta channels recover their history from a snapshot and the writes
   since that snapshot. The saver carries this information into the retained
   checkpoint before its parent expires. These checkpoints also read the parent.
+- **A campaign's name carries over.** A campaign's host names the campaign
+  in each checkpoint of its agents' threads (`CAMPAIGN_KEY` in the metadata).
+  A root checkpoint put with a plain config, as by `aupdate_state`, takes the
+  name of the checkpoint it follows, so a write over a campaign's thread
+  leaves it the campaign's; a fork (`as_node="__copy__"`), a new child of
+  the copied checkpoint's parent, takes the name of the checkpoint it
+  copies; a thread deleted and made again names none (see
+  [Campaigns](campaigns.md)). The saver remembers the name of the root
+  checkpoint it last read or put, and that checkpoint's parent, for the last
+  65,536 threads it touched, so this costs no store call after the read that
+  starts a run, an update or a fork.
 - **One process writes each thread.** The store has no atomic update, so the
   saver reads, changes and writes back the pending writes. That is safe
   because one process owns the thread, and updates in that process take a

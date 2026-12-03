@@ -9,7 +9,10 @@ A task tool that suspends submits its task, then calls LangGraph's
 the agent host awaits the task and resumes the graph. LangGraph then runs the
 tool again: the submission finds the task already there, ``interrupt`` returns,
 and the tool returns the task's result. The user's function runs once, in a
-RHAPSODY worker.
+RHAPSODY worker. Resumed in another process, from the thread a durable
+checkpointer kept (``GraphRunner``), the tool first has its runtime read back
+what the campaign kept of the task: one that ended there is not run again,
+and the tool returns its outcome without suspending.
 
 An agent tool that suspends sends its call, waits until the callee has it,
 then calls ``interrupt`` with the call's key, the callee's task id and the
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from collections.abc import Iterable
 from typing import Annotated, Any
 
@@ -47,7 +51,12 @@ from pydantic import create_model
 
 from flowgentic import _agents
 from flowgentic._agents import AgentState, ToolSetupError
-from flowgentic.langgraph.runner import PENDING_KEY, record_interrupt, saved_interrupt
+from flowgentic.langgraph.runner import (
+	PENDING_KEY,
+	recall_pending,
+	record_interrupt,
+	saved_interrupt,
+)
 from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime
 
 __all__ = ["DEADLINE_KEY", "TASK_ID_KEY", "bind_tools"]
@@ -137,10 +146,28 @@ def _task_tool(runtime: ToolRuntime, tool: TaskTool) -> BaseTool:
 	async def run(**kwargs: Any) -> str:
 		call_id = kwargs.pop(_CALL_ID)
 		agent, scope = _agent_and_scope()
+		# Resumed from a thread another process kept: what the campaign kept of
+		# the call's task, if it ended there.
+		await recall_pending(runtime, tool, agent, call_id, kwargs, scope)
 		job = runtime.submit(tool, agent, call_id, kwargs, scope=scope)
+		key = runtime.key(agent, call_id, scope)
+		# LangGraph gives a task's resume values to its interrupts by their
+		# order, as the calls of a ToolNode reach them. So a call that suspends
+		# asks for a value in each run of its task, whether its task has ended
+		# or not, which keeps the next interrupt, as a question to a human, in
+		# its place. A value can be another call's, or one the thread kept from
+		# a run in another process: a call whose task runs asks until LangGraph
+		# has none left for it, and so suspends; one whose task has ended, as
+		# one the campaign kept, needs no suspension and goes on without one.
 		if tool.suspends(agent, kwargs):
 			try:
-				interrupt({PENDING_KEY: runtime.key(agent, call_id, scope)})
+				if job.done():
+					with suppress(GraphInterrupt):
+						interrupt({PENDING_KEY: key})
+				else:
+					interrupt({PENDING_KEY: key})
+					while not job.done():
+						interrupt({PENDING_KEY: key})
 			except GraphInterrupt as exc:
 				record_interrupt(exc)  # freed when the run stops
 				raise

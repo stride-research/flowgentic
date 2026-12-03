@@ -153,6 +153,7 @@ def _from_record(record: Any, result: AgentResult) -> Any:  # noqa: ANN401
 	result.callback_error = record.callback_error
 	result.interrupts = record.interrupts
 	result.suspensions = record.suspensions
+	result.model_calls = record.model_calls
 	result.recorded = True
 	return record.output
 
@@ -205,7 +206,8 @@ class Runner(Protocol):
 	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
 	the agent's state from a suspension, maybe another process's. A host with
 	a campaign resumes such an agent, with no tasks done, and starts every
-	other; with no ``saved``, it starts them all (``LoopRunner`` has one)."""
+	other; with no ``saved``, it starts them all (``LoopRunner`` and
+	``GraphRunner`` have one)."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -267,7 +269,11 @@ class AgentResult:
 	process (``stop(leave=True)``); ``on_done`` does not receive it.
 	``recorded``: the agent had ended in an earlier process, and its
 	campaign's record gave this result; nothing ran. ``suspensions`` counts
-	those of every process, in a campaign.
+	those of every process, in a campaign. ``model_calls`` counts the model
+	requests its runner reported (``activity(MODEL_REQUEST)``, as
+	``LoopRunner`` and a fleet report each request): of this run, or, in a
+	campaign, of every run and process, as its record keeps them
+	(``AgentRecord.model_calls``).
 
 	A run that another agent called carries its lineage, from the call that
 	started it (``flowgentic.tools.Incoming``): ``caller``, the caller's run
@@ -296,6 +302,7 @@ class AgentResult:
 	callback_error: str | None = None
 	group: str | None = None
 	recorded: bool = False
+	model_calls: int = 0
 	caller: str | None = None
 	callee: str | None = None
 	conversation: str | None = None
@@ -741,6 +748,14 @@ class AgentHost:
 	async def _open_campaign(self) -> None:
 		if self.campaign is not None and not self.campaign.opened:
 			await self.campaign.open()
+		kept = getattr(getattr(self.runner, "runtime", None), "campaign", None)
+		if self.campaign is not None and kept is not None and kept is not self.campaign:
+			log.warning(
+				"the runner's ToolRuntime has a Campaign object other than the "
+				"host's: give both the same one, so that the runtime keeps tasks "
+				"under the epoch the host opened, and the agents' calls are keyed "
+				"by the campaign's tokens"
+			)
 
 	async def __aenter__(self) -> AgentHost:
 		"""``start`` the host."""
@@ -1373,6 +1388,7 @@ class AgentHost:
 		if self._leaves(s, _by_caller(s.tasks.get(asyncio.current_task()))):
 			handle.leaving = True
 		handle.durable = self.campaign is not None
+		handle.campaign = self.campaign
 		states = self.states
 		result.t_start = time.time()
 		states.enter(agent.id, AgentState.WORKING)
@@ -1392,8 +1408,11 @@ class AgentHost:
 			# Whether the campaign's record, and the runner's state, were read:
 			# an agent whose were not did not run, and its record stays.
 			read = campaign is None
+			calls = 0  # its model calls before this process, in a campaign
 			try:
 				record = None if campaign is None else await campaign.record(agent.id)
+				if record is not None:
+					calls = record.model_calls
 				if record is not None and record.ended:
 					# It ended in an earlier process: nothing runs again.
 					read = True
@@ -1408,9 +1427,10 @@ class AgentHost:
 					stalled, last = 0, None
 					while isinstance(step, Suspended):
 						result.suspensions += 1
+						result.model_calls = calls + handle.model_calls
 						if campaign is not None:
 							await self._suspended(campaign, agent, step, result)
-						done, waited = await self._wait(s, g, agent, step)
+						done, waited = await self._wait(s, g, agent, handle, step)
 						# A runner that suspends again on the same tasks, all ended,
 						# makes no progress: resumed at once each time, it would
 						# keep the event loop busy for good.
@@ -1461,6 +1481,8 @@ class AgentHost:
 					span.set_attribute(_telemetry.ERROR_TYPE, type(exc).__qualname__)
 			finally:
 				result.t_end = time.time()
+				if not result.recorded:
+					result.model_calls = calls + handle.model_calls
 				if result.status != "left":
 					handle.leaving = False  # it ended: its runner forgets it
 				if campaign is None:
@@ -1487,6 +1509,12 @@ class AgentHost:
 				if result.status != "left":
 					await self._note(
 						campaign.ended(agent, result, output), agent, ended=True
+					)
+				elif result.model_calls > calls:
+					# Not ended: its model calls in this process count all the
+					# same, toward a bound over all its runs.
+					await self._note(
+						campaign.left(agent, result.model_calls), agent, ended=True
 					)
 		finally:
 			if campaign is not None:
@@ -1520,7 +1548,7 @@ class AgentHost:
 		never waits: the step's tasks that their order has not admitted yet,
 		and that nothing else waits on, are withdrawn, as a cancelled wait
 		withdraws them."""
-		write = campaign.suspended(agent, step, result.suspensions)
+		write = campaign.suspended(agent, step, result.suspensions, result.model_calls)
 		try:
 			await self._note(write, agent, ended=False)
 		except asyncio.CancelledError:
@@ -1550,13 +1578,31 @@ class AgentHost:
 			)
 
 	async def _wait(
-		self, s: _Session, g: _Group, agent: Agent, step: Suspended
+		self,
+		s: _Session,
+		g: _Group,
+		agent: Agent,
+		handle: _agents._Agent,
+		step: Suspended,
 	) -> tuple[dict[str, Any], bool]:
 		"""Wait for the step's tasks; their results for the runner, and whether
 		any had not ended yet. With ``count_suspended=False``, and under
 		``max_suspended``, the agent gives back its slot while it waits, and
-		takes one again to resume."""
-		self.states.enter(agent.id, AgentState.TOOL_WAIT)
+		takes one again to resume.
+
+		The wait is a ``TOOL_WAIT`` activity of the agent's (``handle``), not a
+		state the host sets: a call of the step that its framework left running
+		(a ``ToolNode``'s other calls, when one suspends) may end while the
+		agent waits, and its end must leave the agent waiting."""
+		handle.open(AgentState.TOOL_WAIT)
+		try:
+			return await self._wait_for(s, g, agent, step)
+		finally:
+			handle.close(AgentState.TOOL_WAIT)
+
+	async def _wait_for(
+		self, s: _Session, g: _Group, agent: Agent, step: Suspended
+	) -> tuple[dict[str, Any], bool]:
 		_telemetry.emit_suspend(agent.id, len(step.waits))
 		futures = []
 		for _, key in step.waits:
@@ -1586,20 +1632,17 @@ class AgentHost:
 					bound,
 					agent.id,
 				)
-		try:
-			# A stopped host withdraws the tasks that their order has not
-			# admitted yet, when no other call waits for them.
-			if task is None:
+		# A stopped host withdraws the tasks that their order has not admitted
+		# yet, when no other call waits for them.
+		if task is None:
+			await _agents.wait(futures)
+		else:
+			try:
 				await _agents.wait(futures)
-			else:
-				try:
-					await _agents.wait(futures)
-				finally:
-					g.suspended -= 1
-				# Still TOOL_WAIT, as far as the accounting goes, until it resumes.
-				await self._slot(s, g, task)
-		finally:
-			self.states.enter(agent.id, AgentState.WORKING)
+			finally:
+				g.suspended -= 1
+			# Still TOOL_WAIT, as far as the accounting goes, until it resumes.
+			await self._slot(s, g, task)
 		return {rid: {"flowgentic_done": key} for rid, key in step.waits}, waited
 
 	# --- the collector -----------------------------------------------------------
