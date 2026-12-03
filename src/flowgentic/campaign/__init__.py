@@ -59,7 +59,8 @@ Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
 ``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
 ``tasks/<task key>``, ``state/``, the runner's, and the holder's:
 ``events/<command key>``, ``log/<number>``, ``inbox/<id>/<command key>`` and
-``applied``. A record is a dict of
+``applied``; ``epochs/<number>`` and ``lease``; and the watcher's ``watch``
+(``flowgentic.campaign.watch``). A record is a dict of
 plain values, so that a later version reads its fields; its input, output,
 interruptions and task values are pickled as they are, and reading them needs
 their classes, Flowgentic's ``LoopOutput`` and ``Interruption`` among them.

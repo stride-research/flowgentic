@@ -59,6 +59,18 @@ predate this changelog, so their changes are not listed here.
   campaign's writes. A token guards it; values travel pickled and the
   service never unpickles them. Nothing is encrypted: listen on a loopback
   address or a socket file, and tunnel to it.
+- **The watcher** (`flowgentic.campaign.watch`).
+  `python -m flowgentic.campaign.watch --root DIR --campaign NAME job.sbatch`
+  submits a campaign's resume job with `sbatch` when commands wait or
+  agents have not ended, no process holds the campaign and no job of it is
+  queued; `--once` looks once, for `scrontab` or cron. It applies the
+  commands waiting first, with a `Holder` that has no host, and logs
+  `resume_job`. It finds jobs that never opened the campaign
+  (`resume_job_lost`), and after three in a row submits no more until a
+  `wake` command. `examples/campaign-watch` has a resume job and a script
+  that sends commands. A holder with no host now keeps messages for the
+  next host instead of refusing them, and its `wake` names the agents the
+  next host resumes.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
   `ModelCallLimitExceeded`, now in `flowgentic._agents` and still exported

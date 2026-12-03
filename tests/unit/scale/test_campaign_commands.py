@@ -256,13 +256,31 @@ async def test_a_holder_with_no_host_applies_commands_to_the_records():
             "added": ["a"],
             "known": [],
         }
-        assert (await outcome(campaign, message)).detail["reason"] == (
-            "the campaign's runner reads no messages"
+        # Kept for the next host, which reads it.
+        assert (await outcome(campaign, message)).detail["delivery"] == (
+            "before its next model call"
         )
+        assert [m[1] for m in await campaign.messages("a")] == [message]
         assert (await outcome(campaign, cancel)).detail == {"command": cancel, "how": "recorded"}
         assert (await campaign.record("a")).status == "cancelled"
         with pytest.raises(RuntimeError, match="no host"):
             await holder.idle()
+
+
+async def test_a_holder_whose_runner_reads_no_messages_refuses_them():
+    campaign = Campaign(MemoryStore(), "screen")
+    runner = LoopRunner(ScriptedTransport(said), [], store=campaign.store)
+    del runner.inbox  # as a runner with no inbox, such as GraphRunner's
+    host = AgentHost(runner, campaign=campaign, stagger=FAST, collector=None)
+    holder = Holder(campaign, host, every=3600.0)
+    async with holder:
+        await campaign.add([Agent("a", "go")])
+        key = await campaign.send("message", actor="h", agent="a", text="hi")
+        await holder.poll()
+        entry = await outcome(campaign, key)
+        assert entry.kind == "refused"
+        assert entry.detail["reason"] == "the campaign's runner reads no messages"
+        assert await campaign.messages("a") == []
 
 
 # --- messages --------------------------------------------------------------------------

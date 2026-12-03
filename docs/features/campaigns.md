@@ -257,8 +257,8 @@ owner, limits and settings), `agents/<id>` (one record per agent),
 keeps its agents' state, and, for its holder (below), `events/<key>` (the
 commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
 messages not read for good yet) and `applied` (the command being closed);
-then `epochs/<number>` (one per process that opened it) and `lease` (the
-holder's, below).
+then `epochs/<number>` (one per process that opened it), `lease` (the
+holder's, below) and `watch` (the watcher's last job).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -344,7 +344,7 @@ in the order sent, and logs its outcome under the command's key:
 | `answer` | `agent`, `call_id`, `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. |
 | `limits` | each limit's new value | `limits_changed`: the values, and those before. Only limits with a ceiling, from 1 up to it: `max_model_calls`, `max_agents`, and `max_live_agents`, whose ceiling is the host's cap when the holder starts. |
 | `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
-| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold. |
+| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold. A holder with no host names them, for the next host: the watcher submits a job, even after jobs that failed. |
 
 A command the holder cannot apply is logged as `refused`, with its kind and
 why. An agent that has made its `max_model_calls` cannot go on: a message or
@@ -380,7 +380,8 @@ cancelled one keeps them for the run the next `message` starts.
 `stop(leave=True)`, the default and what `async with` does, makes the host's
 agents leave; `stop(leave=False)` lets them end first. A holder takes a host
 whose `LoopRunner` has no inbox of its own. Another runner's agents are sent
-no messages: a `message` to one is refused.
+no messages: a `message` to one is refused. A holder with no host keeps
+messages for the next host, which reads them.
 
 ## Holding a campaign, one process at a time
 
@@ -445,6 +446,57 @@ encrypted: listen on a loopback address or a socket file, and reach it from
 other machines through an SSH tunnel. The service fences only the writes it
 serves: a `FileStore` on the same directory may take turns with it, not
 write at the same time.
+
+## The watcher: resume jobs
+
+Between jobs nothing runs a campaign. The watcher submits the next job when
+its agents need one: when commands wait, or agents have not ended, and no
+process holds the campaign and no job of it is queued. Run it where it may
+stay, such as on a login node, or once a minute with `--once` from
+`scrontab` or cron:
+
+```bash
+python -m flowgentic.campaign.watch --root ~/campaigns --campaign screen \
+    --sbatch-args "--partition=cpu --time=02:00:00" job.sbatch
+```
+
+`--service ADDR --token-file FILE` watches a campaign on the store service
+instead. At each look the watcher reads the lease, then runs one `squeue`.
+If neither stops it, it holds the campaign for a moment, with a `Holder`
+that has no host, which applies the commands waiting to the records, keeps
+messages for the next host, and reopens agents a message or an answer calls
+for. Then it logs `resume_job`, with the job's name and the agents that
+have not ended, releases the campaign, and submits the job with `sbatch`,
+named `flowgentic-<campaign>-e<epoch>` after the epoch the job will take.
+The job inherits the watcher's environment, with `FLOWGENTIC_CAMPAIGN` and
+`FLOWGENTIC_EPOCH` added.
+
+The job is the author's: a program that holds the campaign with its host,
+resumes the agents and leaves when they are idle or its time is nearly up,
+as `examples/campaign-watch/job.py` does:
+
+```python
+campaign = Campaign(FileStore("/project/campaigns"), os.environ["FLOWGENTIC_CAMPAIGN"])
+host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campaign)
+async with Holder(campaign, host) as holder:  # leaves at the end
+    await holder.resume_agents()
+    with contextlib.suppress(TimeoutError):  # before the job's time limit
+        await asyncio.wait_for(holder.idle(), timeout=3_000)
+```
+
+With no process holding the campaign, nothing runs its agents' tasks: the
+job runs again those whose outcomes are not kept. A job killed before it
+leaves holds its lease until it lapses (`ttl`, 60 seconds by default); the
+watcher then submits the next.
+
+A job that never opens the campaign, as one whose script fails, is found at
+the next look and logged as `resume_job_lost`. After three in a row
+(`--max-failures`) the watcher submits no more, and says so at each look,
+until a `wake` command comes. Each look with nothing to do costs a read of
+the lease and an `squeue`, or, with no job queued, a listing of the
+commands and the agents' records. A look that submits a job also takes an
+epoch, and logs `campaign_opened`, `resume_job` and `campaign_left`, after
+the outcomes of the commands it applied.
 
 ## Limits
 

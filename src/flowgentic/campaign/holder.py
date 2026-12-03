@@ -22,7 +22,9 @@ applies each once, in the order sent:
   cap on live agents, and the bound on each agent's model calls over all its
   runs.
 - ``cancel``: ends an agent as ``cancelled``.
-- ``wake``: gives the host an agent, or all, that has not ended.
+- ``wake``: gives the host an agent, or all, that has not ended; with no
+  host, names them, for the job a watcher submits
+  (``flowgentic.campaign.watch``).
 
 Applying a command writes its effect, then its outcome to the log, naming
 the command, then deletes it; a holder killed between two of those finds the
@@ -433,8 +435,9 @@ class Holder:
 		agent_id = self._agent_of(command)
 		text = command.detail.get("text")
 		_check_text(text, "a message")
-		if not self._reads:
+		if not self._reads and self.host is not None:
 			raise _Refused("the campaign's runner reads no messages")
+		# With no host, the message waits for the next, which reads it.
 		c = self.campaign
 		data = await c._call("get", c.agent_key(agent_id), None)
 		if not isinstance(data, dict):
@@ -618,8 +621,8 @@ class Holder:
 			records = [record]
 		else:
 			records = await c.agents()
-		if self.host is None:
-			return "wake", {"woken": []}, None
+		if self.host is None:  # the next host's: a watcher submits its job
+			return "wake", {"woken": [r.id for r in records if not r.ended]}, None
 		woken = [r.id for r in records if not r.ended and not self.host.holds(r.id)]
 		return "wake", {"woken": woken}, lambda: self._submit(woken)
 
