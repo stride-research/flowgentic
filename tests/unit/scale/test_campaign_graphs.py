@@ -934,3 +934,21 @@ async def test_a_kill_runs_again_the_tasks_after_the_last_saved_step(tmp_path, d
     await second.session.close()
     assert report.outcomes == {"done": 1}
     assert RUNS["note"] == notes and RUNS["long_sim"] == 1
+
+
+@pytest.mark.parametrize("saver", [InMemorySaver, Undeletable])
+async def test_discard_deletes_the_thread_of_an_agent_that_starts_again(saver):
+    """An agent reopened to start again (``AgentRecord.restart``) starts on a
+    new thread: the host has the runner delete its old one. A checkpointer
+    that cannot delete threads fails it rather than start it on the old."""
+    graph = react_graph(Scripted(script=calls_then_answer()), [], saver())
+    thread = {"configurable": {"thread_id": "a"}}
+    await graph.aupdate_state(thread, {"messages": [HumanMessage("an old run")]})
+    runner = GraphRunner(graph)
+    if saver is Undeletable:
+        with pytest.raises(RuntimeError, match="cannot delete its thread"):
+            await runner.discard("a")
+        return
+    await runner.discard("a")
+    assert (await graph.aget_state(thread)).created_at is None
+    await GraphRunner(react_graph(Scripted(script=calls_then_answer()), [])).discard("a")

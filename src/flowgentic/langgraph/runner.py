@@ -391,6 +391,26 @@ class GraphRunner:
 		if saver is not None:
 			await saver.adelete_thread(thread)
 
+	async def discard(self, agent_id: str) -> None:
+		"""Delete the agent's thread from the graph's checkpointer, if it keeps
+		one, so that it starts from its input on a new thread: a host with a
+		campaign does so for an agent reopened to start again
+		(``AgentRecord.restart``). A checkpointer that cannot delete threads
+		fails the agent rather than start it on its old thread."""
+		_READ.set(None)
+		saver = self._saver()
+		if saver is None:
+			return
+		try:
+			await saver.adelete_thread(agent_id)
+		except NotImplementedError as exc:
+			raise RuntimeError(
+				f"agent {agent_id!r} starts again from its input, and the "
+				f"checkpointer ({type(saver).__name__}) cannot delete its thread: "
+				"delete the thread, or use a checkpointer that can, as "
+				"KeyValueSaver on the campaign's store"
+			) from exc
+
 	async def saved(self, agent_id: str) -> bool:
 		"""Whether the graph's checkpointer keeps the agent's thread, as from a
 		suspension in an earlier process; for a host with a campaign

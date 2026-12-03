@@ -12,31 +12,44 @@ applies each once, in the order sent:
 - ``message``: keeps a message for an agent, which reads it before its next
   model call, through its ``LoopRunner``'s inbox. An agent that has ended
   goes on with it: from its history if it finished, else from its input or
-  its last decision; one interrupted, once its escalations are decided. One
-  that finishes before it reads its messages goes on with them, if its run
-  read its inbox at all.
+  its last decision; one interrupted, once its escalations are decided, at
+  once if they are, and from its input if its record kept none. One that
+  finishes before it reads its messages goes on with them, if its run read
+  its inbox at all.
 - ``answer``: decides one of an interrupted agent's escalations. Once all are
   decided, the agent goes on from its history, each decision its call's
   result.
-- ``limits``: changes limits within the ceilings its author set: the host's
-  cap on live agents, and the bound on each agent's model calls over all its
-  runs.
+- ``limits``: changes limits within the ceilings its author set
+  (``Campaign.open(limits=...)``): any limit given a ceiling, such as the
+  host's cap on live agents (``max_live_agents``), the agents the campaign
+  may hold (``max_agents``), and the bound on each agent's model calls over
+  all its runs (``max_model_calls``).
 - ``cancel``: ends an agent as ``cancelled``.
-- ``wake``: gives the host an agent, or all, that has not ended.
+- ``wake``: gives the host an agent, or all, that has not ended, and reopens
+  an interrupted one whose escalations are all decided, as when it is
+  answered.
+
+An agent reopened by a message, an answer or a wake starts again from what
+it goes on from (``AgentRecord.restart``): the host deletes its runner's
+saved state, if any, rather than resume it.
 
 Applying a command writes its effect, then its outcome to the log, naming
-the command, then deletes it; a holder killed between two of those finds the
-command again, and applying it again changes nothing. A command it cannot
-apply is logged as ``refused``, with why. The log (``Campaign.log``) also
-says when each agent starts, resumes, ends and escalates, and when it reads
-its messages. Only the holder writes it, in order.
+the command, then deletes it. A holder killed between two of those finds the
+command again, and applying it again changes nothing, though its outcome may
+say it differently (``already``); the agents it added or reopened wait for
+``resume_agents`` or a ``wake``. A command whose store calls fail is tried
+again at the next look, and refused at its third; one whose outcome is
+logged and whose delete failed is only deleted. A command it cannot apply is
+logged as ``refused``, with why. The log (``Campaign.log``) also says when
+each agent starts, resumes, ends and escalates, and when it reads its
+messages. Only the holder writes it.
 
 The holder holds the campaign from ``start`` to ``stop``, which leaves the
 host's agents by default: they go on in the next allocation, under the next
-holder. With no host it applies commands to the records alone. It keeps a
-lease on the campaign meanwhile, so no other process opens it unless told to
-take over; a holder taken over is stale: it stops, its agents left as they
-are, and applies nothing more.
+holder. With no host it applies commands to the records alone, and keeps
+messages for the next host. It keeps a lease on the campaign meanwhile, so
+no other process opens it unless told to take over; a holder taken over is
+stale: it stops, its agents left as they are, and applies nothing more.
 """
 
 from __future__ import annotations
@@ -53,11 +66,13 @@ from flowgentic.campaign import (
 	ENDED,
 	AgentRecord,
 	Campaign,
+	CampaignHeld,
 	Command,
 	_escape,
 	_record,
 )
-from flowgentic.host import Agent, QueueFull
+from flowgentic.host import _SERVED, Agent, QueueFull
+from flowgentic.store import StaleEpoch
 
 if TYPE_CHECKING:
 	from types import TracebackType
@@ -84,6 +99,7 @@ _GOES_ON = {
 	"done": "it goes on from its history",
 	"failed": "it starts again from its input or its last decision",
 	"cancelled": "it starts again from its input or its last decision",
+	"interrupted": "it goes on from its decisions",
 }
 
 Effect = tuple[str, dict, "Callable[[], None] | None"]
@@ -97,11 +113,12 @@ class Holder:
 	"""Holds ``campaign``, with its ``host`` if given; see the module's
 	docstring.
 
-	``host``: a host whose ``campaign`` is this one, running or not; the
-	holder starts it if not. Its runner's inbox, if it has one
-	(``LoopRunner``), must be free: the holder gives it its own. Another
-	runner's agents are sent no messages. ``every``: seconds between two
-	looks for commands, each one listing of the campaign's commands.
+	``host``: a host whose ``campaign`` is this one, started or not; the
+	holder starts it if not. Not one running ``run`` or ``run_indexed``,
+	whose agents it can neither give nor cancel. Its runner's inbox, if it
+	has one (``LoopRunner``), must be free: the holder gives it its own.
+	Another runner's agents are sent no messages. ``every``: seconds between
+	two looks for commands, each one listing of the campaign's commands.
 	``ttl``: seconds of the lease it keeps on the campaign, renewed every
 	third of them: a holder killed holds it that long at most."""
 
@@ -136,6 +153,8 @@ class Holder:
 		self._held: list[str] = []  # to give the host once it can take them
 		self._full: set[str] = set()  # held, and logged as such
 		self._failures: dict[str, int] = {}  # polls each command failed in
+		self._logged: set[str] = set()  # commands logged, their deletes left
+		self._cancels: dict[str, str] = {}  # live agents cancelled, by command
 		self._tasks: set[asyncio.Future] = set()  # reopens and deletes
 		self._lock = asyncio.Lock()  # one poll at a time
 		self._watch: asyncio.Task | None = None
@@ -165,13 +184,20 @@ class Holder:
 			raise RuntimeError("another holder holds this campaign object")
 		c._listener = self
 		try:
+			host = self.host
+			session = None if host is None else host._session
+			if session is not None and session.mode != _SERVED:
+				raise ValueError(
+					"the host runs a fixed set of agents (run or run_indexed): a "
+					"holder needs one started with start(), or not running"
+				)
 			if not c.opened:
 				await c.open(ttl=self.ttl, take_over=take_over)
 			elif c.ttl is None:
 				await c.hold(self.ttl)
 			await c._keep_log()
+			c.note("campaign_opened", epoch=c.epoch, owner=c.owner)
 			self.ceilings = dict(c.limits)
-			host = self.host
 			if host is not None:
 				self.ceilings.setdefault("max_live_agents", host.max_live_agents)
 				host.max_live_agents = self._limit("max_live_agents")
@@ -180,16 +206,39 @@ class Holder:
 				self._pending.setdefault(agent_id, []).append((key, data))
 			if self._reads:
 				host.runner.inbox = self._inbox
-			c.note("campaign_opened", epoch=c.epoch, owner=c.owner)
 			if host is not None and not host.running:
 				await host.start()
-		except BaseException:
+		except BaseException as exc:
 			self._release()
 			with contextlib.suppress(Exception):
 				await c.release()
+			if isinstance(exc, StaleEpoch):
+				raise CampaignHeld(
+					f"campaign {c.name}: another process took it over as this holder "
+					"started"
+				) from exc
 			raise
 		self._open = True
-		await self.poll()
+		try:
+			await self.poll()
+		except Exception as exc:  # the store's: the next look tries again
+			log.warning(
+				"campaign %s: could not read its commands (%s: %s): tried again in "
+				"%s s",
+				c.name,
+				type(exc).__name__,
+				exc,
+				self.every,
+			)
+		if c.stale:  # taken over as it started: it holds nothing
+			with contextlib.suppress(Exception):
+				await self.stop(leave=True)
+			raise CampaignHeld(
+				f"campaign {c.name}: another process took it over as this holder "
+				"started"
+			)
+		if self._closed:  # stopped as it started
+			return
 		self._watch = asyncio.get_running_loop().create_task(
 			self._look(), name="flowgentic-holder"
 		)
@@ -206,15 +255,14 @@ class Holder:
 
 	async def _stop(self, leave: bool) -> HostReport | None:
 		self._closed = True
-		watch, self._watch = self._watch, None
-		if watch is asyncio.current_task():
-			watch = None  # stopping from its own look
+		async with self._lock:  # the command being applied, to its end
+			# Its look, read now: one ``start`` made meanwhile too.
+			watch, self._watch = self._watch, None
+			if watch is not None:
+				watch.cancel()
 		if watch is not None:
-			watch.cancel()
 			with contextlib.suppress(asyncio.CancelledError):
 				await watch
-		async with self._lock:  # the command being applied, to its end
-			pass
 		report = None
 		c = self.campaign
 		try:
@@ -224,10 +272,14 @@ class Holder:
 				await asyncio.gather(*self._tasks, return_exceptions=True)
 			c.note("campaign_left" if leave else "campaign_stopped", epoch=c.epoch)
 			await c.flush()
-			await c.release()
+			await c._flush_log()
 		finally:
 			self._open = False
 			self._release()
+			# Whatever failed: a lease left would be renewed while this
+			# process lives.
+			with contextlib.suppress(Exception):
+				await c.release()
 		return report
 
 	def _release(self) -> None:
@@ -266,7 +318,8 @@ class Holder:
 		"""Wait until the host holds no agent, and none waits in the holder:
 		each has ended, or waits for a human."""
 		self._check_host()
-		while self.host.holds() or self._held or self._tasks:
+		host = self.host
+		while self._tasks or (host.running and (host.holds() or self._held)):
 			await asyncio.sleep(0.05)
 			self._submit_held()
 
@@ -275,11 +328,10 @@ class Holder:
 	async def poll(self) -> int:
 		"""Apply the commands sent and not applied yet, in the order sent; how
 		many. A command whose store calls fail is tried again at the next
-		look, with the commands after it, and refused at its third."""
+		look, with the commands after it, and refused at its third; one whose
+		outcome is logged and whose delete failed is only deleted."""
 		if not self._open:
 			raise RuntimeError("this holder does not hold its campaign")
-		if self.campaign.stale:
-			return 0
 		async with self._lock:
 			self._submit_held()
 			applied = 0
@@ -291,6 +343,8 @@ class Holder:
 				except Exception as exc:
 					tries = self._failures.get(command.key, 0) + 1
 					self._failures[command.key] = tries
+					# Logged: refusing it would log it twice.
+					refuse = tries >= _TRIES and command.key not in self._logged
 					log.warning(
 						"campaign %s: command %s (%s) failed (%s: %s)%s",
 						self.campaign.name,
@@ -298,11 +352,12 @@ class Holder:
 						command.kind,
 						type(exc).__name__,
 						exc,
-						"; refused" if tries >= _TRIES else "; tried again later",
+						"; refused" if refuse else "; tried again later",
 					)
-					if tries < _TRIES:
+					if not refuse:
 						break
 					reason = f"{type(exc).__name__}: {exc}"
+					await self._drop(command)
 					await self._close(
 						command,
 						"refused",
@@ -328,6 +383,9 @@ class Holder:
 	async def _apply(self, command: Command) -> None:
 		"""Apply one command: its effect, then its outcome, then its delete;
 		then what it does live, such as giving the host an agent."""
+		if command.key in self._logged:  # its delete failed: the rest is done
+			await self._delete(command.key)
+			return
 		then = None
 		try:
 			kind, detail, then = await self._effect(command)
@@ -350,7 +408,34 @@ class Holder:
 		marker = {"command": command.key, "after": c._log_seq, "entry": entry}
 		await c._call("put", _marker(c), marker)
 		await self._log(entry)
-		await c._call("delete", c.command_key(command.key))
+		self._logged.add(command.key)
+		await self._delete(command.key)
+
+	async def _delete(self, key: str) -> None:
+		c = self.campaign
+		await c._call("delete", c.command_key(key))
+		self._logged.discard(key)
+
+	async def _drop(self, command: Command) -> None:
+		"""A refused message is not delivered: out of its agent's inbox, if
+		its effect put it there."""
+		agent_id = command.agent
+		if command.kind != "message" or not isinstance(agent_id, str):
+			return
+		pending = self._pending.get(agent_id)
+		if pending:
+			pending[:] = [(k, m) for k, m in pending if k != command.key]
+		c = self.campaign
+		try:
+			await c._call("delete", c.message_key(agent_id, command.key))
+		except Exception as exc:  # the store's: the next run may read it
+			log.warning(
+				"campaign %s: refused message %s stays in agent %s's inbox (%s)",
+				c.name,
+				command.key,
+				agent_id,
+				exc,
+			)
 
 	async def _recover(self) -> None:
 		"""Finish the command the holder before was closing when it ended: log
@@ -392,6 +477,8 @@ class Holder:
 			"cancel": self._cancel,
 			"wake": self._wake,
 		}.get(command.kind)
+		if command.detail.get("again"):  # the store failed to read it
+			raise RuntimeError(f"cannot read the command: {command.detail['error']}")
 		if handler is None:
 			reason = command.detail.get("error") or f"no command {command.kind!r}"
 			raise _Refused(f"cannot read the command: {reason}")
@@ -433,8 +520,8 @@ class Holder:
 		agent_id = self._agent_of(command)
 		text = command.detail.get("text")
 		_check_text(text, "a message")
-		if not self._reads:
-			raise _Refused("the campaign's runner reads no messages")
+		if not self._reads and self.host is not None:
+			raise _Refused("the host's runner reads no messages: it has no inbox")
 		c = self.campaign
 		data = await c._call("get", c.agent_key(agent_id), None)
 		if not isinstance(data, dict):
@@ -445,7 +532,7 @@ class Holder:
 		# A reopen this command wrote before its holder was killed.
 		again = data is not None and data.get("command") == command.key
 		goes_on = None
-		if record is not None and record.ended and record.status != "interrupted":
+		if record is not None and record.ended:
 			goes_on = self._goes_on(record)
 		# The message first: a holder killed before the reopen applies the
 		# command again, and finds it there.
@@ -458,13 +545,13 @@ class Holder:
 		if again and record.status == "queued":
 			detail.update(delivery="it goes on with it", reopened=True)
 			return "message", detail, self._then_submit(agent_id)
-		if record is not None and record.status == "interrupted":
-			detail["delivery"] = "once its escalations are decided"
+		if record is not None and record.ended and goes_on is None:
+			detail["delivery"] = _waits(record)
 			return "message", detail, None
 		if goes_on is not None:
-			change = _reopening(command.key, goes_on, record.updated)
+			change = _reopening(command.key, goes_on[0], record.updated)
 			if await c._update(agent_id, change, "reopened") is not None:
-				detail.update(delivery=_GOES_ON[record.status], reopened=True)
+				detail.update(delivery=goes_on[1], reopened=True)
 				return "message", detail, self._then_submit(agent_id)
 		detail["delivery"] = "before its next model call"
 		return "message", detail, None
@@ -531,10 +618,7 @@ class Holder:
 					f"(max_model_calls={bound}): it cannot go on"
 				)
 				return new
-			history = _answered(
-				list(asking[call_id][1].messages),
-				{k: _result(v) for k, v in decisions.items() if k in asking},
-			)
+			history = _decided(asking, decisions)
 			out["reopened"] = True
 			return _reopening(command.key, history)(new)
 
@@ -585,7 +669,8 @@ class Holder:
 		if agent_id in self._held:
 			self._held.remove(agent_id)
 		if self.host is not None and self.host.cancel(agent_id):
-			return "cancel", {"how": "live"}, None  # the host records its end
+			self._cancels[agent_id] = command.key  # for its end, which it records
+			return "cancel", {"how": "live"}, None
 		how = "recorded"
 
 		def change(old: dict | None) -> dict | None:
@@ -618,10 +703,36 @@ class Holder:
 			records = [record]
 		else:
 			records = await c.agents()
-		if self.host is None:
-			return "wake", {"woken": []}, None
-		woken = [r.id for r in records if not r.ended and not self.host.holds(r.id)]
-		return "wake", {"woken": woken}, lambda: self._submit(woken)
+		reopened = []
+		for r in records:
+			if r.status != "interrupted":
+				continue
+			try:
+				goes_on = self._goes_on(r)
+			except _Refused:
+				if command.agent is not None:
+					raise
+				continue  # at its bound: the others go on
+			if goes_on is None:
+				continue  # it waits for an answer
+			change = _reopening(command.key, goes_on[0], r.updated)
+			if await c._update(r.id, change, "reopened") is not None:
+				reopened.append(r.id)
+		host = self.host
+		woken = [
+			r.id
+			for r in records
+			if (not r.ended or r.id in reopened)
+			and (host is None or not host.holds(r.id))
+		]
+		if host is None:  # nothing runs them here: the next host does
+			detail: dict[str, Any] = {"woken": [], "waiting": woken}
+		else:
+			detail = {"woken": woken}
+		if reopened:
+			detail["reopened"] = reopened
+		then = None if host is None else (lambda: self._submit(woken))
+		return "wake", detail, then
 
 	# --- agents through the host ------------------------------------------
 
@@ -698,6 +809,10 @@ class Holder:
 
 	def _started(self, agent_id: str, resumed: bool) -> None:
 		self._asked.discard(agent_id)
+		# Read by a run whose end was not written: this run reads them again.
+		left = self._reading.pop(agent_id, None)
+		if left:
+			self._pending[agent_id] = left + self._pending.get(agent_id, [])
 		kind = "agent_resumed" if resumed else "agent_started"
 		self.campaign.note(kind, agent=agent_id)
 
@@ -738,7 +853,7 @@ class Holder:
 		on from its history with them."""
 		record = _record(agent_id, data)
 		try:
-			history = self._goes_on(record)
+			history, _ = self._goes_on(record)
 		except _Refused as exc:
 			self.campaign.note(
 				"messages_unread",
@@ -767,10 +882,13 @@ class Holder:
 		}
 		if record.error or record.callback_error:
 			detail["error"] = record.error or record.callback_error
-		if record.status == "cancelled" and data.get("command"):
-			detail["cancelled_by"] = data["command"]
+		by = self._cancels.pop(agent_id, None)
+		by = data.get("command") or by
+		if record.status == "cancelled" and by:
+			detail["cancelled_by"] = by
 		c.note("agent_ended", agent=agent_id, **detail)
-		for esc, stop in record.escalations():
+		escalations = record.escalations()
+		for esc, stop in escalations:
 			call = stop.tool_call
 			c.note(
 				"escalation",
@@ -780,6 +898,15 @@ class Holder:
 				tool=(call.get("function") or {}).get("name", ""),
 				request=_bounded(getattr(stop, "value", None)),
 			)
+		asked = {id(stop) for _, stop in escalations}
+		for stop in record.interrupts:
+			if id(stop) not in asked:  # a graph's: no command answers it
+				c.note(
+					"escalation",
+					agent=agent_id,
+					escalation=None,
+					request=_bounded(getattr(stop, "value", stop)),
+				)
 
 	def _inbox(self, agent_id: str) -> list[str]:
 		"""The runner's inbox, asked before each model call: the agent's
@@ -808,26 +935,41 @@ class Holder:
 			return ceiling
 		return setting if ceiling is None else min(setting, ceiling)
 
-	def _goes_on(self, record: AgentRecord) -> Any:  # noqa: ANN401
-		"""What an agent that ended goes on from: its history, if it finished;
-		else its input, which is its last decision's history once it has one.
+	def _goes_on(self, record: AgentRecord) -> tuple[Any, str] | None:
+		"""What an agent that ended goes on from, and how, said: its history,
+		if it finished; if interrupted, its history with its decisions, once
+		all its escalations are decided, or its input if its record kept no
+		interrupt; else its input, which is its last decision's history once
+		it has one. ``None`` for an interrupted agent that waits: for an
+		answer, or for its runner, whose interrupts no command answers.
 		``_Refused`` at its bound, or with nothing to go on from."""
+		asking: dict[str, tuple[str, Any]] = {}
+		if record.status == "interrupted":
+			asking = {s.tool_call["id"]: (e, s) for e, s in record.escalations()}
+			if len(asking) < len(record.interrupts):
+				return None
+			if any(k not in record.decisions for k in asking):
+				return None
 		bound = self._limit("max_model_calls")
 		if bound is not None and record.model_calls >= bound:
 			raise _Refused(
 				f"agent {record.id} has made {record.model_calls} model calls, its "
 				f"bound (max_model_calls={bound}): it cannot go on"
 			)
+		if asking:
+			return _decided(asking, record.decisions), _GOES_ON["interrupted"]
 		if record.status == "done":
 			history = getattr(record.output, "messages", None)
 			if not isinstance(history, list):
 				raise _Refused(
 					f"agent {record.id} finished with no history to go on from"
 				)
-			return history
+			return history, _GOES_ON["done"]
 		if record.input is None:
 			raise _Refused(f"agent {record.id} has no input to start again from")
-		return record.input
+		if record.status == "interrupted":  # no interrupt kept to answer
+			return record.input, "it starts again from its input"
+		return record.input, _GOES_ON[record.status]
 
 	@staticmethod
 	def _agent_of(command: Command) -> str:
@@ -847,9 +989,10 @@ def _reopening(
 	goes_on: Any,  # noqa: ANN401  # what the agent's runner starts from
 	updated: float | None = None,
 ) -> Callable[[dict | None], dict | None]:
-	"""A change that reopens an agent that ended: ``queued`` again, from
-	``goes_on``, its model calls, suspensions and decisions kept. Nothing if
-	it has not ended, or, given ``updated``, if its record changed since."""
+	"""A change that reopens an agent that ended: ``queued`` again, to start
+	again from ``goes_on`` (``restart``), its model calls, suspensions and
+	decisions kept. Nothing if it has not ended, or, given ``updated``, if
+	its record changed since."""
 
 	def change(old: dict | None) -> dict | None:
 		if old is None or old.get("status") not in ENDED:
@@ -867,9 +1010,30 @@ def _reopening(
 			"interrupts": [],
 			"reopened": int(old.get("reopened") or 0) + 1,
 			"command": command,
+			"restart": True,
 		}
 
 	return change
+
+
+def _waits(record: AgentRecord) -> str:
+	"""When an interrupted agent that waits reads a message."""
+	if len(record.escalations()) < len(record.interrupts):
+		return "once its runner's interrupts are resumed: no command answers them"
+	return "once its escalations are decided"
+
+
+def _decided(
+	asking: Mapping[str, tuple[str, Any]], decisions: Mapping[str, Mapping[str, Any]]
+) -> list[dict]:
+	"""The history an interrupted agent goes on from once its escalations,
+	``asking`` by call id, are all decided: its last reply's, with each
+	decision its call's result."""
+	stop = next(iter(asking.values()))[1]
+	return _answered(
+		list(stop.messages),
+		{k: _result(v) for k, v in decisions.items() if k in asking},
+	)
 
 
 def _result(decision: Mapping[str, Any]) -> str:

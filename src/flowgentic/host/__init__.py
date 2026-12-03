@@ -206,8 +206,10 @@ class Runner(Protocol):
 	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
 	the agent's state from a suspension, maybe another process's. A host with
 	a campaign resumes such an agent, with no tasks done, and starts every
-	other; with no ``saved``, it starts them all (``LoopRunner`` and
-	``GraphRunner`` have one)."""
+	other; with no ``saved``, it starts them all. And ``async
+	discard(agent_id)``: delete that state, for an agent reopened to start
+	again (``AgentRecord.restart``). ``LoopRunner`` and ``GraphRunner`` have
+	both."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -874,7 +876,8 @@ class AgentHost:
 	def holds(self, agent_id: str | None = None) -> bool:
 		"""Whether the host holds the agent of ``agent_id``, live or waiting for
 		a slot, its future not yet resolved; with no id, whether it holds
-		any."""
+		any. Submitted agents only: not those of ``run`` and
+		``run_indexed``."""
 		s = self._session
 		if s is None:
 			return False
@@ -1568,14 +1571,22 @@ class AgentHost:
 		"""The agent as it runs, and whether to resume it: in a campaign, from
 		the state its runner saved at its last suspension, in this process or
 		an earlier one (``saved``). The runner's state decides, not the record,
-		which may lag it: a process can end between the two writes. An agent
-		submitted with no input takes its recorded one."""
+		which may lag it: a process can end between the two writes. But an
+		agent whose record was reopened to start again (``restart``, by a
+		message, an answer or a wake) starts from its input, and its runner's
+		state, if any, is deleted (``discard``). An agent submitted with no
+		input takes its recorded one."""
 		if self.campaign is None:
 			return agent, False
 		if record is not None:
 			result.suspensions = record.suspensions
 			if agent.input is None and record.input is not None:
 				agent = Agent(agent.id, record.input, agent.config)
+			if record.restart:
+				discard = getattr(self.runner, "discard", None)
+				if discard is not None:
+					await discard(agent.id)
+				return agent, False
 		saved = getattr(self.runner, "saved", None)
 		return agent, saved is not None and bool(await saved(agent.id))
 

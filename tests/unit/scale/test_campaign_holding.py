@@ -5,8 +5,16 @@ are refused, by a store that fences them at once, or by itself on a
 FileStore. The service store serves a FileStore to many jobs, and fences."""
 
 import asyncio
+import contextlib
+import errno
+import json
+import logging
+import os
+import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -17,6 +25,7 @@ from flowgentic.campaign import Campaign, CampaignHeld, Holder
 from flowgentic.host import AgentHost
 from flowgentic.loop import LoopRunner
 from flowgentic.store import FileStore, MemoryStore, StaleEpoch, epoch_key
+from flowgentic.store import service as service_module
 from flowgentic.store.service import ServiceStore, StoreService
 
 # --- helpers ---------------------------------------------------------------------------
@@ -58,8 +67,14 @@ async def until(condition, seconds=10.0):
 # --- creating a key once ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["memory", "file"])
-def test_of_the_threads_that_create_a_key_one_does(tmp_path, kind):
+@pytest.mark.parametrize("kind", ["memory", "file", "file with no hard links"])
+def test_of_the_threads_that_create_a_key_one_does(tmp_path, kind, monkeypatch):
+    if kind == "file with no hard links":
+
+        def link(src, dst):
+            raise OSError(errno.EPERM, "no hard links here")
+
+        monkeypatch.setattr(os, "link", link)
     store = MemoryStore() if kind == "memory" else FileStore(tmp_path, fsync=False)
     made = []
     start = threading.Barrier(8)
@@ -75,7 +90,46 @@ def test_of_the_threads_that_create_a_key_one_does(tmp_path, kind):
         t.join()
     winners = [i for i, ok in made if ok]
     assert len(winners) == 1 and store.get("claim") == winners[0]
-    assert store.keys("") == ["claim"]  # no file of a create left behind
+    assert store.keys("") == ["claim"]
+    # No file of a create left behind, the hidden ones included.
+    assert [p.name for p in tmp_path.rglob(".*")] == []
+
+
+def test_a_create_with_no_hard_links_whose_write_fails_claims_nothing(
+    tmp_path, monkeypatch
+):
+    def link(src, dst):
+        raise OSError(errno.EPERM, "no hard links here")
+
+    synced = []
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        synced.append(fd)
+        if len(synced) == 2:  # the key's own file, after the temporary one
+            raise OSError(errno.EIO, "the disk failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(os, "fsync", fsync)
+    store = FileStore(tmp_path, fsync=True)
+    with pytest.raises(OSError, match="the disk failed"):
+        store.create("claim", 1)
+    assert not store.contains("claim")
+    assert [p.name for p in tmp_path.rglob(".*")] == []
+    assert store.create("claim", 2) and store.get("claim") == 2
+
+
+def test_a_filestore_create_reraises_errors_other_than_no_links(tmp_path, monkeypatch):
+    def link(src, dst):
+        raise OSError(errno.ENOSPC, "no space left")
+
+    monkeypatch.setattr(os, "link", link)
+    store = FileStore(tmp_path, fsync=False)
+    with pytest.raises(OSError, match="no space"):
+        store.create("claim", 1)
+    assert not store.contains("claim")
+    assert [p.name for p in tmp_path.rglob(".*")] == []
 
 
 # --- epochs and leases -----------------------------------------------------------------
@@ -88,6 +142,59 @@ async def test_processes_that_open_a_campaign_at_once_claim_one_epoch_each(tmp_p
     assert FileStore(tmp_path).keys("campaign/screen/epochs/") == [
         epoch_key("campaign/screen/", n) for n in range(1, 6)
     ]
+
+
+async def test_of_two_opens_at_once_the_older_claim_gives_way_before_it_writes():
+    store = MemoryStore()
+    first = Campaign(store, "screen")
+    second = Campaign(store, "screen")
+    claim = first._claim
+
+    async def claimed_then_another_opens(epoch):
+        n = await claim(epoch)
+        await second.open(ttl=60.0)
+        return n
+
+    first._claim = claimed_then_another_opens
+    with pytest.raises(CampaignHeld, match="another process claimed epoch 2"):
+        await first.open(ttl=60.0)
+    meta = store.get("campaign/screen/meta")
+    assert (meta["epoch"], meta["owner"]) == (2, second.owner)
+    assert (await second.lease())["epoch"] == 2
+    await second.release()
+
+
+async def test_an_open_whose_meta_write_is_refused_raises_campaign_held():
+    store = MemoryStore()
+    first = Campaign(store, "screen")
+    second = Campaign(store, "screen")
+    call = first._call
+
+    async def claimed_meanwhile(name, *args, **kwargs):
+        if name == "put" and args[0].endswith("/meta") and not second.opened:
+            await second.open()  # after the first's check, before its meta
+        return await call(name, *args, **kwargs)
+
+    first._call = claimed_meanwhile
+    with pytest.raises(CampaignHeld, match="claimed an epoch after 1"):
+        await first.open()
+    assert first.stale
+    assert store.get("campaign/screen/meta")["epoch"] == 2
+
+
+async def test_a_process_opens_its_campaign_again_while_it_holds_it(tmp_path):
+    campaign = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    assert await campaign.open(ttl=60.0) == 1
+    assert await campaign.open() == 2  # its own lease is no other's
+    assert (await campaign.lease())["epoch"] == 2
+    await campaign.release()
+
+
+async def test_a_campaign_with_many_claims_past_its_meta_opens():
+    store = MemoryStore()
+    for n in range(1, 1_101):  # as after a meta restored from a backup
+        store.create(epoch_key("campaign/screen/", n), {})
+    assert await Campaign(store, "screen").open() == 1_101
 
 
 async def test_a_holder_keeps_its_lease_and_another_opens_once_it_ends(tmp_path):
@@ -118,6 +225,9 @@ async def test_a_campaign_taken_over_on_a_filestore_stops_writing_at_its_next_re
 ):
     first = Campaign(FileStore(tmp_path, fsync=False), "screen")
     await first.open(ttl=0.3)
+    await first._keep_log()  # as its holder does
+    assert first.note("before") is not None
+    await first._flush_log()
     second = Campaign(FileStore(tmp_path, fsync=False), "screen")
     assert await second.open(take_over=True, ttl=60.0) == 2
     assert not first.stale  # it has not looked yet
@@ -130,6 +240,111 @@ async def test_a_campaign_taken_over_on_a_filestore_stops_writing_at_its_next_re
     await first.release()  # not its lease: it stays
     assert (await second.lease())["epoch"] == 2
     await second.release()
+
+
+async def test_a_campaign_whose_next_epoch_is_claimed_is_stale_at_its_next_renewal(
+    tmp_path,
+):
+    first = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await first.open(ttl=0.3)
+    second = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await second.open(take_over=True)  # no lease of its own: only its claim
+    assert await second.lease() is not None  # the first's, still live
+    await until(lambda: first.stale, seconds=2)
+
+
+async def test_a_release_ends_no_lease_but_its_own(tmp_path):
+    first = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await first.open(ttl=60.0)
+    second = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await second.open(take_over=True, ttl=60.0)
+    assert not first.stale  # it renews in 20 s: it does not know yet
+    await first.release()
+    assert (await second.lease())["epoch"] == 2
+    await second.release()
+    assert await second.lease() is None
+
+
+async def test_a_stale_process_releases_without_writing():
+    store = MemoryStore()
+    first = Campaign(store, "screen")
+    await first.open(ttl=60.0)
+    second = Campaign(store, "screen")
+    await second.open(take_over=True)  # its claim; the first's lease stays
+    with pytest.raises(StaleEpoch):
+        await first._call("put", first.agent_key("a"), {"status": "queued"})
+    assert first.stale
+    await first.release()  # the store would refuse its delete
+    assert (await second.lease())["epoch"] == 1  # lapses in its time
+
+
+async def test_hold_refuses_a_newer_lease_and_makes_the_process_stale(tmp_path):
+    first = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await first.open()  # as a host with no holder
+    second = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await second.open(take_over=True, ttl=60.0)
+    with pytest.raises(CampaignHeld, match="held by epoch 2"):
+        await first.hold(60.0)
+    assert first.stale and first.ttl is None
+    await second.release()
+    third = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await third.open()
+    await Campaign(FileStore(tmp_path, fsync=False), "screen").open()  # no lease
+    with pytest.raises(CampaignHeld, match="an epoch newer than 3 is claimed"):
+        await third.hold(60.0)
+    assert third.stale and third.ttl is None
+
+
+async def test_a_lease_renewed_late_is_not_left_after_a_release(tmp_path):
+    class Slow(FileStore):
+        slow = False
+
+        def put(self, key, value):
+            if self.slow and key.endswith("/lease"):
+                time.sleep(0.3)
+            super().put(key, value)
+
+    store = Slow(tmp_path, fsync=False)
+    first = Campaign(store, "screen")
+    await first.open(ttl=0.6)
+    store.slow = True
+    await asyncio.sleep(0.3)  # a renewal on its way
+    await first.release()
+    await asyncio.sleep(0.4)
+    assert await first.lease() is None
+    assert await Campaign(FileStore(tmp_path, fsync=False), "screen").open() == 2
+
+
+async def test_a_process_that_cannot_renew_its_lease_for_its_ttl_is_stale(tmp_path):
+    class Failing(FileStore):
+        fail = False
+
+        def put(self, key, value):
+            if self.fail and key.endswith("/lease"):
+                raise OSError(errno.EIO, "the disk failed")
+            super().put(key, value)
+
+    store = Failing(tmp_path, fsync=False)
+    first = Campaign(store, "screen")
+    await first.open(ttl=0.3)
+    store.fail = True
+    await until(lambda: first.stale, seconds=2)
+
+
+async def test_a_stale_log_entry_is_not_tried_again(caplog):
+    store = MemoryStore()
+    first = Campaign(store, "screen")
+    await first.open()
+    await first._keep_log()
+    await Campaign(store, "screen").open(take_over=True)
+    start = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="flowgentic.campaign"):
+        await first.note("late")
+        assert time.monotonic() - start < 0.1
+        await first._flush_log()
+    assert first.stale
+    assert "lost log entry" not in caplog.text
+    assert await first.log(0) == []
 
 
 async def test_a_store_that_fences_refuses_a_stale_process_at_once():
@@ -145,7 +360,19 @@ async def test_a_store_that_fences_refuses_a_stale_process_at_once():
     with pytest.raises(StaleEpoch):
         first.store.put("state", 1)
     assert store.get("campaign/screen/state/state", None) is None
+    # The store refuses, as it refuses a put, whatever the process knows.
+    view = store.fenced("campaign/screen/", 1)
+    store.put("campaign/screen/y", 1)
+    with pytest.raises(StaleEpoch):
+        view.delete("campaign/screen/y")
+    assert store.contains("campaign/screen/y")
+    with pytest.raises(StaleEpoch):
+        view.create("campaign/screen/x", 1)
+    assert not store.contains("campaign/screen/x")
     await second._call("put", second.agent_key("a"), {"status": "queued"})
+    # A command is input, not its epoch's state: a stale process sends it.
+    key = await first.send("wake", actor="h")
+    assert [c.key for c in await second.commands()] == [key]
 
 
 async def test_a_holder_taken_over_stops_and_leaves_its_agents():
@@ -172,6 +399,140 @@ async def test_a_holder_taken_over_stops_and_leaves_its_agents():
     await second.idle()
     assert (await second.campaign.record("a")).status == "done"
     await second.stop()
+
+
+@pytest.mark.parametrize("kind", ["memory", "file"])
+async def test_of_two_holders_started_at_once_one_runs(tmp_path, kind):
+    for round in range(4):  # interleavings differ
+        if kind == "memory":
+            shared = MemoryStore()
+            stores = [shared, shared]
+        else:
+            stores = [FileStore(tmp_path / str(round), fsync=False) for _ in range(2)]
+        holders = [holder_for(store, ttl=0.3) for store in stores]
+        results = await asyncio.gather(
+            *(h.start() for h in holders), return_exceptions=True
+        )
+        assert all(r is None or isinstance(r, CampaignHeld) for r in results), results
+        # The older finds out at its next write or renewal, if not as it opened.
+        await until(lambda: sum(h.running for h in holders) == 1, seconds=2)
+        (winner,) = [h for h in holders if h.running]
+        assert not winner.campaign.stale
+        for h in holders:
+            assert not h.host.running or h is winner
+        await winner.campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await winner.poll()
+        await winner.idle()
+        assert (await winner.campaign.record("a")).model_calls == 1
+        await winner.stop()
+
+
+async def test_a_holder_taken_over_as_it_starts_raises_and_leaves_nothing_running(
+    caplog,
+):
+    store = MemoryStore()
+    await Campaign(store, "screen").send("wake", actor="h")  # its first poll writes
+    first = holder_for(store)
+    first.every = 0.05  # a look leaked would poll, and warn, at once
+    poll = first.poll
+
+    async def taken_over_meanwhile():
+        await Campaign(store, "screen").open(take_over=True)
+        return await poll()
+
+    first.poll = taken_over_meanwhile
+    with pytest.raises(CampaignHeld, match="took it over as this holder started"):
+        await first.start()
+    assert not first.running and not first.host.running
+    with caplog.at_level(logging.WARNING, logger="flowgentic.campaign"):
+        await asyncio.sleep(0.2)
+    assert "could not read its commands" not in caplog.text
+
+
+async def test_a_holder_whose_write_is_refused_as_it_starts_raises_campaign_held():
+    store = MemoryStore()
+    holder = holder_for(store)
+    campaign = holder.campaign
+
+    async def taken_over_then_writes():  # as its recovery of a command would
+        await Campaign(store, "screen").open(take_over=True)
+        await campaign._call("put", campaign.agent_key("a"), {"status": "queued"})
+
+    holder._recover = taken_over_then_writes
+    with pytest.raises(CampaignHeld, match="took it over as this holder started"):
+        await holder.start()
+    assert not holder.running and not holder.host.running
+
+
+async def test_a_holder_whose_start_fails_ends_its_lease():
+    store = MemoryStore()
+    first = holder_for(store)
+
+    async def fails():
+        raise RuntimeError("no host today")
+
+    first.host.start = fails
+    with pytest.raises(RuntimeError, match="no host today"):
+        await first.start()
+    assert await first.campaign.lease() is None
+    second = holder_for(store)
+    await second.start()
+    await second.stop()
+
+
+async def test_a_holder_whose_host_stop_fails_ends_its_lease():
+    store = MemoryStore()
+    first = holder_for(store, ttl=0.3)
+    await first.start()
+    stop = first.host.stop
+
+    async def fails(**kwargs):
+        await stop(**kwargs)
+        raise RuntimeError("the host failed to stop")
+
+    first.host.stop = fails
+    with pytest.raises(RuntimeError, match="failed to stop"):
+        await first.stop()
+    assert await first.campaign.lease() is None
+    await asyncio.sleep(0.4)  # longer than its ttl: no renewal came back
+    assert await first.campaign.lease() is None
+
+
+async def test_a_holder_of_a_campaign_already_open_keeps_a_lease():
+    store = MemoryStore()
+    holder = holder_for(store)
+    await holder.campaign.open()  # as a host with no holder did
+    async with holder:
+        assert (await holder.campaign.lease())["epoch"] == holder.campaign.epoch
+        with pytest.raises(CampaignHeld):
+            await Campaign(store, "screen").open()
+    assert await holder.campaign.lease() is None
+
+
+async def test_a_holder_on_a_filestore_taken_over_stops_at_its_next_renewal(tmp_path):
+    first = holder_for(FileStore(tmp_path, fsync=False), ttl=0.3)
+    await first.start()
+    second = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await second.open(take_over=True, ttl=60.0)
+    await until(lambda: not first.running, seconds=2)
+    assert first.campaign.stale and not first.host.running
+    assert (await second.lease())["epoch"] == 2
+    await second.release()
+
+
+async def test_leaving_the_async_with_waits_for_a_stop_on_its_way():
+    class SlowDelete(MemoryStore):
+        def delete(self, key, fence=None):
+            if key.endswith("/lease"):
+                time.sleep(0.3)
+            super().delete(key, fence)
+
+    holder = holder_for(SlowDelete())
+    async with holder:
+        stopping = asyncio.ensure_future(holder.stop())
+        await until(lambda: not holder.running)  # its lease is ending
+    assert await holder.campaign.lease() is None
+    await stopping
 
 
 # --- the store service -----------------------------------------------------------------
@@ -224,6 +585,130 @@ async def test_a_holder_on_the_service_store_applies_commands(service):
         assert record.status == "done"
         assert record.output.messages[-1]["content"] == "fold"
     assert [e.kind for e in await sender.log(0, 100)][-1] == "campaign_left"
+
+
+async def test_the_service_stops_with_clients_connected(tmp_path):
+    server = StoreService(FileStore(tmp_path, fsync=False), "127.0.0.1:0", "s3cret")
+    await server.start()
+    task = asyncio.ensure_future(server.serve_forever())
+    stores = [ServiceStore(server.address, token="s3cret") for _ in range(3)]
+    for store in stores:  # each keeps its connection open
+        await asyncio.to_thread(store.put, "k", 1)
+    host, port = server.address.rsplit(":", 1)
+
+    def connected():  # a client with its token sent, as a job's
+        sock = socket.create_connection((host, int(port)), timeout=2)
+        body = json.dumps({"token": "s3cret"}).encode()
+        sock.sendall(struct.pack(">I", len(body)) + body)
+        (size,) = struct.unpack(">I", sock.recv(4))
+        assert json.loads(sock.recv(size)) == {"ok": True}
+        return sock
+
+    raw = await asyncio.to_thread(connected)
+    start = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert time.monotonic() - start < 2
+    assert await asyncio.to_thread(raw.recv, 1) == b""  # closed by the service
+    raw.close()
+    for store in stores:
+        store.close()
+
+
+async def test_the_service_fences_epochs_claimed_before_it_started(tmp_path):
+    first = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await first.open()
+    second = Campaign(FileStore(tmp_path, fsync=False), "screen")
+    await second.open(take_over=True)
+    server = StoreService(FileStore(tmp_path, fsync=False), "127.0.0.1:0", "s3cret")
+    await server.start()
+    try:
+        store = ServiceStore(server.address, token="s3cret")
+        with pytest.raises(StaleEpoch, match="epoch 2 holds it"):
+            await asyncio.to_thread(
+                store.fenced("campaign/screen/", 1).put, "campaign/screen/x", 1
+            )
+        await asyncio.to_thread(
+            store.fenced("campaign/screen/", 2).put, "campaign/screen/x", 2
+        )
+        store.close()
+    finally:
+        await server.stop()
+
+
+async def test_a_service_call_whose_connection_broke_is_made_again(service):
+    address, token = service
+    store = ServiceStore(address, token=token)
+
+    def broken_then_called():
+        store.put("k", 1)
+        store._local.sock[1].shutdown(socket.SHUT_RDWR)  # as a service restarted
+        return store.get("k")
+
+    assert await asyncio.to_thread(broken_then_called) == 1
+    store.close()
+
+
+async def test_a_value_too_large_for_a_frame_is_a_value_error(service, monkeypatch):
+    address, token = service
+    store = ServiceStore(address, token=token)
+    monkeypatch.setattr(service_module, "_MAX_FRAME", 1_000)
+    with pytest.raises(ValueError, match="a frame of"):
+        await asyncio.to_thread(store.put, "k", "x" * 2_000)
+    monkeypatch.setattr(service_module, "_MAX_FRAME", 1 << 30)
+    await asyncio.to_thread(store.put, "k", "small")
+    store.close()
+
+
+@pytest.mark.parametrize("layer", ["both", "the umask alone", "the chmod alone"])
+async def test_the_service_on_a_socket_file_is_its_users_alone(
+    tmp_path, monkeypatch, layer
+):
+    if layer == "the umask alone":
+        monkeypatch.setattr(os, "chmod", lambda path, mode: None)
+    elif layer == "the chmod alone":
+        monkeypatch.setattr(os, "umask", lambda mask: 0o022)  # left as most have it
+    folder = tempfile.mkdtemp(prefix="fg")  # a short path: sockets allow ~100 bytes
+    path = os.path.join(folder, "store.sock")
+    try:
+        server = StoreService(FileStore(tmp_path, fsync=False), path, "s3cret")
+        await server.start()
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        store = ServiceStore(path, token="s3cret")
+        await asyncio.to_thread(store.put, "k", 1)
+        assert FileStore(tmp_path).get("k") == 1
+        store.close()
+        await server.stop()
+        assert not os.path.exists(path)
+        with open(path, "w") as f:  # no socket: never removed
+            f.write("mine")
+        with pytest.raises(FileExistsError):
+            await StoreService(FileStore(tmp_path), path, "s3cret").start()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        os.rmdir(folder)
+
+
+async def test_the_service_drops_a_client_that_sends_no_token_in_time(
+    service, monkeypatch
+):
+    address, _ = service
+    host, port = address.rsplit(":", 1)
+
+    def drops(hello):
+        with socket.create_connection((host, int(port)), timeout=5) as sock:
+            if hello is not None:
+                sock.sendall(hello)
+            return sock.recv(1)
+
+    # A hello larger than a token is never read.
+    assert await asyncio.to_thread(drops, struct.pack(">I", 1 << 20)) == b""
+    monkeypatch.setattr(service_module, "_HELLO_WAIT", 0.2)
+    start = time.monotonic()
+    assert await asyncio.to_thread(drops, None) == b""  # no hello
+    assert time.monotonic() - start < 3
 
 
 def test_the_service_runs_from_the_command_line(tmp_path):

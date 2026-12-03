@@ -613,6 +613,15 @@ class LoopRunner:
 			replay=replay,
 		)
 
+	async def discard(self, agent_id: str) -> None:
+		"""Delete the agent's saved state, if the store holds one, so that it
+		starts from its input: a host with a campaign does so for an agent
+		reopened to start again (``AgentRecord.restart``)."""
+		_READ.set(None)
+		await self._settled(agent_id)
+		await self._stored("delete", self.key(agent_id))
+		self.store_deletes += 1
+
 	async def saved(self, agent_id: str) -> bool:
 		"""Whether the store holds the agent's state, saved at its last
 		suspension, by this runner or by another on the same store: a host

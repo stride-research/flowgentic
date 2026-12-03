@@ -38,7 +38,7 @@ from _basics import (
     until,
 )
 
-from flowgentic.campaign import AgentRecord, Campaign
+from flowgentic.campaign import AgentRecord, Campaign, Holder
 from flowgentic.host import Agent, AgentHost, AgentResult, AgentState, Finished, Stagger, Suspended
 from flowgentic.loop import Interrupt, Interruption, LoopOutput, LoopRunner
 from flowgentic.store import MISSING, FileStore, MemoryStore
@@ -2301,3 +2301,35 @@ async def test_recall_turn_takes_identical_kept_tasks_in_the_order_they_ended():
     assert await runtime.recall_turn("a", "t.11-1", calls, kept) == 3
     got = [runtime._ended[ToolRuntime.key("a", f"n{i}", "t.11-1")]["from"] for i in range(3)]
     assert got == ["9/z", "9/a", "10/b"]
+
+
+async def test_an_agent_reopened_after_a_recorded_cancel_starts_again_from_its_input(tmp_path):
+    store = FileStore(tmp_path, fsync=False)
+    tool = task_tool(long_sim, suspend=True)
+    SLOW["on"] = True
+    first = await allocation(store, transport(("long_sim", {"x": 1.0})), [tool])
+    await first.host.start()
+    first.host.submit(Agent("a", "go"))
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 1)
+    await first.host.stop(leave=True)
+    await end(first)
+    SLOW["on"] = False
+    # Between allocations, a holder with no host records a cancel.
+    between = Holder(Campaign(store, "screen"))
+    async with between:
+        await between.campaign.send("cancel", actor="h", agent="a")
+        await between.poll()
+    assert (await between.campaign.record("a")).status == "cancelled"
+    assert store.keys("campaign/screen/state/")  # its runner's state stays
+    second = await allocation(store, transport(("long_sim", {"x": 1.0})), [tool])
+    holder = Holder(second.campaign, second.host, every=3600.0)
+    async with holder:
+        await second.campaign.send("message", actor="h", agent="a", text="again")
+        await holder.poll()
+        assert (await second.campaign.record("a")).restart
+        await holder.idle()
+        kinds = [e.kind for e in await second.campaign.log(0, 1_000) if e.agent == "a"]
+        assert "agent_started" in kinds and "agent_resumed" not in kinds
+        record = await second.campaign.record("a")
+        assert (record.status, record.restart) == ("done", False)
+    await end(second)
