@@ -37,6 +37,7 @@ import os
 import pickle  # nosec B403
 import secrets
 import socket
+import stat
 import struct
 import threading
 from pathlib import Path
@@ -56,6 +57,10 @@ log = logging.getLogger(__name__)
 
 _HEADER = struct.Struct(">I")
 _MAX_FRAME = 1 << 30  # bytes: a value of up to about 750 MiB, base64-encoded
+_MAX_HELLO = 4_096  # bytes: a client's first frame, its token
+_HELLO_WAIT = 10.0  # seconds a new connection has to send its token
+_MAX_CLIENTS = 1_024  # connections at once
+_CLOSE_WAIT = 5.0  # seconds stop waits for the connections it closed to end
 _ERRORS: dict[str, type[Exception]] = {
 	"StaleEpoch": StaleEpoch,
 	"KeyError": KeyError,
@@ -67,7 +72,9 @@ class StoreService:
 	"""Serves ``store``, a ``FileStore`` or a ``MemoryStore``, to the clients
 	that know ``token``, on ``address``: ``host:port``, or the path of a
 	socket file. ``start`` listens; ``address`` then holds the address taken
-	(a port 0 becomes a free one)."""
+	(a port 0 becomes a free one). A client has 10 s to send the token, in a
+	frame of 4 KiB at most, and the service keeps 1,024 connections at
+	most."""
 
 	def __init__(
 		self, store: FileStore | MemoryStore, address: str, token: str
@@ -80,14 +87,23 @@ class StoreService:
 		self._server: asyncio.base_events.Server | None = None
 		self._writes = asyncio.Lock()  # a fence's check and its write, at once
 		self._newest: dict[str, int] = {}  # each campaign's newest epoch, read
+		self._clients: set[asyncio.StreamWriter] = set()
+		self._socket_file: str | None = None  # to remove at the end
 
 	async def start(self) -> None:
 		path = _socket_path(self.address)
 		if path is not None:
 			with contextlib.suppress(FileNotFoundError):
-				os.unlink(path)
-			self._server = await asyncio.start_unix_server(self._serve, path=path)
+				if not stat.S_ISSOCK(os.lstat(path).st_mode):
+					raise FileExistsError(f"{path} is there, and is no socket")
+				os.unlink(path)  # one a service before left
+			mask = os.umask(0o177)  # the socket file is the user's alone
+			try:
+				self._server = await asyncio.start_unix_server(self._serve, path=path)
+			finally:
+				os.umask(mask)
 			os.chmod(path, 0o600)
+			self._socket_file = path
 			return
 		host, port = _host_port(self.address)
 		self._server = await asyncio.start_server(self._serve, host, port)
@@ -95,22 +111,54 @@ class StoreService:
 		self.address = f"{host}:{bound[1]}"
 
 	async def stop(self) -> None:
+		"""Stop listening, and close the clients' connections."""
 		if self._server is not None:
-			self._server.close()
-			await self._server.wait_closed()
-			self._server = None
+			server, self._server = self._server, None
+			server.close()
+			# From Python 3.12, wait_closed waits for every connection.
+			for writer in list(self._clients):
+				writer.close()
+			close_clients = getattr(server, "close_clients", None)  # 3.13 on
+			if close_clients is not None:
+				close_clients()  # those not served yet too
+			try:
+				await asyncio.wait_for(server.wait_closed(), _CLOSE_WAIT)
+			except asyncio.TimeoutError:
+				log.warning(
+					"store service: connections still open after %g s: stopped anyway",
+					_CLOSE_WAIT,
+				)
+		if self._socket_file is not None:
+			with contextlib.suppress(FileNotFoundError):
+				os.unlink(self._socket_file)
+			self._socket_file = None
 
 	async def serve_forever(self) -> None:
+		"""Serve until cancelled, then ``stop``. Not the server's own
+		``serve_forever``: cancelled, from Python 3.12, it waits for the
+		clients to close their connections before ``stop`` closes them."""
 		if self._server is None:
 			await self.start()
-		async with self._server:
-			await self._server.serve_forever()
+		try:
+			await asyncio.get_running_loop().create_future()  # served meanwhile
+		finally:
+			await self.stop()
 
 	async def _serve(
 		self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 	) -> None:
+		if len(self._clients) >= _MAX_CLIENTS:
+			log.warning("store service: %d connections: one more refused", _MAX_CLIENTS)
+			writer.close()
+			return
+		self._clients.add(writer)
+		sock = writer.get_extra_info("socket")
+		if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+			# A job that died without closing its connection is found out.
+			with contextlib.suppress(OSError):
+				sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 		try:
-			hello = await _read_frame(reader)
+			hello = await asyncio.wait_for(_read_frame(reader, _MAX_HELLO), _HELLO_WAIT)
 			token = str(hello.get("token", "")).encode()
 			if not hmac.compare_digest(token, self._token):
 				await _write_frame(
@@ -124,9 +172,15 @@ class StoreService:
 				except asyncio.IncompleteReadError:
 					return  # the client went
 				await _write_frame(writer, await self._answer(request))
-		except (ConnectionError, asyncio.IncompleteReadError, ValueError) as exc:
-			log.debug("store service: a client's connection ended: %s", exc)
+		except (
+			ConnectionError,
+			asyncio.IncompleteReadError,
+			asyncio.TimeoutError,
+			ValueError,
+		) as exc:
+			log.debug("store service: a client's connection ended: %r", exc)
 		finally:
+			self._clients.discard(writer)
 			writer.close()
 			with contextlib.suppress(Exception):
 				await writer.wait_closed()
@@ -196,9 +250,10 @@ class StoreService:
 class ServiceStore:
 	"""A ``KeyValueStore`` on a ``StoreService`` at ``address``, with its
 	``token`` or the file that holds it. Each thread keeps a connection of
-	its own; a call whose connection broke is made again, once, on a new one.
-	A ``create`` made again after its answer was lost answers ``False``.
-	``timeout``: seconds a call waits for the service."""
+	its own, and a process forked makes its own; a call whose connection
+	broke is made again, once, on a new one. A ``create`` made again after
+	its answer was lost answers ``False``. A value too large for a frame is
+	a ``ValueError``. ``timeout``: seconds a call waits for the service."""
 
 	def __init__(
 		self,
@@ -216,6 +271,8 @@ class ServiceStore:
 		self.timeout = timeout
 		self._token = token
 		self._local = threading.local()
+		self._socks: set[socket.socket] = set()  # every thread's
+		self._socks_lock = threading.Lock()
 
 	def get(self, key: str, default: Any = MISSING) -> Any:  # noqa: ANN401
 		data = self._call({"op": "get", "key": key})["data"]
@@ -258,23 +315,34 @@ class ServiceStore:
 		return _ServiceFenced(self, (prefix, epoch))
 
 	def close(self) -> None:
+		"""Close every thread's connection: a later call makes a new one."""
+		with self._socks_lock:
+			socks, self._socks = self._socks, set()
+		for sock in socks:
+			with contextlib.suppress(OSError):
+				sock.close()
+
+	def _drop(self) -> None:
 		"""Close this thread's connection."""
-		sock = getattr(self._local, "sock", None)
+		held = getattr(self._local, "sock", None)
 		self._local.sock = None
-		if sock is not None:
-			sock.close()
+		if held is not None and held[0] == os.getpid():
+			with self._socks_lock:
+				self._socks.discard(held[1])
+			held[1].close()
 
 	def _call(self, request: dict) -> dict:
 		if request.get("fence") is None:
 			request.pop("fence", None)
+		frame = _encode(request)  # too large: a ValueError, sent to no one
 		for attempt in (1, 2):
 			sock = self._socket()
 			try:
-				_send(sock, request)
+				sock.sendall(frame)
 				reply = _receive(sock)
 				break
 			except (OSError, ValueError) as exc:
-				self.close()
+				self._drop()
 				if attempt == 2:
 					raise ConnectionError(
 						f"store service at {self.address}: {type(exc).__name__}: {exc}"
@@ -285,9 +353,9 @@ class ServiceStore:
 		return reply
 
 	def _socket(self) -> socket.socket:
-		sock = getattr(self._local, "sock", None)
-		if sock is not None:
-			return sock
+		held = getattr(self._local, "sock", None)
+		if held is not None and held[0] == os.getpid() and held[1].fileno() != -1:
+			return held[1]
 		path = _socket_path(self.address)
 		if path is not None:
 			sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -309,7 +377,9 @@ class ServiceStore:
 			raise PermissionError(
 				f"store service at {self.address}: {hello.get('message')}"
 			)
-		self._local.sock = sock
+		self._local.sock = (os.getpid(), sock)
+		with self._socks_lock:
+			self._socks.add(sock)
 		return sock
 
 
@@ -364,10 +434,10 @@ def _decode(body: bytes) -> dict:
 	return message
 
 
-async def _read_frame(reader: asyncio.StreamReader) -> dict:
+async def _read_frame(reader: asyncio.StreamReader, limit: int = _MAX_FRAME) -> dict:
 	(size,) = _HEADER.unpack(await reader.readexactly(_HEADER.size))
-	if size > _MAX_FRAME:
-		raise ValueError(f"a frame of {size} bytes, more than {_MAX_FRAME}")
+	if size > limit:
+		raise ValueError(f"a frame of {size} bytes, more than {limit}")
 	return _decode(await reader.readexactly(size))
 
 

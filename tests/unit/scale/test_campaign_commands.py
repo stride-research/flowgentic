@@ -6,13 +6,17 @@ to a human, and go on once each escalation is decided. A holder killed while
 it closes a command leaves the next to finish it, once."""
 
 import asyncio
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
-from _basics import FAST, ScriptedTransport, reply, tool_results
+from _basics import FAST, ScriptedTransport, reply, tool_results, until
 
 from flowgentic.campaign import APPROVED, DENIED, Campaign, Holder, escalation_id
 from flowgentic.door import request_approval
-from flowgentic.host import Agent, AgentHost
+from flowgentic.fleet import Fleet
+from flowgentic.host import Agent, AgentHost, Finished
 from flowgentic.loop import LoopRunner
 from flowgentic.store import FileStore, MemoryStore
 
@@ -125,6 +129,26 @@ class Failing:
         return self.inner.keys(prefix)
 
 
+class FailsN(Failing):
+    """A store that fails its next ``n`` calls matching ``fail(name, key)``."""
+
+    def __init__(self, store):
+        super().__init__(store)
+        self.n = 0
+
+    def _call(self, name, key, *args):
+        if self.fail is not None and self.n > 0 and self.fail(name, key):
+            self.n -= 1
+            raise OSError(f"{name} {key} failed")
+        return getattr(self.inner, name)(key, *args)
+
+    def keys(self, prefix=""):
+        if self.fail is not None and self.n > 0 and self.fail("keys", prefix):
+            self.n -= 1
+            raise OSError(f"keys {prefix} failed")
+        return self.inner.keys(prefix)
+
+
 # --- sending commands, and the log -----------------------------------------------------
 
 
@@ -157,9 +181,60 @@ async def test_the_log_is_read_in_order_up_to_its_first_gap():
     assert await campaign.last_seq() == 150
     campaign.backend.delete(campaign.log_key(100))
     assert len(await campaign.log(0, 1_000)) == 99
-    # A holder after this one numbers its entries after the last.
+    # A holder after this one numbers its entries after the last, and fills
+    # the gaps a killed holder left: readers go past them.
     again = Campaign(campaign.backend, "screen")
     assert await again._keep_log() == 150
+    assert [e.kind for e in await again.log(98, 3)] == ["step", "lost", "step"]
+    assert len(await again.log(0, 1_000)) == 150
+
+
+async def test_a_log_entry_whose_puts_fail_is_written_as_lost_before_the_next():
+    store = FailsN(MemoryStore())
+    campaign = Campaign(store, "screen")
+    await campaign.open()
+    await campaign._keep_log()
+    await campaign.note("one")
+    store.fail, store.n = (lambda name, k: name == "put" and k.endswith("log/000000000002")), 3
+    assert await campaign.note("two") == 2  # lost, after three tries
+    assert [e.seq for e in await campaign.log(0)] == [1]
+    for n in range(3):
+        await campaign.note("later", n=n)
+    assert [(e.seq, e.kind) for e in await campaign.log(0)] == [
+        (1, "one"),
+        (2, "lost"),
+        (3, "later"),
+        (4, "later"),
+        (5, "later"),
+    ]
+
+
+async def test_log_entries_are_written_a_few_at_a_time():
+    class Slow(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.now = self.most = 0
+            self.lock = threading.Lock()
+
+        def put_pickled(self, key, data, fence=None):
+            if "/log/" in key:
+                with self.lock:
+                    self.now += 1
+                    self.most = max(self.most, self.now)
+                time.sleep(0.02)
+                with self.lock:
+                    self.now -= 1
+            super().put_pickled(key, data, fence)
+
+    store = Slow()
+    campaign = Campaign(store, "screen", threads=4)
+    await campaign.open()
+    await campaign._keep_log()
+    for n in range(12):
+        campaign.note("step", n=n)
+    await campaign._flush_log()
+    assert 2 <= store.most <= 4
+    assert [e.detail["n"] for e in await campaign.log(0)] == list(range(12))
 
 
 # --- applying commands -----------------------------------------------------------------
@@ -263,8 +338,44 @@ async def test_a_holder_with_no_host_applies_commands_to_the_records():
         assert [m[1] for m in await campaign.messages("a")] == [message]
         assert (await outcome(campaign, cancel)).detail == {"command": cancel, "how": "recorded"}
         assert (await campaign.record("a")).status == "cancelled"
+        await campaign.add([Agent("b", "go")])
+        wake = await campaign.send("wake", actor="h")
+        await holder.poll()
+        assert (await outcome(campaign, wake)).detail == {
+            "command": wake,
+            "woken": [],
+            "waiting": ["b"],
+        }
         with pytest.raises(RuntimeError, match="no host"):
             await holder.idle()
+
+
+async def test_a_holder_refuses_a_host_that_runs_a_fixed_set_of_agents():
+    gate = Gate(answers)
+    campaign = Campaign(MemoryStore(), "screen")
+    runner = LoopRunner(gate, [], store=campaign.store)
+    host = AgentHost(runner, campaign=campaign, stagger=FAST, collector=None)
+    await campaign.open()
+    run = asyncio.ensure_future(host.run([Agent("a", "go")]))
+    await asyncio.wait_for(gate.waiting.wait(), 10)
+    with pytest.raises(ValueError, match="fixed set of agents"):
+        await Holder(campaign, host, every=3600.0).start()
+    assert campaign._listener is None  # nothing held
+    gate.opened.set()
+    await run
+
+
+async def test_a_holder_whose_first_look_fails_holds_and_looks_again():
+    store = FailsN(MemoryStore())
+    store.fail, store.n = (lambda name, k: name == "keys" and k.endswith("/events/")), 1
+    holder = holder_for(store, ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        assert holder.running and holder.host.running
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        assert await holder.poll() == 1
+        await holder.idle()
+        assert (await campaign.record("a")).status == "done"
 
 
 async def test_a_holder_whose_runner_reads_no_messages_refuses_them():
@@ -279,7 +390,7 @@ async def test_a_holder_whose_runner_reads_no_messages_refuses_them():
         await holder.poll()
         entry = await outcome(campaign, key)
         assert entry.kind == "refused"
-        assert entry.detail["reason"] == "the campaign's runner reads no messages"
+        assert entry.detail["reason"] == "the host's runner reads no messages: it has no inbox"
         assert await campaign.messages("a") == []
 
 
@@ -579,6 +690,14 @@ async def test_cancel_ends_a_live_agent_a_recorded_one_and_no_ended_one():
         ended = {e.agent: e.detail for e in await entries(campaign, "agent_ended")}
         assert ended["idle"]["cancelled_by"] == sent["idle"]
         assert ended["live"]["outcome"] == "cancelled"
+        assert ended["live"]["cancelled_by"] == sent["live"]
+        await campaign.add([Agent("over", "go")])
+        await campaign._update("over", lambda old: {**old, "status": "done"}, "x")
+        late = await campaign.send("cancel", actor="h", agent="over")
+        await holder.poll()
+        assert (await outcome(campaign, late)).detail["reason"] == (
+            "agent over has ended already: done"
+        )
 
 
 async def test_wake_gives_the_host_the_agents_that_have_not_ended():
@@ -592,6 +711,23 @@ async def test_wake_gives_the_host_the_agents_that_have_not_ended():
         await holder.idle()
         assert {r.id: r.status for r in await campaign.agents()} == {"a": "done", "b": "done"}
         assert await holder.resume_agents() == []
+
+
+async def test_wake_leaves_the_agents_the_host_runs():
+    gate = Gate(answers)
+    holder = holder_for(MemoryStore(), gate)
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await asyncio.wait_for(gate.waiting.wait(), 10)
+        await campaign.add([Agent("b", "two")])
+        key = await campaign.send("wake", actor="h")
+        await holder.poll()
+        assert (await outcome(campaign, key)).detail["woken"] == ["b"]
+        gate.opened.set()
+        await holder.idle()
+        assert len(gate.calls) == 2  # each ran once
 
 
 async def test_agents_the_hosts_queue_has_no_room_for_wait_in_the_holder():
@@ -650,6 +786,85 @@ async def test_a_command_is_applied_once_across_a_killed_holder(tmp_path, dies):
         await second.stop()
 
 
+class Killed(BaseException):
+    """The process dies here."""
+
+
+def kill(holder):
+    """What a dead process leaves: nothing in memory runs on."""
+    holder.host.runner.inbox = None
+    holder.campaign._listener = None
+    holder.campaign._logging = False
+    holder._open = False
+    holder.campaign.close()  # its lease is not renewed, nor ended
+
+
+async def test_a_holder_killed_before_it_logs_an_outcome_leaves_the_next_to_log_it(tmp_path):
+    store = FileStore(tmp_path, fsync=False)
+    first = holder_for(store, ScriptedTransport(answers))
+    campaign = first.campaign
+    async with first:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await first.poll()
+        await first.idle()
+        key = await campaign.send("message", actor="h", agent="a", text="more")
+
+        async def dies(entry):
+            raise Killed
+
+        first._log = dies
+        with pytest.raises(Killed):
+            await first.poll()
+        kill(first)
+        await first.host.stop(leave=True)
+    assert store.get("campaign/screen/applied")["command"] == key
+    second = holder_for(store, ScriptedTransport(answers))
+    again = second.campaign
+    await second.start(take_over=True)  # its lease is still live
+    try:
+        assert await again.commands() == []
+        assert (await outcome(again, key)).detail["reopened"] is True
+        # The agent the command reopened waits for a resume_agents or a wake.
+        assert (await again.record("a")).status == "queued"
+        assert not second.host.holds("a")
+        await second.resume_agents()
+        await second.idle()
+        assert (await again.record("a")).output.messages[-1]["content"] == "go / more"
+    finally:
+        await second.stop()
+
+
+@pytest.mark.parametrize("kind", ["message", "answer"])
+async def test_a_reopen_applied_again_after_a_kill_runs_the_agent(tmp_path, kind):
+    store = Failing(FileStore(tmp_path, fsync=False))
+    model = ScriptedTransport(answers if kind == "message" else asks_first)
+    first = holder_for(store, model, [request_approval])
+    campaign = first.campaign
+    async with first:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await first.poll()
+        await first.idle()
+        if kind == "message":
+            key = await campaign.send("message", actor="h", agent="a", text="more")
+        else:
+            key = await campaign.send(
+                "answer", actor="h", agent="a", call_id="c-approve", decision="approved"
+            )
+        store.fail = lambda name, k: name == "put" and k.endswith("/applied")
+        assert await first.poll() == 0  # killed after its effect, before its marker
+        kill(first)
+        await first.host.stop(leave=True)
+    second = holder_for(store, model, [request_approval])
+    await second.start(take_over=True)  # its lease is still live
+    try:
+        await second.idle()  # no resume_agents: the command gives it the host
+        assert (await outcome(second.campaign, key)).detail["reopened"] is True
+        record = await second.campaign.record("a")
+        assert (record.status, record.model_calls) == ("done", 2)
+    finally:
+        await second.stop()
+
+
 async def test_an_add_applied_again_queues_nothing_twice():
     store = MemoryStore()
     campaign = Campaign(store, "screen")
@@ -660,3 +875,325 @@ async def test_an_add_applied_again_queues_nothing_twice():
     assert await campaign._add([Agent("a", "go"), Agent("b", "go")], key) == ["a", "b"]
     assert (await campaign.record("a")).model_calls == 2
     assert await campaign._add([Agent("a", "go")], "another") == []
+
+
+# --- failures and edge cases -----------------------------------------------------------
+
+
+async def test_a_command_whose_delete_failed_is_only_deleted_at_the_next_look():
+    store = Failing(MemoryStore())
+    holder = holder_for(store, ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        key = await campaign.send("limits", actor="h", max_live_agents=3)
+        store.fail = lambda name, k: name == "delete" and "/events/" in k
+        assert await holder.poll() == 0
+        assert await holder.poll() == 1
+        assert await campaign.commands() == []
+        assert (await outcome(campaign, key)).detail["was"] == {"max_live_agents": 5000}
+
+
+async def test_a_command_the_store_fails_to_read_is_read_again_and_refused_at_its_third():
+    store = FailsN(MemoryStore())
+    holder = holder_for(store, ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        store.fail, store.n = (lambda name, k: name == "get" and "/events/" in k), 1
+        assert await holder.poll() == 0
+        assert await holder.poll() == 1
+        assert (await campaign.record("a")).status == "queued"
+        assert await entries(campaign, "refused") == []
+        key = await campaign.send("add", actor="h", agents=[{"id": "b", "input": "go"}])
+        store.fail, store.n = (lambda name, k: name == "get" and "/events/" in k), 3
+        for _ in range(3):
+            await holder.poll()
+        refused = await outcome(campaign, key)
+        assert refused.kind == "refused"
+        assert refused.detail["reason"].startswith("RuntimeError: cannot read the command: OSError")
+
+
+async def test_a_command_that_cannot_be_unpickled_is_refused(tmp_path):
+    store = FileStore(tmp_path, fsync=False)
+    holder = holder_for(store, ScriptedTransport(answers))
+    campaign = holder.campaign
+    key = "00000000000000000001-garbled"
+    path = store.path(campaign.command_key(key))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"not a pickle")
+    async with holder:
+        entry = await outcome(campaign, key)
+        assert entry.kind == "refused"
+        assert entry.detail["reason"].startswith("cannot read the command: UnpicklingError")
+        assert await campaign.commands() == []
+
+
+async def test_a_refused_message_is_not_delivered():
+    store = FailsN(MemoryStore())
+    holder = holder_for(store, ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        key = await campaign.send("message", actor="h", agent="a", text="refused")
+        store.fail, store.n = (lambda name, k: name == "put" and k.endswith("/agents/a")), 3
+        for _ in range(3):
+            await holder.poll()
+        assert (await outcome(campaign, key)).kind == "refused"
+        assert await campaign.messages("a") == []
+        await campaign.send("message", actor="h", agent="a", text="later")
+        await holder.poll()
+        await holder.idle()
+        assert (await campaign.record("a")).output.messages[-1]["content"] == "go / later"
+
+
+async def test_a_message_read_by_a_run_whose_end_was_not_written_is_read_again():
+    failing = {"on": True}
+
+    def flaky(messages):
+        if failing["on"] and "steer" in said(messages):
+            raise RuntimeError("the model server went away")
+        return answers(messages)
+
+    store = FailsN(MemoryStore())
+    holder = holder_for(store, ScriptedTransport(flaky))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        await campaign.send("message", actor="h", agent="a", text="steer")
+        await holder.poll()  # reopens a, whose run reads it, then fails
+        store.fail, store.n = (lambda name, k: name == "put" and k.endswith("/agents/a")), 1
+        await holder.idle()
+        assert (await campaign.record("a")).status == "queued"  # its end not written
+        failing["on"] = False
+        await campaign.send("message", actor="h", agent="a", text="again")
+        await campaign.send("wake", actor="h", agent="a")
+        await holder.poll()
+        await holder.idle()
+        record = await campaign.record("a")
+        assert record.status == "done"
+        assert record.output.messages[-1]["content"] == "go / steer / again"
+        assert await campaign.messages("a") == []
+
+
+async def test_the_bound_stops_an_agent_in_a_later_run():
+    def a_tool_per_message(messages):
+        last = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        if not any(m["role"] == "tool" for m in messages[last:]):
+            return reply(calls=[(f"c-{len(messages)}", "note_it", {"text": "x"})])
+        return answers(messages)
+
+    store = MemoryStore()
+    await Campaign(store, "screen").open(limits={"max_model_calls": 3})
+    holder = holder_for(store, ScriptedTransport(a_tool_per_message), [note_it])
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        assert (await campaign.record("a")).model_calls == 2
+        await campaign.send("message", actor="h", agent="a", text="more")
+        await holder.poll()
+        await holder.idle()
+        record = await campaign.record("a")
+        # Its third call asks for the tool; a fourth would pass its bound.
+        assert (record.status, record.model_calls) == ("failed", 3)
+        assert "ModelCallLimitExceeded" in record.error
+
+
+async def test_an_agent_that_escalates_in_a_later_run_is_answered_by_its_id():
+    def asks_after_more(messages):
+        if "more" not in said(messages):
+            return reply("first")
+        if not tool_results(messages):
+            args = {"action": "submit", "reason": "more"}
+            return reply(calls=[("c-approve", "request_approval", args)])
+        return answers(messages)
+
+    holder = holder_for(MemoryStore(), ScriptedTransport(asks_after_more), [request_approval])
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        await campaign.send("message", actor="h", agent="a", text="more")
+        await holder.poll()
+        await holder.idle()
+        (asked,) = await entries(campaign, "escalation")
+        assert asked.detail["escalation"] == escalation_id("a", 2, "c-approve")
+        key = await campaign.send(
+            "answer",
+            actor="h",
+            agent="a",
+            call_id="c-approve",
+            decision="approved",
+            escalation=escalation_id("a", 2, "c-approve"),
+        )
+        await holder.poll()
+        assert (await outcome(campaign, key)).detail["reopened"] is True
+        await holder.idle()
+        assert (await campaign.record("a")).status == "done"
+
+
+@pytest.mark.parametrize("how", ["message", "wake"])
+async def test_an_agent_answered_at_its_bound_goes_on_once_the_bound_is_raised(how):
+    store = MemoryStore()
+    await Campaign(store, "screen").open(limits={"max_model_calls": 5})
+    holder = holder_for(store, ScriptedTransport(asks_first), [request_approval])
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("limits", actor="h", max_model_calls=1)
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        ans = await campaign.send(
+            "answer", actor="h", agent="a", call_id="c-approve", decision="approved"
+        )
+        await holder.poll()
+        assert (await outcome(campaign, ans)).detail["reopened"] is False
+        assert (await campaign.record("a")).status == "interrupted"
+        stuck = await campaign.send("wake", actor="h", agent="a")
+        await holder.poll()
+        assert "its bound (max_model_calls=1)" in (await outcome(campaign, stuck)).detail["reason"]
+        await campaign.send("limits", actor="h", max_model_calls=5)
+        if how == "message":
+            key = await campaign.send("message", actor="h", agent="a", text="go on")
+        else:
+            key = await campaign.send("wake", actor="h")
+        await holder.poll()
+        detail = (await outcome(campaign, key)).detail
+        if how == "message":
+            assert detail["delivery"] == "it goes on from its decisions"
+            assert detail["reopened"] is True
+        else:
+            assert (detail["woken"], detail["reopened"]) == (["a"], ["a"])
+        await holder.idle()
+        record = await campaign.record("a")
+        assert (record.status, record.model_calls) == ("done", 2)
+        heard = record.output.messages[-1]["content"]
+        assert heard.startswith(APPROVED)
+        assert heard.endswith("go on") == (how == "message")
+
+
+async def test_an_interrupted_agent_whose_record_kept_no_interrupt_starts_again():
+    holder = holder_for(MemoryStore(), ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.add([Agent("a", "go")])
+        await campaign._update(
+            "a", lambda old: {**old, "status": "interrupted", "interrupts": []}, "x"
+        )
+        key = await campaign.send("message", actor="h", agent="a", text="hi")
+        await holder.poll()
+        detail = (await outcome(campaign, key)).detail
+        assert (detail["delivery"], detail["reopened"]) == ("it starts again from its input", True)
+        await holder.idle()
+        assert (await campaign.record("a")).output.messages[-1]["content"] == "go / hi"
+
+
+async def test_interrupts_no_command_answers_are_logged_and_wait_for_their_runner():
+    holder = holder_for(MemoryStore(), ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.add([Agent("a", "go")])
+        asked = SimpleNamespace(value={"question": "which?"})
+        await campaign._update(
+            "a", lambda old: {**old, "status": "interrupted", "interrupts": [asked]}, "ended"
+        )
+        (entry,) = await entries(campaign, "escalation")
+        assert (entry.agent, entry.detail) == (
+            "a",
+            {"escalation": None, "request": {"question": "which?"}},
+        )
+        key = await campaign.send("message", actor="h", agent="a", text="hi")
+        wake = await campaign.send("wake", actor="h")
+        await holder.poll()
+        assert (await outcome(campaign, key)).detail["delivery"] == (
+            "once its runner's interrupts are resumed: no command answers them"
+        )
+        assert (await outcome(campaign, wake)).detail == {"command": wake, "woken": []}
+        assert (await campaign.record("a")).status == "interrupted"
+
+
+async def test_a_reopen_waits_for_no_record_written_since_it_was_read():
+    holder = holder_for(MemoryStore(), ScriptedTransport(answers))
+    campaign = holder.campaign
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await holder.idle()
+        call = campaign._call
+
+        async def meanwhile(name, key, *args, **kw):
+            if name == "put" and "/inbox/" in key:  # the message, before the reopen
+                old = await call("get", campaign.agent_key("a"))
+                await call("put", campaign.agent_key("a"), {**old, "updated": 0.0})
+            return await call(name, key, *args, **kw)
+
+        campaign._call = meanwhile
+        key = await campaign.send("message", actor="h", agent="a", text="late")
+        await holder.poll()
+        campaign._call = call
+        detail = (await outcome(campaign, key)).detail
+        assert (detail["reopened"], detail["delivery"]) == (False, "before its next model call")
+        assert (await campaign.record("a")).status == "done"
+
+
+class Deaf:
+    """A runner with an inbox it never asks. Each run waits for ``go``, then
+    finishes with its input as its history."""
+
+    def __init__(self):
+        self.inbox = None
+        self.started = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def start(self, agent):
+        self.started.set()
+        await self.go.wait()
+        self.go.clear()
+        history = agent.input if isinstance(agent.input, list) else []
+        return Finished(SimpleNamespace(messages=[*history, {"role": "user", "content": "x"}]))
+
+    async def resume(self, agent, done):
+        raise AssertionError("nothing suspends")
+
+
+async def test_an_agent_goes_on_with_messages_unread_only_if_its_run_asked_its_inbox():
+    campaign = Campaign(MemoryStore(), "screen")
+    runner = Deaf()
+    host = AgentHost(runner, campaign=campaign, stagger=FAST, collector=None)
+    holder = Holder(campaign, host, every=3600.0)
+    async with holder:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await holder.poll()
+        await asyncio.wait_for(runner.started.wait(), 10)
+        assert runner.inbox("a") == []  # this run asks, once
+        runner.started.clear()
+        runner.go.set()
+        await holder.idle()
+        await campaign.send("message", actor="h", agent="a", text="m1")
+        await holder.poll()  # reopens a; its next run never asks
+        await asyncio.wait_for(runner.started.wait(), 10)
+        await campaign.send("message", actor="h", agent="a", text="m2")
+        await holder.poll()
+        runner.go.set()
+        await asyncio.wait_for(holder.idle(), 5)
+        assert await entries(campaign, "agent_reopened") == []
+        assert len(await campaign.messages("a")) == 2  # kept for a run that reads
+
+
+async def test_a_fleet_counts_no_error_for_an_agent_at_its_bound():
+    campaign = Campaign(MemoryStore(), "screen")
+    await campaign.open(limits={"max_model_calls": 1})
+    fleet = Fleet([ScriptedTransport(tool_then_answer)])
+    runner = LoopRunner(fleet, [note_it], store=campaign.store)
+    host = AgentHost(runner, campaign=campaign, stagger=FAST, collector=None)
+    await host.run([Agent("a", "go")])
+    record = await campaign.record("a")
+    assert record.status == "failed" and "ModelCallLimitExceeded" in record.error
+    assert record.model_calls == 1
+    assert fleet.stats()["errors"] == {}

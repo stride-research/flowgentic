@@ -35,13 +35,20 @@ predate this changelog, so their changes are not listed here.
   order sent, even across a holder killed while it closes one, and logs its
   outcome, or why it refused it. It gives each agent its messages through
   its `LoopRunner`'s inbox, keeps them until the agent's next suspension or
-  end is recorded, and reopens an agent that has ended when a message or
-  the last decision of its escalations calls for it. The log
-  (`Campaign.log`), which only the holder writes, numbers its entries and
-  is read without listing. It also notes when agents start, resume, end,
-  escalate and read their messages. `AgentRecord.escalations()` gives an
-  interrupted agent's escalations by id (`escalation_id`). Documented in
-  "Commands, the log and the holder" on the Campaigns page.
+  end is recorded, and reopens an agent that has ended when a message, a
+  wake or the last decision of its escalations calls for it: the agent
+  starts again from what it goes on from (`AgentRecord.restart`), its
+  runner's saved state deleted (`LoopRunner.discard`,
+  `GraphRunner.discard`). A command whose store calls fail is tried again,
+  and refused at the third. With no host, a holder applies commands to the
+  records and keeps messages for the next host. The log (`Campaign.log`),
+  which only the holder writes, numbers its entries, writes them a few at a
+  time, and is read without listing; an entry it could not write is written
+  as `lost`. It also notes when agents start, resume, end, escalate and read
+  their messages. `AgentRecord.escalations()` gives an interrupted agent's
+  escalations by id (`escalation_id`), and `AgentRecord.decisions` their
+  answers until it goes on. Documented in "Commands, the log and the
+  holder" on the Campaigns page.
 - **One process holds a campaign at a time.** Each `Campaign.open` claims
   the next epoch once, by a key the store creates only if it is absent
   (`create`, now on `FileStore` and `MemoryStore`). A `Holder` keeps a lease
@@ -50,31 +57,42 @@ predate this changelog, so their changes are not listed here.
   told to take over (`Holder.start(take_over=True)`, `open(take_over=True)`).
   A process taken over is stale: its writes raise `StaleEpoch`, at once on a
   store that fences them, at its next renewal on a `FileStore`; its holder
-  stops and its agents leave. `stop()` ends the lease. Documented in
-  "Holding a campaign, one process at a time" on the Campaigns page.
+  stops and its agents leave. Of two processes that open at once, the later
+  claim wins, and the other mostly gets `CampaignHeld` before it writes. A
+  process that renews no lease for its `ttl` is stale too. `stop()` ends the
+  lease, even when the host fails to stop. Documented in "Holding a
+  campaign, one process at a time" on the Campaigns page.
 - **A store on a service** (`flowgentic.store.service`).
   `python -m flowgentic.store.service --root DIR` serves a `FileStore` to the
   jobs of many machines; `ServiceStore(address, token_file=...)` is its
   client, a `KeyValueStore` that creates keys only if absent and fences a
   campaign's writes. A token guards it; values travel pickled and the
   service never unpickles them. Nothing is encrypted: listen on a loopback
-  address or a socket file, and tunnel to it.
+  address or a socket file (mode 0600), and tunnel to it. A client has 10 s
+  to send the token, and the service keeps 1,024 connections at most.
+- `FileStore.create` on a filesystem with no hard links makes the key's file
+  only if absent, and takes it away if its write fails.
 - **The watcher** (`flowgentic.campaign.watch`).
-  `python -m flowgentic.campaign.watch --root DIR --campaign NAME job.sbatch`
-  submits a campaign's resume job with `sbatch` when commands wait or
-  agents have not ended, no process holds the campaign and no job of it is
-  queued; `--once` looks once, for `scrontab` or cron. It applies the
-  commands waiting first, with a `Holder` that has no host, and logs
-  `resume_job`. It finds jobs that never opened the campaign
-  (`resume_job_lost`), and after three in a row submits no more until a
-  `wake` command. `examples/campaign-watch` has a resume job and a script
-  that sends commands. A holder with no host now keeps messages for the
-  next host instead of refusing them, and its `wake` names the agents the
-  next host resumes.
+  `python -m flowgentic.campaign.watch --root DIR --campaign NAME job.sbatch
+  [sbatch's options]` submits a campaign's resume job with `sbatch` when
+  commands wait or agents have not ended, no process holds the campaign and
+  no job of it is queued or on its way; `--once` looks once, for `scrontab`
+  or cron. It applies the commands waiting first, with a `Holder` that has
+  no host, and logs `resume_job`. A job under whose epoch no agent's record
+  is written is lost (`resume_job_lost`); after three in a row the watcher
+  logs `resume_jobs_stopped` and submits no more until a `wake` command. The
+  job gets `FLOWGENTIC_CAMPAIGN`, `FLOWGENTIC_EPOCH` and `FLOWGENTIC_JOB_DIR`
+  in its environment. `examples/campaign-watch` has a resume job that leaves
+  before its time limit, and a script that sends commands. A holder with a
+  host keeps in the meta whether its runner reads messages and its cap on
+  live agents: a holder with no host refuses a message the last host's
+  runner would not read, and takes that cap as the ceiling of
+  `max_live_agents`.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
-  `ModelCallLimitExceeded`, now in `flowgentic._agents` and still exported
-  from `flowgentic.loop`. `Campaign.limit(name)` gives a limit in force:
+  `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),
+  before it waits for a fleet's admission and not as the fleet's error.
+  `Campaign.limit(name)` gives a limit in force:
   the value a `limits` command set, kept in the meta's `settings`, within
   its ceiling.
 - `AgentHost.cancel(agent_id)` cancels a submitted agent by its id;

@@ -38,6 +38,11 @@ class ModelCallLimitExceeded(RuntimeError):  # noqa: N818
 	``max_model_calls`` for one run, or its campaign's over all its runs."""
 
 
+# Public, and pickled, as ``flowgentic.loop.ModelCallLimitExceeded``, where it
+# was defined before campaigns bounded calls too.
+ModelCallLimitExceeded.__module__ = "flowgentic.loop"
+
+
 class AgentState(IntEnum):
 	"""What an agent is doing."""
 
@@ -325,6 +330,15 @@ def set_current_agent(
 	agent = _Agent(agent_id, states, host)
 	_current.set(agent)
 	return agent
+
+
+def check_bound() -> None:
+	"""Refuse a model request of the current agent past its campaign's bound
+	on its model calls (``ModelCallLimitExceeded``), before the request waits
+	for admission; outside an agent, nothing."""
+	agent = _current.get()
+	if agent is not None:
+		agent._check_bound()
 
 
 def leaving() -> bool:

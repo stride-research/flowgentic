@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import math
 import os
@@ -321,14 +322,18 @@ class FileStore:
 			os.link(tmp, path)
 		except FileExistsError:
 			return False
-		except OSError:  # no hard links here
-			return self._create_exclusive(path, data)
+		except OSError as exc:
+			if exc.errno not in _NO_LINKS:
+				raise
+			created = self._create_exclusive(path, data)
+		else:
+			created = True
 		finally:
 			with contextlib.suppress(OSError):
 				os.unlink(tmp)
-		if self.fsync:
+		if created and self.fsync:
 			_fsync_dir(path.parent)
-		return True
+		return created
 
 	def _written(self, path: Path, data: bytes) -> str:
 		"""A file of its own beside ``path``, holding ``data``; its name."""
@@ -348,15 +353,24 @@ class FileStore:
 		return tmp
 
 	def _create_exclusive(self, path: Path, data: bytes) -> bool:
+		"""``create`` on a filesystem with no hard links: the key's file made
+		only if absent, then written. A write that fails takes it away; a
+		process killed before it ends leaves it empty, which reads as no
+		value (``EOFError``) but is claimed."""
 		try:
 			fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 		except FileExistsError:
 			return False
-		with os.fdopen(fd, "wb") as f:
-			f.write(data)
-			if self.fsync:
-				f.flush()
-				os.fsync(f.fileno())
+		try:
+			with os.fdopen(fd, "wb") as f:
+				f.write(data)
+				if self.fsync:
+					f.flush()
+					os.fsync(f.fileno())
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(path)
+			raise
 		return True
 
 	def delete(self, key: str) -> None:
@@ -462,6 +476,12 @@ def _key_part_of(name: str) -> str | None:
 	except UnicodeDecodeError:
 		return None
 	return part if part and _file_part(part) == name else None
+
+
+# What ``os.link`` raises on a filesystem with no hard links.
+_NO_LINKS = frozenset(
+	{errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
+)
 
 
 def _fsync_dir(path: Path) -> None:

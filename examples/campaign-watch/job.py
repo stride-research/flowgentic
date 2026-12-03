@@ -1,14 +1,15 @@
 """A campaign's resume job: the program its batch script, ``job.sbatch``,
 runs. It holds the campaign, resumes the agents that have not ended, applies
-the commands sent meanwhile, and leaves when its agents are idle, or after
-``--for`` seconds, for the next job to go on.
+the commands sent meanwhile, and leaves when its agents are idle, when Slurm
+sends TERM before the time limit (``#SBATCH --signal``), a minute before
+the job's end time, or after ``--for`` seconds, for the next job to go on.
 
 A demo, with the watcher (``flowgentic.campaign.watch``) and ``send.py``:
 
     export FLOWGENTIC_ROOT=~/campaigns FLOWGENTIC_PYTHON=$(which python)
     python examples/campaign-watch/send.py --campaign screen add a "fold" b "dock"
     python -m flowgentic.campaign.watch --root $FLOWGENTIC_ROOT --campaign screen \
-        --once --sbatch-args "--partition=cpu" examples/campaign-watch/job.sbatch
+        --once examples/campaign-watch/job.sbatch --partition=cpu
     python examples/campaign-watch/send.py --campaign screen log
 
 By default the agents' model is scripted, so the demo needs no model server.
@@ -20,7 +21,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import os
+import signal
+import time
 from pathlib import Path
 
 from flowgentic.campaign import Campaign, Holder
@@ -30,6 +34,7 @@ from flowgentic.loop import LoopRunner
 from flowgentic.store import FileStore
 
 CALL_S = float(os.environ.get("FLOWGENTIC_DEMO_CALL_S", "1"))
+MARGIN_S = 60.0  # seconds before the job's end time it leaves
 
 
 class ScriptedModel:
@@ -66,16 +71,27 @@ async def main() -> None:
 		help="seconds before the job leaves (FLOWGENTIC_DEMO_FOR)",
 	)
 	args = parser.parse_args()
+	seconds = args.seconds
+	end = os.environ.get("SLURM_JOB_END_TIME")  # set by Slurm 23.02 on
+	if end:
+		left = float(end) - time.time() - MARGIN_S
+		seconds = left if seconds is None else min(seconds, left)
 	campaign = Campaign(FileStore(Path(args.root).expanduser()), args.campaign)
 	runner = LoopRunner(model(), [], store=campaign.store)
 	host = AgentHost(runner, campaign=campaign, max_live_agents=8)
 	async with Holder(campaign, host) as holder:
 		print(f"epoch {campaign.epoch}, job {os.environ.get('SLURM_JOB_ID')}")
 		print("resumed:", await holder.resume_agents())
+		idle = asyncio.ensure_future(holder.idle())
+		# Slurm's TERM before the limit: leave, as at the end of the wait.
+		asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, idle.cancel)
 		try:
-			await asyncio.wait_for(holder.idle(), args.seconds)
-		except asyncio.TimeoutError:
+			await asyncio.wait_for(idle, None if seconds is None else max(seconds, 0))
+		except (asyncio.TimeoutError, asyncio.CancelledError):
 			print("leaving: the next job goes on")
+		finally:
+			with contextlib.suppress(Exception):
+				asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
 	for record in await campaign.agents():
 		output = getattr(record.output, "messages", [{}])[-1].get("content")
 		print(f"{record.id}: {record.status} {output or ''}")
