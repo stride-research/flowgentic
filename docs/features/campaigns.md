@@ -234,10 +234,11 @@ requests. `AgentResult.model_calls` carries the same count.
 campaign's limits in its meta. An `open` without `limits` keeps those the
 meta holds. With `max_model_calls`, the host stops an agent at its next model
 request once it has made that many over all its runs: the run fails with
-`ModelCallLimitExceeded`. Its record counts the calls made, and nothing
-reopens it. The limits are ceilings: a `limits` command (below) sets a value
-within one, kept in the meta's `settings`, and `campaign.limit(name)` gives
-the value in force.
+`ModelCallLimitExceeded`, before it waits for a fleet's admission, and not
+counted as the fleet's error. Its record counts the calls made, and nothing
+reopens it until the bound is raised. The limits are ceilings: a `limits`
+command (below) sets a value within one, kept in the meta's `settings`, and
+`campaign.limit(name)` gives the value in force.
 
 In a campaign an id names one agent, in every process: an agent submitted
 again after it ended, in the same process or a later one, gets its recorded
@@ -338,36 +339,52 @@ in the order sent, and logs its outcome under the command's key:
 | Command | Arguments | Outcome |
 |---|---|---|
 | `add` | `agents`: a list of `{"id", "input"}`, at most 1,000 | `agents_added`: the ids queued, and those the campaign knew. Within the `max_agents` ceiling, if one is set. The host gets the new agents. |
-| `message` | `agent`, `text` (at most 100,000 characters) | `message`: when it is delivered. A live or suspended agent reads it before its next model call, as a user message, through its `LoopRunner`'s inbox. One that finished goes on from its history with it; one that failed or was cancelled starts again from its input, or from its last decision. One interrupted reads it once its escalations are decided. |
+| `message` | `agent`, `text` (at most 100,000 characters) | `message`: when it is delivered. A live or suspended agent reads it before its next model call, as a user message, through its `LoopRunner`'s inbox. One that finished goes on from its history with it; one that failed or was cancelled starts again from its input, or from its last decision. One interrupted reads it once its escalations are decided: at once if they are, as when they were answered at its bound, and from its input if its record kept none. A holder with no host keeps it for the next host. |
 | `answer` | `agent`, `call_id`, `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. |
-| `limits` | each limit's new value | `limits_changed`: the values, and those before. Only limits with a ceiling, from 1 up to it: `max_model_calls`, `max_agents`, and `max_live_agents`, whose ceiling is the host's cap when the holder starts. |
+| `limits` | each limit's new value | `limits_changed`: the values, and those before. Any limit with a ceiling, from 1 up to it, such as `max_model_calls`, `max_agents` and `max_live_agents`. A `max_live_agents` ceiling in the meta replaces the host's cap, raising it too; with none, the host's cap when the holder starts is the ceiling. |
 | `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
-| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold. |
+| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold, and an interrupted one whose escalations are all decided goes on from them, as after an `answer` (`reopened`). With no host, `woken` is empty and `waiting` names the agents that have not ended, for the next host. |
 
 A command the holder cannot apply is logged as `refused`, with its kind and
 why. An agent that has made its `max_model_calls` cannot go on: a message or
-an answer leaves it as it is.
+an answer leaves it as it is. A message, an answer or a wake that reopens an
+agent sets its record's `restart`: the host starts it from what it goes on
+from, and deletes its runner's saved state, if any (the runner's `discard`),
+rather than resume it. A cancelled agent's tasks are not run again.
 
 An escalation is a tool call that raised `Interrupt`, in an agent loop. Its
 id is `<agent>:<model calls>:<call id>` (`escalation_id`), the same in every
 process. The log has an `escalation` entry for each, with the tool and its
 request, and `AgentRecord.escalations()` lists those of an interrupted agent.
+A graph's interrupts are logged as `escalation` entries with no id: no
+command answers them. `AgentRecord.decisions` holds an agent's answers until
+it goes on; its next suspension or end writes a record without them, and the
+log keeps them all.
 
 **The log.** `await campaign.log(after, limit)` reads the entries after number
 `after`, oldest first, without listing: each a `LogEntry` with its number,
-time, epoch, kind, actor, agent and detail. Only the holder writes it, in
-order, numbered from 1. Besides the commands' outcomes, it notes
-`campaign_opened` and `campaign_left` (or `campaign_stopped`), and, for each
-agent, `agent_started`, `agent_resumed`, `message_read`, `agent_ended` (its
-outcome and model calls), `escalation`, `agent_reopened` and `agent_held`
-(one its host's queue had no room for yet). An entry whose put fails three
-times is lost, with a warning: the log has a gap there, and reading stops at
-it.
+time, epoch, kind, actor, agent and detail. Only the holder writes it,
+numbered from 1, a few entries at a time (the campaign's threads): reading
+stops at the first missing number, and a later read goes on from there.
+Besides the commands' outcomes, it notes `campaign_opened` and
+`campaign_left` (or `campaign_stopped`), and, for each agent,
+`agent_started`, `agent_resumed`, `message_read`, `agent_ended` (its outcome
+and model calls), `escalation`, `agent_reopened` and `agent_held` (one its
+host's queue had no room for yet). An entry whose put fails three times is
+lost, with a warning, and written as `lost` before the next entry, once the
+store takes it; the next holder writes as `lost` the numbers a killed one
+left empty. Each entry is a key of its own, and the log keeps them all: a
+holder lists them when it starts.
 
 **Once.** The holder writes a command's effect, then a marker that holds its
 outcome, then the log entry, then deletes the command. A holder killed in
 between leaves the command for the next, which logs the outcome if the log
-lacks it, or applies the command again, which changes nothing twice.
+lacks it, or applies the command again, which changes nothing twice; its
+outcome may say it differently, as `already` for a cancel. The agents it added
+or reopened wait for `resume_agents()` or a `wake`. A command whose store
+calls fail is tried again at the next look, and refused at the third, its
+message, if any, taken out of the inbox; one whose outcome is logged and
+whose delete failed is only deleted.
 
 **Messages.** A message stays in the store until the agent's next suspension
 or end is recorded after it read it: a run that fails, is cancelled or leaves
@@ -376,9 +393,10 @@ messages, though its run read its inbox, goes on with them. A failed or
 cancelled one keeps them for the run the next `message` starts.
 
 `stop(leave=True)`, the default and what `async with` does, makes the host's
-agents leave; `stop(leave=False)` lets them end first. A holder takes a host
-whose `LoopRunner` has no inbox of its own. Another runner's agents are sent
-no messages: a `message` to one is refused.
+agents leave; `stop(leave=False)` lets them end first, and waits for the log.
+A holder takes a host whose `LoopRunner` has no inbox of its own, started
+with `start()` or not running: not one running `run` or `run_indexed`.
+Another runner's agents are sent no messages: a `message` to one is refused.
 
 ## Limits
 
@@ -407,7 +425,7 @@ no messages: a `message` to one is refused.
   would apply the same commands again and number its log entries over the
   first's.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
-  its campaign in memory.
+  its campaign in memory, and its events differ from the log's in places.
 - An `interrupted` agent has ended: its record keeps its interruptions, and
   submitting its id again returns the recorded result rather than run it.
   An `answer` that decides its last escalation reopens it.

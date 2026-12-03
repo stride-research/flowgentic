@@ -1372,6 +1372,9 @@ class Fleet:
 		"""
 		if reserve < 0:
 			raise ValueError("reserve must not be negative")
+		# An agent at its campaign's bound asks no replica: not a call that
+		# failed, nor one that waits for admission.
+		_agents.check_bound()
 		core = self._core
 		i = core.route(agent_id)
 		gate = core.gates[i]

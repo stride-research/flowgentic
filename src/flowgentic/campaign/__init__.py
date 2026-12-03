@@ -116,6 +116,18 @@ _VERSION = 1
 
 # What a store's put raises for a value pickle cannot take.
 _UNPICKLABLE = (pickle.PicklingError, TypeError, AttributeError)
+# What reading a value that cannot be unpickled raises.
+_UNREADABLE = (
+	pickle.UnpicklingError,
+	AttributeError,
+	ImportError,
+	EOFError,
+	TypeError,
+	ValueError,
+	IndexError,
+)
+# Who did what the campaign's agents did, in its log.
+CAMPAIGN_ACTOR = "campaign"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +149,11 @@ class AgentRecord:
 	are its end's, as the host gave them to ``on_done``; ``callback_error``,
 	the error ``on_done`` raised, if it did. ``epoch``: the
 	campaign's epoch when it was written; ``updated``: when, ``time.time()``.
+	``decisions``: the answers to its escalations, by call id, until it goes
+	on: its next suspension or end writes a record without them, and the
+	log keeps them all. ``restart``: reopened to start again from ``input``
+	(by a message, an answer or a wake), not to resume from a state its
+	runner saved.
 	"""
 
 	id: str
@@ -152,6 +169,7 @@ class AgentRecord:
 	updated: float = 0.0
 	model_calls: int = 0
 	decisions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+	restart: bool = False
 
 	@property
 	def ended(self) -> bool:
@@ -194,11 +212,12 @@ class Command:
 
 @dataclass(frozen=True, slots=True)
 class LogEntry:
-	"""One entry of a campaign's log: its number, from 1, with no gaps but
-	those of a failed write; when, ``time.time()``; the epoch of the process
-	that wrote it; its kind; who did it (``campaign`` for what the agents
-	did, a command's actor for its outcome); the agent; and what else it
-	says. A command's outcome names it, ``detail["command"]``."""
+	"""One entry of a campaign's log: its number, from 1; when,
+	``time.time()``; the epoch of the process that wrote it; its kind; who
+	did it (``campaign`` for what the agents did, a command's actor for its
+	outcome); the agent; and what else it says. A command's outcome names
+	it, ``detail["command"]``. An entry whose writes failed, or that a
+	killed holder never wrote, is there as ``lost``, once written."""
 
 	seq: int
 	at: float
@@ -250,7 +269,9 @@ class Campaign:
 		self._listener: Any = None
 		self._logging = False
 		self._log_seq = 0  # the last entry's number, written or on its way
-		self._log_chain: asyncio.Future | None = None
+		self._log_puts: set[asyncio.Future] = set()  # entries on their way
+		self._log_room: asyncio.Semaphore | None = None
+		self._lost: set[int] = set()  # entries whose puts failed, to fill
 		self._taken: set[str] = set()  # the agents whose run took its token
 		self._threads = threads
 		self._executor: ThreadPoolExecutor | None = None
@@ -453,7 +474,7 @@ class Campaign:
 
 	async def flush(self) -> None:
 		"""Wait for the writes on their way: agents' records and tasks'
-		outcomes."""
+		outcomes. Not the log's entries: the holder waits for those."""
 		while self._writes or self._kept:
 			await asyncio.gather(
 				*self._writes.values(), *self._kept, return_exceptions=True
@@ -538,6 +559,7 @@ class Campaign:
 				data = {
 					**old,
 					"model_calls": data["model_calls"],
+					"restart": False,  # it ran: its runner keeps this run's state
 					"v": _VERSION,
 					"epoch": self.epoch,
 					"updated": data["updated"],
@@ -634,15 +656,19 @@ class Campaign:
 		self._lists("commands")
 		start = f"{self.prefix}events/"
 		found = await self._call("keys", start)
-		keys = [k[len(start) :] for k in found if "/" not in k[len(start) :]]
+		keys = sorted(k[len(start) :] for k in found if "/" not in k[len(start) :])
 		read = await asyncio.gather(*(self._command(k) for k in keys))
 		return [c for c in read if c is not None]
 
 	async def _command(self, key: str) -> Command | None:
 		try:
 			data = await self._call("get", self.command_key(key), None)
-		except Exception as exc:  # a value this process cannot unpickle
+		except _UNREADABLE as exc:  # a value this process cannot unpickle
 			return Command(key, None, "", 0.0, None, {"error": _error(exc)})
+		except Exception as exc:  # the store's, for now: read again later
+			return Command(
+				key, None, "", 0.0, None, {"error": _error(exc), "again": True}
+			)
 		if data is None:  # applied meanwhile
 			return None
 		if not isinstance(data, dict):
@@ -695,14 +721,17 @@ class Campaign:
 		self,
 		kind: str,
 		*,
-		actor: str = "campaign",
+		actor: str = CAMPAIGN_ACTOR,
 		agent: str | None = None,
 		**detail: Any,  # noqa: ANN401  # what the command or entry says
 	) -> asyncio.Future | None:
-		"""Append an entry to the log, after the entries before it, if this
-		process keeps the log (its holder's); ``None`` if not. The future
-		gives its number. A put that fails is made again, twice; then the
-		entry is lost, and logged, and the log has a gap."""
+		"""Append an entry to the log, numbered after the entries before it, if
+		this process keeps the log (its holder's); ``None`` if not. The future
+		gives its number. Entries are written a few at a time, so a reader may
+		find one before the one before it has landed: ``log`` stops at the
+		first missing, and a later read goes on from there. A put that fails is
+		made again, twice; then the entry is lost, and logged, and written as
+		``lost`` before a later entry, or by the next holder."""
 		if not self._logging:
 			return None
 		self._log_seq += 1
@@ -716,36 +745,80 @@ class Campaign:
 			"agent": agent,
 			"detail": dict(detail),
 		}
-		before = self._log_chain
-		put = asyncio.ensure_future(self._after(before, partial(self._append, entry)))
-		self._log_chain = put
-		self._kept.add(put)
-		put.add_done_callback(self._kept.discard)
+		put = asyncio.ensure_future(self._append(entry))
+		self._log_puts.add(put)
+		put.add_done_callback(self._log_puts.discard)
 		return put
 
+	async def _flush_log(self) -> None:
+		"""Wait for the log's entries on their way, and write the lost ones as
+		``lost``, if the store takes them now."""
+		while self._log_puts:
+			await asyncio.gather(*self._log_puts, return_exceptions=True)
+		await self._fill_lost()
+
 	async def _keep_log(self) -> int:
-		"""Take the log for this process, after its last entry; its number."""
-		self._log_seq = await self.last_seq()
+		"""Take the log for this process, after its last entry; its number.
+		Numbers below it with no entry, as those a killed holder had on their
+		way, are written as ``lost``: readers stop at none of them."""
+		self._lists("its log's end")
+		start = f"{self.prefix}log/"
+		found = await self._call("keys", start)
+		seqs = {int(k[len(start) :]) for k in found if k[len(start) :].isdigit()}
+		self._log_seq = max(seqs, default=0)
+		self._lost = set(range(1, self._log_seq + 1)) - seqs
+		await self._fill_lost()
 		self._logging = True
 		return self._log_seq
 
-	async def _append(self, entry: dict) -> int:
-		error: BaseException | None = None
-		for pause in (0.1, 0.5, None):
+	async def _fill_lost(self) -> None:
+		for seq in sorted(self._lost):
+			entry = {
+				"v": _VERSION,
+				"seq": seq,
+				"at": time.time(),
+				"epoch": self.epoch,
+				"kind": "lost",
+				"actor": CAMPAIGN_ACTOR,
+				"agent": None,
+				"detail": {},
+			}
 			try:
-				await self._call("put", self.log_key(entry["seq"]), entry)
+				if await self._call("get", self.log_key(seq), None) is None:
+					await self._call("put", self.log_key(seq), entry)
+			except Exception as exc:  # the store's: tried again later
+				log.debug(
+					"campaign %s: lost entry %d not written: %s", self.name, seq, exc
+				)
+				return
+			self._lost.discard(seq)
+
+	async def _append(self, entry: dict) -> int:
+		if self._log_room is None:
+			self._log_room = asyncio.Semaphore(self._threads)
+		error: BaseException | None = None
+		async with self._log_room:
+			for pause in (0.1, 0.5, None):
+				try:
+					await self._call("put", self.log_key(entry["seq"]), entry)
+					break
+				except Exception as exc:
+					error = exc
+					if pause is not None:
+						await asyncio.sleep(pause)
+			else:
+				self._lost.add(entry["seq"])
+				log.warning(
+					"campaign %s lost log entry %d, %s (%s): it is written as lost "
+					"once the store takes it",
+					self.name,
+					entry["seq"],
+					entry["kind"],
+					_error(error),
+				)
 				return entry["seq"]
-			except Exception as exc:
-				error = exc
-				if pause is not None:
-					await asyncio.sleep(pause)
-		log.warning(
-			"campaign %s lost log entry %d, %s (%s)",
-			self.name,
-			entry["seq"],
-			entry["kind"],
-			_error(error),
-		)
+			if self._lost:
+				await self._fill_lost()
 		return entry["seq"]
 
 	# --- messages ---------------------------------------------------------------------
@@ -893,6 +966,7 @@ def _record(agent_id: str, data: dict) -> AgentRecord:
 		epoch=data.get("epoch", 0),
 		updated=data.get("updated", 0.0),
 		model_calls=data.get("model_calls", 0),
+		restart=bool(data.get("restart")),
 	)
 
 

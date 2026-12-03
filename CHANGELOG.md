@@ -35,17 +35,25 @@ predate this changelog, so their changes are not listed here.
   order sent, even across a holder killed while it closes one, and logs its
   outcome, or why it refused it. It gives each agent its messages through
   its `LoopRunner`'s inbox, keeps them until the agent's next suspension or
-  end is recorded, and reopens an agent that has ended when a message or
-  the last decision of its escalations calls for it. The log
-  (`Campaign.log`), which only the holder writes, numbers its entries and
-  is read without listing. It also notes when agents start, resume, end,
-  escalate and read their messages. `AgentRecord.escalations()` gives an
-  interrupted agent's escalations by id (`escalation_id`). Documented in
-  "Commands, the log and the holder" on the Campaigns page.
+  end is recorded, and reopens an agent that has ended when a message, a
+  wake or the last decision of its escalations calls for it: the agent
+  starts again from what it goes on from (`AgentRecord.restart`), its
+  runner's saved state deleted (`LoopRunner.discard`,
+  `GraphRunner.discard`). A command whose store calls fail is tried again,
+  and refused at the third. With no host, a holder applies commands to the
+  records and keeps messages for the next host. The log (`Campaign.log`),
+  which only the holder writes, numbers its entries, writes them a few at a
+  time, and is read without listing; an entry it could not write is written
+  as `lost`. It also notes when agents start, resume, end, escalate and read
+  their messages. `AgentRecord.escalations()` gives an interrupted agent's
+  escalations by id (`escalation_id`), and `AgentRecord.decisions` their
+  answers until it goes on. Documented in "Commands, the log and the
+  holder" on the Campaigns page.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
-  `ModelCallLimitExceeded`, now in `flowgentic._agents` and still exported
-  from `flowgentic.loop`. `Campaign.limit(name)` gives a limit in force:
+  `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),
+  before it waits for a fleet's admission and not as the fleet's error.
+  `Campaign.limit(name)` gives a limit in force:
   the value a `limits` command set, kept in the meta's `settings`, within
   its ceiling.
 - `AgentHost.cancel(agent_id)` cancels a submitted agent by its id;
