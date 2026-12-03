@@ -1235,12 +1235,13 @@ class Campaign:
 
 
 async def _settle(pending: Callable[[], Iterable[asyncio.Future]]) -> None:
-	"""Wait for the futures ``pending()`` gives, and for those it gives once
-	they end, until it gives none still on its way; their errors are taken.
-	Each wait has a future on its way: since Python 3.12, ``gather`` of
-	futures that have all ended returns without yielding to the event loop,
-	so the callbacks that take them out of ``pending()`` would not run, and a
-	loop until ``pending()`` is empty would never end."""
+	"""Wait for the futures ``pending()`` gives, round by round, until a
+	round finds none of them on its way; their errors are taken. A future
+	added after that round, as by a done callback of its futures, is not
+	waited for. Each round that waits has a future on its way: since Python
+	3.12, ``gather`` of futures that have all ended returns without yielding
+	to the event loop, so the callbacks that take them out of ``pending()``
+	would not run, and a loop until ``pending()`` is empty would never end."""
 	while True:
 		futures = list(pending())
 		on_their_way = any(not f.done() for f in futures)
