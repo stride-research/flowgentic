@@ -46,11 +46,14 @@ A campaign's host names the campaign in each checkpoint of an agent's thread
 own campaign's threads (``GraphRunner.saved``). ``put`` carries that name
 forward in the root namespace: a checkpoint that names no campaign takes the
 name of the checkpoint it follows, so a write over a campaign's thread with a
-plain config, as ``aupdate_state``, leaves the thread the campaign's. A thread
-deleted and made again names none. The saver remembers which campaign the
-root checkpoint it last read or put names, for the last 65,536 threads it
-touched, so that this costs no store call after the read that starts a run
-or an update.
+plain config, as ``aupdate_state``, leaves the thread the campaign's. A fork
+(``aupdate_state(config, None, as_node="__copy__")``) copies a checkpoint as a
+new child of that checkpoint's parent: it takes the name of a checkpoint with
+the same parent, or with none if it has none, which is the one it copies. A
+thread deleted and made again names none. The saver remembers which campaign
+the root checkpoint it last read or put names, and that checkpoint's parent,
+for the last 65,536 threads it touched, so that this costs no store call after
+the read that starts a run, an update or a fork.
 
 One process owns each thread's writes. Within a process, the saver serializes
 updates for a thread and reads the persisted head and pending writes before
@@ -163,7 +166,7 @@ class _Counts:
 
 class _Heads:
 	"""For each thread a saver touched last, the id of the root checkpoint it
-	last read or put, and the campaign that checkpoint names (``CAMPAIGN_KEY``):
+	last read or put, its parent's id, and the campaign it names (``CAMPAIGN_KEY``):
 	what ``put`` carries forward without a store call. A checkpoint's metadata
 	never changes, so an entry stays true of its checkpoint. Beyond ``kept``
 	threads the oldest entries go, and a thread's goes when it is deleted: a
@@ -174,15 +177,21 @@ class _Heads:
 	kept = 1 << 16
 
 	def __init__(self) -> None:
-		self._seen: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
+		self._seen: OrderedDict[str, tuple[str, str | None, str | None]] = OrderedDict()
 
-	def get(self, thread_id: str) -> tuple[str, str | None] | None:
+	def get(self, thread_id: str) -> tuple[str, str | None, str | None] | None:
 		return self._seen.get(thread_id)
 
-	def set(self, thread_id: str, checkpoint_id: str, campaign: str | None) -> None:
+	def set(
+		self,
+		thread_id: str,
+		checkpoint_id: str,
+		parent_id: str | None,
+		campaign: str | None,
+	) -> None:
 		seen = self._seen
 		seen.pop(thread_id, None)  # to the end: touched last
-		seen[thread_id] = (checkpoint_id, campaign)
+		seen[thread_id] = (checkpoint_id, parent_id, campaign)
 		while len(seen) > self.kept:
 			try:
 				seen.popitem(last=False)
@@ -210,7 +219,12 @@ class _Count:
 
 
 class KeyValueSaver(BaseCheckpointSaver[str]):
-	"""Checkpoints in a ``KeyValueStore``; see the module's docstring."""
+	"""Checkpoints in a ``KeyValueStore``; see the module's docstring.
+
+	Carrying a campaign's name forward assumes, as the rest of the saver does,
+	one writer per thread: a write through this saver that follows a checkpoint
+	another saver object has deleted since may still take that checkpoint's
+	name."""
 
 	def __init__(
 		self, store: KeyValueStore, *, keep_last: int = 1, serde: Any = None
@@ -313,25 +327,38 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			return None
 		found = self._tuple(thread_id, ns, *record, config if checkpoint_id else None)
 		if not ns:
-			self._heads.set(thread_id, record[0], found.metadata.get(CAMPAIGN_KEY))
+			parent_id = record[1][2]
+			self._heads.set(
+				thread_id, record[0], parent_id, found.metadata.get(CAMPAIGN_KEY)
+			)
 		return found
 
 	def _carried(
-		self, thread_id: str, parent_id: str, checkpoint_id: str
+		self, thread_id: str, parent_id: str | None, checkpoint_id: str, fork: bool
 	) -> str | None:
 		"""The campaign a root checkpoint put with a plain config carries
 		forward: the one its parent names, or, when this put is made again
 		after the checkpoint replaced its parent, the one the checkpoint
-		names. Known without a store call when either is the checkpoint this
-		saver last read or put for the thread; else one read of it."""
+		names. A fork copies a checkpoint as a new child of that checkpoint's
+		parent, or with no parent: it also carries the name of a checkpoint
+		with the same parent, or with none, which is the one it copies. Known
+		without a store call when the checkpoint is the one this saver last
+		read or put for the thread; else from a read of the head and, above
+		``keep_last=1``, of the parent."""
+
+		def carries(saved_id: str, saved_parent: str | None) -> bool:
+			return saved_id in (parent_id, checkpoint_id) or (
+				fork and saved_parent == parent_id
+			)
+
 		seen = self._heads.get(thread_id)
-		if seen is not None and seen[0] in (parent_id, checkpoint_id):
-			return seen[1]
+		if seen is not None and carries(seen[0], seen[1]):
+			return seen[2]
 		prefix = self._prefix(thread_id, "")
 		head = self.store.get(f"{prefix}/head", None)
-		if head is not None and head[0] in (parent_id, checkpoint_id):
+		if head is not None and carries(head[0], head[3]):
 			saved = head[1:]
-		elif self.keep_last > 1:
+		elif self.keep_last > 1 and parent_id is not None:
 			saved = self.store.get(f"{prefix}/c/{_key_part(parent_id)}", None)
 		else:
 			saved = None
@@ -547,12 +574,14 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			saved_metadata = get_checkpoint_metadata(config, metadata)
 			if not ns:
 				campaign = saved_metadata.get(CAMPAIGN_KEY)
-				if campaign is None and parent_id is not None:
-					# A write with a plain config over a campaign's thread.
-					campaign = self._carried(thread_id, parent_id, checkpoint_id)
+				fork = (metadata or {}).get("source") == "fork"
+				if campaign is None and (parent_id is not None or fork):
+					# A write with a plain config over a campaign's thread, or
+					# a fork of one of its checkpoints.
+					campaign = self._carried(thread_id, parent_id, checkpoint_id, fork)
 					if campaign is not None:
 						saved_metadata[CAMPAIGN_KEY] = campaign
-				self._heads.set(thread_id, checkpoint_id, campaign)
+				self._heads.set(thread_id, checkpoint_id, parent_id, campaign)
 			typed_metadata = self.serde.dumps_typed(saved_metadata)
 			self._counts.checkpoint_bytes += len(typed_checkpoint[1]) + len(
 				typed_metadata[1]

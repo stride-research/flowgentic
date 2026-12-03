@@ -197,8 +197,8 @@ agent sooner than 0.7.1 did.
   run finished, or stopped on another interrupt, ends its agent so without
   running. Each checkpoint names its campaign (`CAMPAIGN_KEY` in its
   metadata; both exported from `flowgentic.langgraph`), and `KeyValueSaver`
-  carries the name forward over a write with a plain config, at no store
-  call: a thread whose last checkpoint names another campaign, or on
+  carries the name forward over a write with a plain config, and over a
+  fork (`as_node="__copy__"`), at no store call: a thread whose last checkpoint names another campaign, or on
   `KeyValueSaver` none (a thread made again outside the campaign), is
   deleted with a warning, and the agent starts from its input. On another
   checkpointer, a thread that names none is the campaign's if the campaign

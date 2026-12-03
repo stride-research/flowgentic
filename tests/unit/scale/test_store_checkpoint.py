@@ -652,10 +652,11 @@ def test_namespaces_are_listed_and_deleted_with_the_thread():
 
 
 def put_named(
-	saver, checkpoint_id, parent=None, campaign=None, ns="", thread="t"
+	saver, checkpoint_id, parent=None, campaign=None, ns="", thread="t", fork=False
 ) -> None:
 	"""Put an empty checkpoint, named after ``campaign`` as a campaign's
-	host's config names it, or with a plain config."""
+	host's config names it, or with a plain config; with ``fork``, as
+	LangGraph puts the copy of a checkpoint (``as_node="__copy__"``)."""
 	configurable = {"thread_id": thread, "checkpoint_ns": ns}
 	if parent:
 		configurable["checkpoint_id"] = parent
@@ -664,7 +665,8 @@ def put_named(
 		config["metadata"] = {CAMPAIGN_KEY: campaign}
 	cp = empty_checkpoint()
 	cp["id"] = checkpoint_id
-	saver.put(config, cp, {"step": 0}, {})
+	metadata = {"source": "fork", "step": 1} if fork else {"step": 0}
+	saver.put(config, cp, metadata, {})
 
 
 def campaign_of(saver, ns="", checkpoint_id=None, thread="t"):
@@ -769,6 +771,73 @@ def test_a_plain_write_after_an_evicted_parent_names_no_campaign():
 	put_named(saver, "c2", parent="c1", campaign="u")
 	put_named(KeyValueSaver(store), "c3", parent="c1")
 	assert campaign_of(KeyValueSaver(store)) is None
+
+
+@pytest.mark.parametrize("keep_last", [1, 2])
+def test_a_fork_names_the_campaign_of_the_checkpoint_it_copies(keep_last):
+	"""A fork puts a copy of a checkpoint as a new child of that
+	checkpoint's parent, or with no parent, as with ``exit`` durability: it
+	names the campaign of the checkpoint it copies, read from the store by a
+	saver that has not seen it, and of an older checkpoint the saver keeps,
+	just read. A fork of a thread made again outside the campaign names
+	none."""
+	store = MemoryStore()
+	saver = KeyValueSaver(store, keep_last=keep_last)
+	put_named(saver, "c1", campaign="u")
+	put_named(saver, "c2", fork=True)  # c1 has no parent
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(KeyValueSaver(store, keep_last=keep_last), "c3", fork=True)
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(saver, "c4", parent="c3", campaign="u")
+	put_named(KeyValueSaver(store, keep_last=keep_last), "c5", parent="c3", fork=True)
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(saver, "c5", parent="c3", fork=True)  # made again
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(saver, "c6", parent="c5")
+	if keep_last == 2:  # a fork of c5, which c6 follows
+		assert campaign_of(saver, checkpoint_id="c5") == "u"
+		put_named(saver, "c7", parent="c3", fork=True)
+		assert campaign_of(KeyValueSaver(store)) == "u"
+	saver.delete_thread("t")
+	put_named(saver, "d1")
+	put_named(saver, "d2", fork=True)
+	put_named(KeyValueSaver(store), "d3", fork=True)
+	assert campaign_of(KeyValueSaver(store)) is None
+
+
+def test_a_fork_of_the_checkpoint_the_saver_read_costs_no_store_call():
+	"""A fork of the checkpoint just read, as ``aupdate_state`` reads it,
+	costs its put alone, with a parent or with none."""
+	store = CountingStore()
+	saver = KeyValueSaver(store)
+	put_named(saver, "c1", campaign="u")
+	campaign_of(saver)
+	store.take()
+	put_named(saver, "c2", fork=True)
+	assert store.take() == {"put": 1}
+	put_named(saver, "c3", parent="c2", campaign="u")
+	campaign_of(saver)
+	store.take()
+	put_named(saver, "c4", parent="c2", fork=True)
+	assert store.take() == {"put": 1}
+	assert campaign_of(KeyValueSaver(store)) == "u"
+
+
+def test_a_fork_with_no_parent_reads_no_older_checkpoint():
+	"""Above ``keep_last=1``, a fork with no parent, of a checkpoint the
+	saver has not read, reads the head and no older checkpoint: it has no
+	parent to read. (``aupdate_state`` reads the checkpoint it forks.)"""
+	costs = []
+	for fork in (False, True):
+		store = CountingStore()
+		put_named(KeyValueSaver(store, keep_last=2), "c1", campaign="u")
+		put_named(KeyValueSaver(store, keep_last=2), "c2", parent="c1", campaign="u")
+		store.take()
+		saver = KeyValueSaver(store, keep_last=2)
+		put_named(saver, "c3", campaign=None if fork else "u", fork=fork)
+		costs.append(store.take())
+	named, forked = costs
+	assert forked == {**named, "get": named["get"] + 1}
 
 
 class CountingStore(MemoryStore):

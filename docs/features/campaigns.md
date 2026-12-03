@@ -87,13 +87,17 @@ agent starts from its input.
 
 `KeyValueSaver` carries the name forward. A checkpoint written over a
 campaign's thread with a plain config, as by `aupdate_state` or a debugging
-`ainvoke`, takes the name of the checkpoint it follows, so the thread stays
-the campaign's: the agent goes on from where that write left it, and if a
-run outside the host finished it, its output is the agent's. A thread that
-names no campaign was made outside the campaign, as by a run that deleted
-the agent's thread and ran again on its id: it is deleted, with a warning,
-and the agent starts from its input. The saver knows the name from the read
-that starts each run or update, so carrying it costs no store call.
+`ainvoke`, takes the name of the checkpoint it follows, and a fork
+(`aupdate_state(config, None, as_node="__copy__")`) the name of the
+checkpoint it copies, so the thread stays the campaign's: the agent goes on
+from where that write left it, and if a run outside the host finished it,
+its output is the agent's. A thread that names no campaign was made outside
+the campaign, as by a run that deleted the agent's thread and ran again on
+its id: it is deleted, with a warning, and the agent starts from its input.
+The saver knows the name from the read that starts each run, update or
+fork, so carrying it costs no store call. It assumes one writer per thread:
+a write that follows a checkpoint another saver object has deleted since
+may still take that checkpoint's name.
 
 Another checkpointer, as LangGraph's own, does not carry the name. There, a
 thread whose last checkpoint names none is the campaign's, with a warning,
@@ -119,6 +123,10 @@ uid = (await Campaign(store, name).meta())["uid"]
 config = {"configurable": {"thread_id": agent_id}, "metadata": {CAMPAIGN_KEY: uid}}
 await graph.aupdate_state(config, {"messages": [note]})
 ```
+
+A fork cannot take the uid this way: LangGraph puts the copy with a config
+of its own, so on another checkpointer a forked thread names no campaign,
+and the campaign's record decides.
 
 A checkpointer that cannot delete threads (LangGraph's base class raises
 `NotImplementedError`) fails the agent rather than start it on another's

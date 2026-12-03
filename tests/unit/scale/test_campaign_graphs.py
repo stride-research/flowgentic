@@ -574,10 +574,11 @@ TWO_CALLS = (("quick_sim", {"x": 1.0}), ("long_sim", {"x": 2.0}))
 async def test_a_tool_node_left_on_its_second_call_suspends_on_it_in_the_next_process(tmp_path):
     """Two calls that suspend, in one ``ToolNode`` task. quick_sim ends, the
     agent resumes with its value and suspends on long_sim, then leaves: the
-    thread keeps quick_sim's value. In the next process quick_sim's call,
-    found in the campaign, takes that value again, and long_sim's, run again,
-    asks until LangGraph has none left for it: the agent suspends on it,
-    rather than wait with its slot."""
+    thread keeps quick_sim's value. In the next process long_sim's call, run
+    again, asks first and gets that value, as LangGraph gives a task's values
+    by the order its calls ask; it asks until LangGraph has none left for
+    it: the agent suspends on it, rather than wait with its slot. quick_sim's
+    call, found in the campaign, goes on without a value."""
     SLOW["on"] = True
     first = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
     await first.host.start()
@@ -586,6 +587,20 @@ async def test_a_tool_node_left_on_its_second_call_suspends_on_it_in_the_next_pr
     await first.host.stop(leave=True)
     await end(first)
     second = await allocation(FileStore(tmp_path, fsync=False), calls_then_answer(*TWO_CALLS), TWO, build=with_a_tool_node)
+    # Both calls read the campaign before they ask; quick_sim's waits until
+    # long_sim's has read it, after which long_sim's asks with no await.
+    recall, read = second.runtime.recall, asyncio.Event()
+
+    async def long_sim_asks_first(tool, *args, **kwargs):
+        if tool.name == "quick_sim":
+            await asyncio.wait_for(read.wait(), 10)
+        try:
+            return await recall(tool, *args, **kwargs)
+        finally:
+            if tool.name == "long_sim":
+                read.set()
+
+    second.runtime.recall = long_sim_asks_first
     await second.host.start()
     second.host.submit(go())
     await until(lambda: second.steps == ["Suspended"], 3)
@@ -594,6 +609,7 @@ async def test_a_tool_node_left_on_its_second_call_suspends_on_it_in_the_next_pr
     await second.session.close()
     assert report.outcomes == {"done": 1} and second.steps == ["Suspended", "Finished"]
     assert RUNS["quick_sim"] == 1 and RUNS["long_sim ended"] == 1
+    assert read.is_set() and sorted(second.found) == ["quick_sim"]
     assert last(second.outputs["a"]) == '{"q": 1.0} | {"y": 4.0}'
 
 
@@ -684,6 +700,45 @@ async def test_a_checkpoint_written_with_a_plain_config_leaves_the_thread_the_ca
     assert ("names no campaign" in caplog.text) == (kind == "memory")
     assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
     assert "a note added by hand" in [m.content for m in second.outputs["a"]["messages"]]
+
+
+@pytest.mark.parametrize("durability", ["sync", "exit"], ids=["a head with a parent", "a head with none"])
+async def test_a_fork_of_a_campaigns_checkpoint_leaves_the_thread_the_campaigns(tmp_path, caplog, durability):
+    """A fork, ``aupdate_state(config, None, as_node="__copy__")``, puts a
+    copy of the thread's last checkpoint as a new child of its parent, with
+    a plain config and metadata of its own. ``KeyValueSaver`` gives the copy
+    the campaign's name, whether that checkpoint has a parent, as with
+    ``sync`` durability, or none, as with ``exit`` durability, which saved
+    no checkpoint before it: the next process resumes the agent from the
+    thread rather than delete it. The copy's tasks are new ones, so its
+    calls run again, and the model's one call reads their results."""
+    store = FileStore(tmp_path, fsync=False)
+    SLOW["on"] = True
+    first = await allocation(store, calls_then_answer(*CALLS), TOOLS, durability=durability)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    await first.host.stop(leave=True)
+    SLOW["on"] = False
+    await until(lambda: any(t.info.tool == "long_sim" for t in first.tasks))
+    await first.campaign.flush()
+    await first.session.close()
+    thread = {"configurable": {"thread_id": "a"}}
+    copied = await first.graph.checkpointer.aget_tuple(thread)
+    assert (copied.parent_config is None) == (durability == "exit")
+    await first.graph.aupdate_state(thread, None, as_node="__copy__")
+    fork = await first.graph.checkpointer.aget_tuple(thread)
+    assert fork.metadata["source"] == "fork" and fork.parent_config == copied.parent_config
+    assert fork.metadata[CAMPAIGN_KEY] == first.campaign.uid
+
+    second = await allocation(store, calls_then_answer(*CALLS), TOOLS, durability=durability)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1} and "did not save" not in caplog.text
+    assert second.steps == ["Suspended", "Finished"]
+    assert second.seen == [["human", "ai", "tool", "tool"]]
+    assert RUNS == {"long_sim": 2, "long_sim ended": 2, "note": 2}
 
 
 async def test_on_another_checkpointer_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_calls(tmp_path, caplog):
