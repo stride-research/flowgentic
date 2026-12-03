@@ -937,6 +937,62 @@ async def test_a_fork_of_delta_state_whose_parent_is_gone_keeps_its_history(
 	]
 
 
+def delta_graph():
+	from typing import Annotated, TypedDict
+
+	DeltaChannel = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+
+	def accumulate(state, batches):
+		return state + [value for batch in batches for value in batch]
+
+	class State(TypedDict):
+		history: Annotated[list[str], DeltaChannel(accumulate, snapshot_frequency=100)]
+
+	builder = StateGraph(State)
+	builder.add_node("append", lambda state: {"history": ["node"]})
+	builder.add_edge(START, "append")
+	builder.add_edge("append", END)
+	return builder
+
+
+@pytest.mark.parametrize("keep_last", [2, 3])
+async def test_a_delta_fork_takes_the_history_of_its_copy_not_of_a_sibling(keep_last):
+	"""An update from the copied checkpoint's parent makes a sibling of it,
+	with the same parent and other channel versions. With the parent gone,
+	a fork takes the history of the checkpoint it copies, kept older than
+	the sibling, not the sibling's."""
+	store = MemoryStore()
+	saver = KeyValueSaver(store, keep_last=keep_last)
+	graph = delta_graph().compile(checkpointer=saver)
+	config = {"configurable": {"thread_id": "delta"}}
+	for label in ["one", "two"]:
+		await graph.ainvoke({"history": [label]}, config)
+	copied = await graph.aget_state(config)
+	await graph.aupdate_state(copied.parent_config, {"history": ["t"]}, as_node="append")
+	for _ in range(keep_last - 2):  # the sibling is kept, and no longer the head
+		await graph.aupdate_state(config, {"history": ["u"]}, as_node="append")
+	assert saver.get_tuple(copied.parent_config) is None
+	forked = await graph.aupdate_state(copied.config, None, as_node="__copy__")
+	assert (await graph.aget_state(forked)).values == copied.values
+
+
+def test_a_delta_write_whose_parent_is_gone_raises_unless_a_fork_finds_its_copy():
+	"""Only a fork takes the history of another checkpoint: a write, or a
+	fork with no kept checkpoint of its parent and versions, whose parent is
+	gone still raises."""
+	saver = KeyValueSaver(MemoryStore(), keep_last=3)
+	put_named(saver, "c1")
+	cp = empty_checkpoint()
+	cp["id"] = "c2"
+	cp["channel_versions"] = {"history": 1}
+	metadata = {"step": 1, "counters_since_delta_snapshot": {"history": 1}}
+	config = {"configurable": {"thread_id": "t", "checkpoint_ns": "", "checkpoint_id": "c0"}}
+	with pytest.raises(ValueError, match="missing parent 'c0'"):
+		saver.put(config, cp, metadata, {})
+	with pytest.raises(ValueError, match="missing parent 'c0'"):
+		saver.put(config, cp, {**metadata, "source": "fork"}, {})
+
+
 def counted(carrier, costs, name, store):
 	"""``carrier``, noting under ``name`` the gets made up to its return."""
 
