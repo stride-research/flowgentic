@@ -435,6 +435,9 @@ async def test_agents_left_while_their_tasks_run_resume_in_the_next_allocation(t
     # One suspension in each allocation: on the same task, run twice.
     assert [(r.status, r.suspensions, r.epoch) for r in records] == [("done", 2, 2)] * 4
     assert [r.output == second.outputs[r.id] for r in records] == [True] * 4
+    # Each state goes once its agent's end is recorded, off the loop: the
+    # runner waits for the deletes on their way.
+    await second.runner.aclose()
     assert second.campaign.store.keys() == []  # each state went at its agent's end
 
 
