@@ -5,7 +5,7 @@ Run it where it may stay, such as on a login node, or once a minute from
 last but sbatch's options, which follow it::
 
     python -m flowgentic.campaign.watch --root ~/campaigns --campaign screen \\
-        resume.sbatch --time=02:00:00 --partition=cpu
+        resume.sbatch --time=02:00:00 --partition=PARTITION
 
 At each look it reads the campaign, and does nothing while a process holds it
 (its lease is live) or a job of the campaign waits or runs in the queue.
@@ -119,6 +119,12 @@ class Slurm:
 		timeout: float = 60.0,
 	) -> None:
 		for arg in args:
+			if arg.startswith("--token"):  # named, never with its value
+				raise ValueError(
+					"--token… after the script would go to sbatch, and its command "
+					"line: the store's token comes only from --token-file, before "
+					"the script"
+				)
 			if (
 				arg in _OWN_OPTIONS
 				or arg.startswith(tuple(f"{o}=" for o in _OWN_OPTIONS))

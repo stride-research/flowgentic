@@ -539,7 +539,7 @@ sbatch's options, which follow it:
 
 ```bash
 python -m flowgentic.campaign.watch --root ~/campaigns --campaign screen \
-    job.sbatch --partition=cpu --time=02:00:00
+    job.sbatch --partition=PARTITION --time=02:00:00
 ```
 
 `--service ADDR --token-file FILE` watches a campaign on the store service

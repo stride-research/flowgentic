@@ -9,7 +9,7 @@ A demo, with the watcher (``flowgentic.campaign.watch``) and ``send.py``:
     export FLOWGENTIC_ROOT=~/campaigns FLOWGENTIC_PYTHON=$(which python)
     python examples/campaign-watch/send.py --campaign screen add a "fold" b "dock"
     python -m flowgentic.campaign.watch --root $FLOWGENTIC_ROOT --campaign screen \
-        --once examples/campaign-watch/job.sbatch --partition=cpu
+        --once examples/campaign-watch/job.sbatch --partition=PARTITION
     python examples/campaign-watch/send.py --campaign screen log
 
 By default the agents' model is scripted, so the demo needs no model server.

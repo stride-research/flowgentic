@@ -657,7 +657,7 @@ def test_slurm_refuses_the_options_the_watcher_sets(option):
 
 
 def test_slurm_takes_other_options():
-    Slurm("resume.sbatch", ["--cluster-constraint=x", "--mem=4G", "-p", "cpu"])
+    Slurm("resume.sbatch", ["--cluster-constraint=x", "--mem=4G", "-p", "batch"])
 
 
 def test_the_watcher_runs_once_from_the_command_line(tmp_path):
@@ -680,7 +680,7 @@ def test_the_watcher_runs_once_from_the_command_line(tmp_path):
             "--once",
             "resume.sbatch",
             "--time=02:00:00",  # sbatch's options, after the script
-            "--partition=cpu",
+            "--partition=batch",
         ],
         capture_output=True,
         text=True,
@@ -693,7 +693,7 @@ def test_the_watcher_runs_once_from_the_command_line(tmp_path):
     assert (tmp_path / "argv").read_text().split() == [
         "--parsable",
         "--time=02:00:00",
-        "--partition=cpu",
+        "--partition=batch",
         "--job-name=flowgentic-screen-e2",
         "--export=ALL",
         "resume.sbatch",
@@ -728,16 +728,26 @@ def test_the_command_line_checks_its_arguments(argv, says, capsys, tmp_path, mon
     assert says in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("typed", [["--token", "t0ken-typed"], ["--token=t0ken-typed"]])
-def test_a_token_typed_on_the_command_line_is_refused_and_not_repeated(typed, capsys, tmp_path, monkeypatch):
-    """--token is no prefix of --token-file, and the error names the
-    option, not its value."""
+@pytest.mark.parametrize(
+    ("typed", "says"),
+    [
+        (["--token", "t0ken-typed", "resume.sbatch"], "unrecognized options: --token\n"),
+        (["--token=t0ken-typed", "resume.sbatch"], "unrecognized options: --token\n"),
+        (["resume.sbatch", "--token", "t0ken-typed"], "--token… after the script would go to sbatch"),
+        (["resume.sbatch", "--token=t0ken-typed"], "--token… after the script would go to sbatch"),
+    ],
+)
+def test_a_token_typed_on_the_command_line_is_refused_and_not_repeated(typed, says, capsys, tmp_path, monkeypatch):
+    """--token is no prefix of --token-file, nor one of sbatch's options
+    after the script, and the error names the option, not its value."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "t").write_text("s3cret")
+    (tmp_path / "t").chmod(0o600)
     with pytest.raises(SystemExit) as exit:
-        main(["--once", "--service", "127.0.0.1:1", "--campaign", "screen", *typed, "resume.sbatch"])
+        main(["--once", "--service", "127.0.0.1:1", "--token-file", "t", "--campaign", "screen", *typed])
     assert exit.value.code == 2
     err = capsys.readouterr().err
-    assert "unrecognized options: --token\n" in err
+    assert says in err
     assert "t0ken-typed" not in err
 
 
@@ -751,13 +761,13 @@ def test_the_command_line_passes_its_defaults_and_sbatch_options(tmp_path, monke
 
     monkeypatch.setattr(watch_module, "Watcher", Made)
     with pytest.raises(SystemExit):
-        main(["--root", str(tmp_path), "--campaign", "screen", "job.sbatch", "-p", "cpu"])
+        main(["--root", str(tmp_path), "--campaign", "screen", "job.sbatch", "-p", "batch"])
     assert made == {
         "every": 60.0,
         "ttl": 30.0,
         "max_failures": 3,
         "name": "screen",
-        "args": ["-p", "cpu"],
+        "args": ["-p", "batch"],
         "script": "job.sbatch",
     }
 
@@ -801,7 +811,7 @@ def test_the_example_runs_with_its_watcher(tmp_path):
         "screen",
         "--once",
         str(example / "job.sbatch"),
-        "--partition=cpu",
+        "--partition=batch",
     )
     assert found.strip() == "submitted", (tmp_path / "job.out").read_text()
     out = (tmp_path / "job.out").read_text()
