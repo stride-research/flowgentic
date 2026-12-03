@@ -109,7 +109,7 @@ The core requires `pydantic`, `opentelemetry-api>=1.43,<2`, for its spans and
 metrics, and `httpx>=0.27,<1`, for the fleet's default transport,
 `HTTPTransport`. Each path is an extra:
 
-- `langgraph`: `langgraph>=1.1.5,<2.0`, `langgraph-checkpoint>=4.3,<5`, and
+- `langgraph`: `langgraph>=1.2.20,<2.0`, `langgraph-checkpoint>=4.3,<5`, and
   `langchain-core`, `langchain`, `langchain-openai` and `langchain-ollama` at
   `>=1.0,<2.0`.
 - `openai`: `openai>=1.109,<4`, for `OpenAITransport`, the transport over the

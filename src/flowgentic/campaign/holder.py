@@ -128,7 +128,9 @@ class Holder:
 	``host``: a host whose ``campaign`` is this one, started or not; the
 	holder starts it if not. Not one running ``run`` or ``run_indexed``,
 	whose agents it can neither give nor cancel. Its runner's inbox, if it
-	has one (``LoopRunner``), must be free: the holder gives it its own.
+	has one (``LoopRunner``), must be free: the holder gives it its own,
+	which gives each message as an ``InboxMessage``, keyed by its command,
+	and may give it again; the runner must take each key once.
 	Another runner's agents are sent no messages. ``every``: seconds between
 	two looks for commands, each one listing of the campaign's commands.
 	``ttl``: seconds of the lease it keeps on the campaign, renewed every
@@ -454,21 +456,26 @@ class Holder:
 		history holds already: a process killed after the record was written,
 		before their deletes, left them there. Those a saved state holds, the
 		runner leaves out."""
-		c = self.campaign
 		for agent_id in list(self._pending):
-			record = await c.record(agent_id)
-			taken = set() if record is None else _taken(record)
-			if not taken:
-				continue
-			pending = self._pending[agent_id]
-			for key, _ in pending:
-				if key in taken:
-					self._track(c._call("delete", c.message_key(agent_id, key)))
-			left = [(k, m) for k, m in pending if k not in taken]
-			if left:
-				self._pending[agent_id] = left
-			else:
-				del self._pending[agent_id]
+			record = await self.campaign.record(agent_id)
+			if record is not None:
+				self._drop_held(agent_id, _taken(record))
+
+	def _drop_held(self, agent_id: str, taken: set[str]) -> None:
+		"""Take the messages whose keys are ``taken`` out of the agent's inbox,
+		here and in the store."""
+		pending = self._pending.get(agent_id)
+		if not pending or not taken:
+			return
+		c = self.campaign
+		for key, _ in pending:
+			if key in taken:
+				self._track(c._call("delete", c.message_key(agent_id, key)))
+		left = [(k, m) for k, m in pending if k not in taken]
+		if left:
+			self._pending[agent_id] = left
+		else:
+			del self._pending[agent_id]
 
 	async def _recover(self) -> None:
 		"""Finish the command the holder before was closing when it ended: log
@@ -850,9 +857,10 @@ class Holder:
 
 	def _recorded(self, agent_id: str, why: str, data: dict) -> None:
 		"""An agent's record has been written. What its run read is in its
-		saved state or its end's history, or goes back to its inbox; an end
-		is logged; an agent that finished before it read its messages goes
-		on with them."""
+		saved state or its end's history, or goes back to its inbox, and so
+		do the messages its end's history holds from an earlier run, given
+		again; an end is logged; an agent that finished before it read its
+		messages goes on with them."""
 		try:
 			if why not in ("suspended", "ended", "left"):
 				return  # the holder's own writes, to an agent that does not run
@@ -867,6 +875,8 @@ class Holder:
 				self._pending[agent_id] = read + self._pending.get(agent_id, [])
 			if why != "ended":
 				return
+			if durable:
+				self._drop_held(agent_id, _taken(_record(agent_id, data)))
 			self._note_end(agent_id, data)
 			if (
 				status == "done"

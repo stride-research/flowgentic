@@ -735,7 +735,7 @@ requires-dist = [
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.0,<2.0" },
     { name = "langchain-ollama", marker = "extra == 'langgraph'", specifier = ">=1.0,<2.0" },
     { name = "langchain-openai", marker = "extra == 'langgraph'", specifier = ">=1.0,<2.0" },
-    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.1.5,<2.0" },
+    { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2.20,<2.0" },
     { name = "langgraph-checkpoint", marker = "extra == 'langgraph'", specifier = ">=4.3,<5" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<2.4" },
     { name = "mkdocs-gen-files", marker = "extra == 'dev'", specifier = ">=0.5" },
