@@ -117,7 +117,13 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   id, is called before each model call, before ``trim``. The messages it
   returns, strings as user messages, join the agent's history there: how a
   person steers an agent while it runs. It returns each message once; one
-  that raises fails the agent's run.
+  that raises fails the agent's run. An inbox that may give a message again,
+  as one that gives its messages at least once across processes, gives it as
+  ``InboxMessage(key, message)``: the agent takes each key once. The keys it
+  has taken go with its history: in its saved state, in its output
+  (``LoopOutput.read``) and in each ``Interruption``, and an input
+  ``{"messages": [...], "read": [...]}`` starts a run with them. A message
+  whose key the history holds already is left out.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
   the value, the call and the history. The store keeps nothing of it, but in
@@ -198,6 +204,7 @@ from flowgentic.tools.conversations import TurnOrder, conversation_key
 
 __all__ = [
 	"DROPPED",
+	"InboxMessage",
 	"Interrupt",
 	"Interruption",
 	"LoopOutput",
@@ -248,25 +255,40 @@ ModelKwargs = Callable[
 
 
 @dataclass(frozen=True, slots=True)
+class InboxMessage:
+	"""A message an inbox gives with a key of its own, such as the command
+	that sent it: the agent takes it once, however often the inbox gives it.
+	``message`` is any message the inbox could give alone: a string, as a user
+	message, or a message."""
+
+	key: str
+	message: Any
+
+
+@dataclass(frozen=True, slots=True)
 class LoopOutput:
 	"""A finished agent's output: its messages, the validated answer when the
-	runner has a ``response_format``, and its model calls."""
+	runner has a ``response_format``, its model calls, and the keys of the
+	inbox's messages its history holds (``InboxMessage``)."""
 
 	messages: list[dict]
 	structured_response: Any = None
 	model_calls: int = 0
+	read: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class Interruption:
 	"""Why an agent stopped: the value its tool raised ``Interrupt`` with, the
-	tool call (in the reply's ``tool_calls`` format), and the agent's messages
-	then, in which that call has no result."""
+	tool call (in the reply's ``tool_calls`` format), the agent's messages
+	then, in which that call has no result, and the keys of the inbox's
+	messages they hold (``InboxMessage``)."""
 
 	value: Any
 	tool_call: dict
 	messages: list[dict]
 	model_calls: int
+	read: tuple[str, ...] = ()
 
 
 class Interrupt(Exception):  # noqa: N818  # a signal, as LangGraph's interrupt
@@ -505,7 +527,9 @@ class LoopRunner:
 		messages = _answer_skipped(_messages(agent.input))
 		stable = self._stable_token(agent.id)
 		token = stable or f"{self._token}-{next(self._runs)}"
-		return await self._run(agent.id, messages, 0, token, replay=stable)
+		return await self._run(
+			agent.id, messages, 0, token, replay=stable, read=_read_of(agent.input)
+		)
 
 	def _stable_token(self, agent_id: str) -> str | None:
 		"""The campaign's token for the agent's turns in this run
@@ -535,6 +559,7 @@ class LoopRunner:
 				agent_id, _answer_skipped(_messages(said)), 0, token, turn=turn
 			)
 		messages = state["messages"]
+		read = list(state.get("read") or ())
 		asking = state.get("asking") or ()
 		if asking and not turn.answers:
 			# A new request, not the answer: each question goes unanswered.
@@ -545,7 +570,7 @@ class LoopRunner:
 			asking = ()
 		if not asking:
 			messages.extend(_answer_skipped(_messages(said)))
-			return await self._run(agent_id, messages, 0, token, turn=turn)
+			return await self._run(agent_id, messages, 0, token, turn=turn, read=read)
 		# The answer: the result of the call that asked, and the agent goes on
 		# from there, with the model calls of a message of its own. The reply's
 		# other calls have their results, but those that asked too, which run
@@ -555,7 +580,7 @@ class LoopRunner:
 		)
 		i, made, _ = _pending(messages)
 		_order(messages, i, made)
-		return await self._run(agent_id, messages, 0, token, turn=turn)
+		return await self._run(agent_id, messages, 0, token, turn=turn, read=read)
 
 	async def forget(self, agent_id: str, conversation: str) -> None:
 		"""Delete a conversation's state, once its last turn's run has ended,
@@ -611,6 +636,7 @@ class LoopRunner:
 			fresh=fresh,
 			other=other,
 			replay=replay,
+			read=list(state.get("read") or ()),
 		)
 
 	async def discard(self, agent_id: str) -> None:
@@ -794,6 +820,7 @@ class LoopRunner:
 		fresh: str | None = None,
 		other: bool = False,
 		replay: str | None = None,
+		read: list[str] | None = None,
 	) -> Step:
 		"""Run the agent from its messages. ``turn``: a conversation's, whose
 		state is put as the run ends (``_keep``). ``fresh``: for a new run of
@@ -802,7 +829,9 @@ class LoopRunner:
 		the runtime recalls its pending calls (``ToolRuntime.recall``).
 		``replay``: the campaign's token for the agent and this process's
 		epoch, which its turns take: its model calls find the tasks the same
-		turns ran in earlier processes."""
+		turns ran in earlier processes. ``read``: the keys of the inbox's
+		messages the history holds (``InboxMessage``), which the run adds to."""
+		read = [] if read is None else read
 		try:
 			if other:
 				if self.rebuild is not None:
@@ -819,7 +848,7 @@ class LoopRunner:
 						or None
 					)
 			step = await self._loop(
-				agent_id, messages, calls, token, tasks or {}, fresh, kept
+				agent_id, messages, calls, token, tasks or {}, read, fresh, kept
 			)
 			if turn is not None and not isinstance(step, Suspended):
 				await self._keep(turn, step)
@@ -846,18 +875,21 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		tasks: Mapping[str, dict],
+		read: list[str],
 		fresh: str | None = None,
 		kept: dict[int, list[str]] | None = None,
 	) -> Step:
-		"""Run the agent's turns. ``fresh``: the token of the turns after the
-		pending calls, for a new run of a saved state. ``kept``: the keys of
-		the tasks the campaign keeps of the turns to come, by turn, which their
-		calls may find again (``ToolRuntime.recall_turn``)."""
+		"""Run the agent's turns. ``read``: the keys of the inbox's messages
+		the history holds, which the inbox adds to. ``fresh``: the token of the
+		turns after the pending calls, for a new run of a saved state.
+		``kept``: the keys of the tasks the campaign keeps of the turns to
+		come, by turn, which their calls may find again
+		(``ToolRuntime.recall_turn``)."""
 		i, made, pending = _pending(messages)
 		while True:
 			if pending:
 				step = await self._tools_turn(
-					agent_id, messages, calls, token, i, made, pending, tasks
+					agent_id, messages, calls, token, i, made, pending, tasks, read
 				)
 				tasks = {}  # the task ids saved for the calls that suspended
 				if step is not None:
@@ -870,7 +902,7 @@ class LoopRunner:
 					"without an answer"
 				)
 			if self.inbox is not None:
-				messages.extend(await self._inboxed(agent_id))
+				messages.extend(await self._inboxed(agent_id, read))
 			if self.trim is not None:
 				messages = await self._trimmed(messages)
 			reply = await self._ask(agent_id, messages)
@@ -889,21 +921,32 @@ class LoopRunner:
 			if made:
 				continue
 			if self._answer is None:
-				return Finished(LoopOutput(messages, None, calls))
+				return Finished(LoopOutput(messages, None, calls, tuple(read)))
 			answer = self._parse(reply)
 			if answer is not None:
-				return Finished(LoopOutput(messages, answer, calls))
+				return Finished(LoopOutput(messages, answer, calls, tuple(read)))
 			nudge = f"Answer by calling the {self._answer} tool, on its own."
 			messages.append({"role": "user", "content": nudge})
 
-	async def _inboxed(self, agent_id: str) -> list[dict]:
-		"""The messages the inbox holds for the agent, as OpenAI-format messages."""
+	async def _inboxed(self, agent_id: str, read: list[str]) -> list[dict]:
+		"""The messages the inbox holds for the agent, as OpenAI-format
+		messages, but those whose key ``read`` holds (``InboxMessage``): the
+		others' keys join it."""
 		out = self.inbox(agent_id)
 		if inspect.isawaitable(out):
 			out = await out
-		if isinstance(out, str):  # one message, not one for each character
+		if isinstance(out, (str, InboxMessage)):  # one message
 			out = [out]
-		return _messages(list(out)) if out else []
+		if not out:
+			return []
+		taken = []
+		for item in out:
+			if not isinstance(item, InboxMessage):
+				taken.append(item)
+			elif item.key not in read:
+				read.append(item.key)
+				taken.append(item.message)
+		return _messages(taken) if taken else []
 
 	async def _rebuilt(self, messages: list[dict]) -> list[dict]:
 		out = self.rebuild(messages)
@@ -982,6 +1025,7 @@ class LoopRunner:
 		made: list[_Call],
 		pending: list[_Call],
 		saved: Mapping[str, dict],
+		read: list[str],
 	) -> Step | None:
 		scope = f"{token}-{calls}"  # the same when the agent resumes
 		alone = len(made) == 1
@@ -1016,7 +1060,9 @@ class LoopRunner:
 					sent[result.wait[1]] = result.call
 			if result.interrupt is not None:
 				stops.append(
-					Interruption(result.interrupt.value, call.raw, messages, calls)
+					Interruption(
+						result.interrupt.value, call.raw, messages, calls, tuple(read)
+					)
 				)
 			if result.answer is not None:
 				answer = result.answer
@@ -1025,13 +1071,13 @@ class LoopRunner:
 			# Tasks first: an agent never ends interrupted with tasks in flight.
 			# Its interrupted calls have no result yet, so they run again once
 			# the tasks have ended, and stop it then.
-			await self._save(agent_id, messages, calls, token, sent)
+			await self._save(agent_id, messages, calls, token, sent, read)
 			return Suspended(tuple(waits))
 		if stops:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
 		if answer is not None:
-			return Finished(LoopOutput(messages, answer, calls))
+			return Finished(LoopOutput(messages, answer, calls, tuple(read)))
 		return None
 
 	# --- one tool call ---------------------------------------------------------------
@@ -1259,6 +1305,7 @@ class LoopRunner:
 		calls: int,
 		token: str,
 		sent: Mapping[str, dict] | None = None,
+		read: list[str] | None = None,
 	) -> None:
 		await self._settled(agent_id)
 		_READ.set(None)  # a state ``saved`` read is older than this one
@@ -1268,6 +1315,10 @@ class LoopRunner:
 			"token": token,
 			"runner": self._token,
 		}
+		if read:
+			# The keys of the inbox's messages the history holds: a resume that
+			# is given one again leaves it out.
+			state["read"] = list(read)
 		if sent:
 			# The calls to other agents, by key: the callee's task id and the
 			# seconds left. A resume that finds no reply in the runtime fetches
@@ -1337,8 +1388,12 @@ class LoopRunner:
 				"messages": stops[0].messages,
 				"asking": [stop.tool_call.get("id") for stop in stops],
 			}
+			read = stops[0].read
 		else:
 			state = {"messages": step.output.messages}
+			read = step.output.read
+		if read:
+			state["read"] = list(read)
 		key = self.conversation_key(turn.agent_id, turn.conversation)
 		if not self._store_waits("put"):
 			self.store.put(key, state)
@@ -1590,6 +1645,16 @@ def _messages(value: object) -> list[dict]:
 		else:
 			raise TypeError(f"not a message: {m!r}")
 	return out
+
+
+def _read_of(value: object) -> list[str]:
+	"""The keys of the inbox's messages an input history holds: its
+	``read``, for an input ``{"messages": [...], "read": [...]}``."""
+	if isinstance(value, dict) and "messages" in value:
+		read = value.get("read")
+		if isinstance(read, (list, tuple)):
+			return [k for k in read if isinstance(k, str)]
+	return []
 
 
 def _answer_skipped(messages: list[dict]) -> list[dict]:

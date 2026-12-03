@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from _basics import FAST, ScriptedTransport, reply, tool_results, until
+from _basics import FAST, ScriptedTransport, reply, thread_session, tool_results, until
 
 from flowgentic.campaign import APPROVED, DENIED, Campaign, Holder, _settle, escalation_id
 from flowgentic.door import request_approval
@@ -19,6 +19,7 @@ from flowgentic.fleet import Fleet
 from flowgentic.host import Agent, AgentHost, Finished
 from flowgentic.loop import LoopRunner
 from flowgentic.store import FileStore, MemoryStore
+from flowgentic.tools import ToolRuntime, task_tool
 
 # --- helpers ---------------------------------------------------------------------------
 
@@ -871,6 +872,216 @@ async def test_a_reopen_applied_again_after_a_kill_runs_the_agent(tmp_path, kind
         assert (record.status, record.model_calls) == ("done", 2)
     finally:
         await second.stop()
+
+
+# --- a message's effect, once ----------------------------------------------------------
+
+
+class Dies:
+    """A store whose process is killed at the first write ``when(name, key,
+    value)`` holds for: neither that write nor any after it lands."""
+
+    def __init__(self, store, when):
+        self.inner = store
+        self.when = when
+        self.dead = False
+
+    def _lands(self, name, key, value=None):
+        self.dead = self.dead or self.when(name, key, value)
+        return not self.dead
+
+    def get(self, key, default=None):
+        return self.inner.get(key, default)
+
+    def put(self, key, value):
+        if self._lands("put", key, value):
+            self.inner.put(key, value)
+
+    def delete(self, key):
+        if self._lands("delete", key):
+            self.inner.delete(key)
+
+    def contains(self, key):
+        return self.inner.contains(key)
+
+    def keys(self, prefix=""):
+        return self.inner.keys(prefix)
+
+
+async def tasks_holder(store, model, tools):
+    """A holder whose host's runner runs task tools, on a session of its own."""
+    campaign = Campaign(store, "screen")
+    session = await thread_session()
+    runtime = ToolRuntime(session, campaign=campaign)
+    runner = LoopRunner(model, tools, runtime=runtime, store=campaign.store)
+    host = AgentHost(runner, campaign=campaign, stagger=FAST, collector=None)
+    holder = Holder(campaign, host, every=3600.0)
+    holder.session = session
+    return holder
+
+
+def users(record):
+    return [m["content"] for m in record.output.messages if m["role"] == "user"]
+
+
+async def test_a_message_given_again_after_a_kill_is_taken_once(tmp_path):
+    """A process killed after an agent's state, which holds a message, was
+    saved, and before its record was: the message is still in the store, and
+    the next process gives it again. The agent, resumed from that state,
+    leaves it out."""
+    release = threading.Event()
+
+    def sim(x: float) -> dict:
+        """A simulation."""
+        release.wait(10)
+        return {"y": x}
+
+    def script(messages):
+        n = len(tool_results(messages))
+        if n < 2:
+            return reply(calls=[(f"c-{n}", "sim", {"x": float(n)})])
+        return reply(" / ".join(m["content"] for m in messages if m["role"] == "user"))
+
+    inner = FileStore(tmp_path, fsync=False)
+
+    def killed(name, key, value):  # at the record of its second suspension
+        return key.endswith("/agents/a") and (value or {}).get("suspensions") == 2
+
+    tools = [task_tool(sim, suspend=True)]
+    first = await tasks_holder(Dies(inner, killed), ScriptedTransport(script), tools)
+    campaign = first.campaign
+    try:
+        async with first:
+            await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+            await first.poll()
+            await until(lambda: inner.contains(campaign.agent_key("a")) and inner.get(campaign.agent_key("a"))["status"] == "suspended")
+            key = await campaign.send("message", actor="ana", agent="a", text="use 4 cores")
+            await first.poll()
+            release.set()  # it reads the message, then suspends again, and is killed
+            await first.idle()
+    finally:
+        await first.session.close()
+    assert first.campaign.backend.dead
+    state = inner.get(f"{campaign.prefix}state/loop/a")
+    assert state["read"] == [key]  # its state holds the message
+    assert inner.get(campaign.agent_key("a"))["suspensions"] == 1  # its record does not
+    assert [m[1] for m in await Campaign(inner, "screen").messages("a")] == [key]
+
+    second = await tasks_holder(inner, ScriptedTransport(script), tools)
+    again = second.campaign
+    try:
+        async with second:
+            await second.resume_agents()
+            await second.idle()
+    finally:
+        await second.session.close()
+    record = await again.record("a")
+    assert record.status == "done"
+    assert users(record) == ["go", "use 4 cores"]  # once
+    assert record.output.messages[-1]["content"] == "go / use 4 cores"
+    assert await again.messages() == []  # gone with its end
+    reads = [e.detail["commands"] for e in await entries(again, "message_read")]
+    assert reads == [[key], [key]]  # given in each process, taken once
+
+
+@pytest.mark.parametrize("how", ["done", "interrupted"])
+async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_next_start(tmp_path, how):
+    """A process killed after an agent's end was recorded, before the
+    messages its history took left the store: the next holder takes them out
+    as it starts, and the agent, when it goes on, takes none of them again."""
+
+    def script(messages):  # a note, then an answer or a question
+        n = len(tool_results(messages))
+        if n == 0:
+            return reply(calls=[("c-1", "note_it", {"text": "x"})])
+        if n == 1 and how == "interrupted":
+            args = {"action": "submit", "reason": "r"}
+            return reply(calls=[("c-approve", "request_approval", args)])
+        return reply(" / ".join(said(messages)))
+
+    inner = FileStore(tmp_path, fsync=False)
+
+    def killed(name, key, value):
+        return name == "delete" and "/inbox/" in key
+
+    gate = Gate(script)
+    first = holder_for(Dies(inner, killed), gate, [note_it, request_approval])
+    campaign = first.campaign
+    async with first:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await first.poll()
+        await asyncio.wait_for(gate.waiting.wait(), 10)
+        key = await campaign.send("message", actor="ana", agent="a", text="use 4 cores")
+        await first.poll()
+        gate.opened.set()  # it reads the message before its second model call
+        await first.idle()
+    assert campaign.backend.dead
+    record = await Campaign(inner, "screen").record("a")
+    assert record.status == how
+    held = record.output.read if how == "done" else record.interrupts[0].read
+    assert held == (key,)
+    assert [m[1] for m in await Campaign(inner, "screen").messages("a")] == [key]
+
+    model = ScriptedTransport(script)
+    second = holder_for(inner, model, [note_it, request_approval])
+    again = second.campaign
+    async with second:
+        assert second._pending == {}
+        if how == "done":
+            more = await again.send("message", actor="ana", agent="a", text="and 8 more")
+        else:
+            await again.send("answer", actor="ana", agent="a", call_id="c-approve", decision="approved")
+        await second.poll()
+        await second.idle()
+    assert await again.messages() == []
+    record = await again.record("a")
+    assert record.status == "done"
+    if how == "done":
+        assert users(record) == ["go", "use 4 cores", "and 8 more"]
+        assert record.output.read == (key, more)
+    else:
+        assert users(record) == ["go", "use 4 cores"]
+        assert record.output.messages[-1]["content"] == f"go / noted x / use 4 cores / {APPROVED}"
+        assert record.output.read == (key,)
+
+
+async def test_two_escalations_of_one_turn_are_decided_across_a_restart(tmp_path):
+    """An agent asks twice in one reply; one escalation is decided, the
+    process ends, and the next decides the other: the agent goes on with
+    both decisions, once."""
+
+    def asks_twice(messages):
+        if not tool_results(messages):
+            return reply(
+                calls=[
+                    ("c-1", "request_approval", {"action": "one", "reason": "r"}),
+                    ("c-2", "request_approval", {"action": "two", "reason": "r"}),
+                ]
+            )
+        return reply(" / ".join(said(messages)[1:]))
+
+    store = FileStore(tmp_path, fsync=False)
+    first = holder_for(store, ScriptedTransport(asks_twice), [request_approval])
+    async with first:
+        await first.campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await first.poll()
+        await first.idle()
+        await first.campaign.send("answer", actor="h", agent="a", call_id="c-2", decision="denied", note="no")
+        await first.poll()
+    record = await first.campaign.record("a")
+    assert record.status == "interrupted" and list(record.decisions) == ["c-2"]
+
+    second = holder_for(store, ScriptedTransport(asks_twice), [request_approval])
+    again = second.campaign
+    async with second:
+        key = await again.send("answer", actor="h", agent="a", call_id="c-1", decision="approved")
+        await second.poll()
+        assert (await outcome(again, key)).detail["reopened"] is True
+        await second.idle()
+    record = await again.record("a")
+    assert record.status == "done" and record.decisions == {}
+    assert record.output.messages[-1]["content"] == f"{APPROVED} / {DENIED} no"
+    assert [m.get("tool_call_id") for m in record.output.messages if m["role"] == "tool"] == ["c-1", "c-2"]
 
 
 async def test_an_add_applied_again_queues_nothing_twice():

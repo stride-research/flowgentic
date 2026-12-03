@@ -206,10 +206,12 @@ class Runner(Protocol):
 	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
 	the agent's state from a suspension, maybe another process's. A host with
 	a campaign resumes such an agent, with no tasks done, and starts every
-	other; with no ``saved``, it starts them all. And ``async
-	discard(agent_id)``: delete that state, for an agent reopened to start
-	again (``AgentRecord.restart``). ``LoopRunner`` and ``GraphRunner`` have
-	both."""
+	other; with no ``saved``, it starts them all. An agent reopened by the
+	answers to its interrupts (``AgentRecord.answers``) is resumed with them
+	as ``done``, by interrupt id: ``GraphRunner`` resumes its kept thread with
+	them. And ``async discard(agent_id)``: delete that state, for an agent
+	reopened to start again (``AgentRecord.restart``). ``LoopRunner`` and
+	``GraphRunner`` have both."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -1459,10 +1461,16 @@ class AgentHost:
 				else:
 					agent, resume = await self._resumes(agent, record, result)
 					read = True
+					if resume is None and record is not None and record.answers:
+						raise RuntimeError(
+							f"agent {agent.id} goes on from the answers to its "
+							"interrupts, and its runner keeps no state to resume "
+							"with them"
+						)
 					if campaign is not None:
-						campaign.started(agent.id, resumed=resume)
-					if resume:
-						step = await self.runner.resume(agent, {})
+						campaign.started(agent.id, resumed=resume is not None)
+					if resume is not None:
+						step = await self.runner.resume(agent, resume)
 					else:
 						step = await self.runner.start(agent)
 					stalled, last = 0, None
@@ -1567,17 +1575,21 @@ class AgentHost:
 
 	async def _resumes(
 		self, agent: Agent, record: Any, result: AgentResult
-	) -> tuple[Agent, bool]:
-		"""The agent as it runs, and whether to resume it: in a campaign, from
-		the state its runner saved at its last suspension, in this process or
-		an earlier one (``saved``). The runner's state decides, not the record,
-		which may lag it: a process can end between the two writes. But an
-		agent whose record was reopened to start again (``restart``, by a
-		message, an answer or a wake) starts from its input, and its runner's
-		state, if any, is deleted (``discard``). An agent submitted with no
-		input takes its recorded one."""
+	) -> tuple[Agent, dict[str, Any] | None]:
+		"""The agent as it runs, and, to resume it, what with (``None`` to
+		start it): in a campaign, from the state its runner saved at its last
+		suspension, in this process or an earlier one (``saved``), with no
+		tasks done. The runner's state decides, not the record, which may lag
+		it: a process can end between the two writes. But an agent whose
+		record was reopened to start again (``restart``, by a message, an
+		answer or a wake) starts from its input, and its runner's state, if
+		any, is deleted (``discard``); and a graph's agent reopened by its
+		answers (``answers``) resumes its kept thread with them: its caller
+		fails it if its runner keeps none. An agent submitted with no input
+		takes its recorded one."""
 		if self.campaign is None:
-			return agent, False
+			return agent, None
+		answers: dict[str, Any] = {}
 		if record is not None:
 			result.suspensions = record.suspensions
 			if agent.input is None and record.input is not None:
@@ -1586,9 +1598,12 @@ class AgentHost:
 				discard = getattr(self.runner, "discard", None)
 				if discard is not None:
 					await discard(agent.id)
-				return agent, False
+				return agent, None
+			answers = dict(record.answers)
 		saved = getattr(self.runner, "saved", None)
-		return agent, saved is not None and bool(await saved(agent.id))
+		if saved is not None and await saved(agent.id):
+			return agent, answers
+		return agent, None
 
 	async def _suspended(
 		self, campaign: Campaign, agent: Agent, step: Suspended, result: AgentResult

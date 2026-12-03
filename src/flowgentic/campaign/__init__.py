@@ -172,7 +172,10 @@ class AgentRecord:
 	on: its next suspension or end writes a record without them, and the
 	log keeps them all. ``restart``: reopened to start again from ``input``
 	(by a message, an answer or a wake), not to resume from a state its
-	runner saved.
+	runner saved. ``answers``: for a graph's agent reopened once its
+	escalations are decided, what each of its interrupts resumes with, by
+	interrupt id: its runner resumes the thread it kept with them
+	(``Command(resume=...)``), rather than start again.
 	"""
 
 	id: str
@@ -189,6 +192,7 @@ class AgentRecord:
 	model_calls: int = 0
 	decisions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 	restart: bool = False
+	answers: Mapping[str, Any] = field(default_factory=dict)
 
 	@property
 	def ended(self) -> bool:
@@ -198,21 +202,50 @@ class AgentRecord:
 	def escalations(self) -> list[tuple[str, Any]]:
 		"""Its interruptions that ask a human, each with its escalation id
 		(``escalation_id``): those of an agent loop (``Interruption``), which
-		name their tool call. An ``answer`` decides one by its call's id."""
+		name their tool call, and a graph's questions (LangGraph's
+		``interrupt()``), which have ids of their own. An ``answer`` decides
+		one by its call's id, or by the question's id. A graph's interrupts
+		that wait on Flowgentic's tasks ask no one."""
 		out = []
 		for stop in self.interrupts:
-			call = getattr(stop, "tool_call", None)
-			if isinstance(call, Mapping) and call.get("id"):
-				out.append((escalation_id(self.id, self.model_calls, call["id"]), stop))
+			asked = _asked_by(stop)
+			if asked is not None:
+				out.append((escalation_id(self.id, self.model_calls, asked), stop))
 		return out
 
 
 def escalation_id(agent_id: str, model_calls: int, call_id: str) -> str:
 	"""An escalation's id: ``<agent>:<model calls>:<call id>``, with the
 	agent's model calls over all its runs as its record counts them when it
-	is interrupted. The same in every process, and unique where a model
-	server numbers its calls per reply."""
+	is interrupted, and the id of the tool call that asked, or of a graph's
+	interrupt. The same in every process, and unique where a model server
+	numbers its calls per reply."""
 	return f"{agent_id}:{model_calls}:{call_id}"
+
+
+# The key of the interrupt value a graph's task tool raises with
+# (``flowgentic.langgraph.PENDING_KEY``): an interrupt that waits on a task.
+_PENDING = "flowgentic_pending"
+
+
+def _asked_by(stop: Any) -> str | None:  # noqa: ANN401  # an interrupt
+	"""The id an interrupt that asks a human is answered by: its tool call's,
+	for an agent loop's ``Interruption``; its own, for a graph's question.
+	``None`` for an interrupt that waits on a task, or that has neither."""
+	call = getattr(stop, "tool_call", None)
+	if isinstance(call, Mapping):
+		asked = call.get("id")
+		return asked if isinstance(asked, str) and asked else None
+	asked = getattr(stop, "id", None)
+	if not isinstance(asked, str) or not asked or _waits_on_task(stop):
+		return None
+	return asked
+
+
+def _waits_on_task(stop: Any) -> bool:  # noqa: ANN401  # an interrupt
+	"""Whether a graph's interrupt waits on a task, rather than ask."""
+	value = getattr(stop, "value", None)
+	return isinstance(value, Mapping) and _PENDING in value
 
 
 @dataclass(frozen=True, slots=True)
@@ -1252,6 +1285,7 @@ def _record(agent_id: str, data: dict) -> AgentRecord:
 		updated=data.get("updated", 0.0),
 		model_calls=data.get("model_calls", 0),
 		restart=bool(data.get("restart")),
+		answers=dict(data.get("answers") or {}),
 	)
 
 

@@ -38,8 +38,12 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. A run that left its process mid-way, as by
 ``stop(leave=True)``, goes on from the last step it finished. A thread
 whose run finished, or stopped on another interrupt, ends the agent as it
-did, without running: the host's record of the end was lost. One whose run
-failed runs its failed step again. The model calls since the last
+did, without running: the host's record of the end was lost. But one
+stopped on questions (``interrupt()`` in a tool or a node) that a
+campaign's ``answer`` commands have decided goes on: the host resumes it
+with the answers (``AgentRecord.answers``), and each ``interrupt()``
+returns its decision, ``{"decision": "approved" | "denied", "note": ...}``.
+One whose run failed runs its failed step again. The model calls since the last
 checkpoint are made again, and so are the tasks of the steps after it: a
 step made again from an earlier checkpoint gives its tasks new ids. With
 ``durability="exit"``, the default, a run saves its thread only when it
@@ -520,7 +524,7 @@ class GraphRunner:
 		config = self._config(agent)
 		kept = self._take_read(agent.id)
 		if kept is not None:
-			return await self._resume_kept(agent, config, kept)
+			return await self._resume_kept(agent, config, kept, done)
 		limit = self._limit(config)
 		count = self._count(agent.id)
 		count[0] += 1
@@ -540,15 +544,22 @@ class GraphRunner:
 		return await self._run(Command(resume=done), agent, config, resumed)
 
 	async def _resume_kept(
-		self, agent: Agent, config: dict, state: StateSnapshot
+		self, agent: Agent, config: dict, state: StateSnapshot, answers: dict
 	) -> Step:
 		"""Run on the thread ``saved`` read, which an earlier run, maybe of
-		another process, left. A run that finished, or stopped on an interrupt
-		not a task tool's, ends the agent as it did, without running."""
+		another process, left. A run that finished ends the agent as it did,
+		without running, and so does one that stopped on interrupts not a task
+		tool's, unless ``answers`` has a value for each, by interrupt id: the
+		run goes on with them (``Command(resume=...)``), as a campaign's
+		``answer`` has it."""
 		self._resumes.pop(agent.id, None)
-		if any(_foreign(i) for i in state.interrupts):
-			return Interrupted(tuple(state.interrupts))
-		if not state.next and not state.interrupts:
+		asking = [i for i in state.interrupts if _foreign(i)]
+		value = None
+		if asking:
+			if any(i.id not in answers for i in asking):
+				return Interrupted(tuple(state.interrupts))
+			value = Command(resume={i.id: answers[i.id] for i in asking})
+		elif not state.next and not state.interrupts:
 			step = Finished(state.values)
 			await self._ended(agent, step)
 			return step
@@ -566,9 +577,9 @@ class GraphRunner:
 		)
 		count = self._count(agent.id)
 		count[0] += 1
-		# No resume value: each interrupt of the thread's tasks takes the value
-		# the thread kept for it, if any, or raises again.
-		return await self._run(None, agent, config, resumed)
+		# No resume value for them: each interrupt of the thread's tasks takes
+		# the value the thread kept for it, if any, or raises again.
+		return await self._run(value, agent, config, resumed)
 
 	def _count(self, agent_id: str) -> list[int]:
 		count = self._resumes.get(agent_id)
