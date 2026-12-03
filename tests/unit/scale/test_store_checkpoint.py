@@ -743,6 +743,24 @@ def test_a_plain_write_reads_one_checkpoint_when_the_saver_forgot_the_thread(
 	assert len(saver._heads._seen) == 2
 
 
+def test_the_saver_forgets_the_thread_it_touched_least_recently(monkeypatch):
+	"""A thread touched again is remembered over one touched since."""
+	from flowgentic.langgraph import checkpoint as module
+
+	monkeypatch.setattr(module._Heads, "kept", 2)
+	store = CountingStore()
+	saver = KeyValueSaver(store)
+	put_named(saver, "c1", campaign="u", thread="t1")
+	put_named(saver, "c1", campaign="u", thread="t2")
+	put_named(saver, "c2", parent="c1", thread="t1")  # touched again
+	put_named(saver, "c1", campaign="u", thread="t3")
+	store.take()
+	put_named(saver, "c3", parent="c2", thread="t1")
+	assert store.take() == {"put": 1}
+	put_named(saver, "c2", parent="c1", thread="t2")
+	assert store.take() == {"get": 1, "put": 1}
+
+
 def test_a_plain_write_after_an_evicted_parent_names_no_campaign():
 	"""A parent the saver no longer keeps gives no name to carry."""
 	store = MemoryStore()
