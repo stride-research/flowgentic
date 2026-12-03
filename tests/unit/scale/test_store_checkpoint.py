@@ -823,21 +823,62 @@ def test_a_fork_of_the_checkpoint_the_saver_read_costs_no_store_call():
 	assert campaign_of(KeyValueSaver(store)) == "u"
 
 
-def test_a_fork_with_no_parent_reads_no_older_checkpoint():
-	"""Above ``keep_last=1``, a fork with no parent, of a checkpoint the
-	saver has not read, reads the head and no older checkpoint: it has no
-	parent to read. (``aupdate_state`` reads the checkpoint it forks.)"""
-	costs = []
-	for fork in (False, True):
+@pytest.mark.parametrize("keep_last", [2, 3])
+def test_a_fork_of_an_older_checkpoint_names_its_campaign_unread(keep_last):
+	"""Above ``keep_last=1``, a fork of an older checkpoint the saver keeps,
+	by a saver that has not read it, names that checkpoint's campaign, found
+	among the kept ones, not its parent's, nor none when the parent is no
+	longer kept. (``aupdate_state`` reads the checkpoint it forks first.)"""
+	def thread() -> MemoryStore:
+		# c1 (v) -> c2 (u) -> c3: c2 is kept, and c1 only at keep_last=3.
+		store = MemoryStore()
+		put_named(KeyValueSaver(store, keep_last=keep_last), "c1", campaign="v")
+		put_named(
+			KeyValueSaver(store, keep_last=keep_last), "c2", parent="c1", campaign="u"
+		)
+		put_named(KeyValueSaver(store, keep_last=keep_last), "c3", parent="c2")
+		return store
+
+	store = thread()
+	put_named(KeyValueSaver(store, keep_last=keep_last), "f1", parent="c1", fork=True)
+	assert campaign_of(KeyValueSaver(store)) == "u"  # c2's, not c1's or none
+	if keep_last == 3:  # a copy of c1, which has no parent
+		store = thread()
+		put_named(KeyValueSaver(store, keep_last=3), "f2", fork=True)
+		assert campaign_of(KeyValueSaver(store)) == "v"
+
+
+def test_a_fork_unread_reads_the_kept_checkpoints_until_the_one_it_copies():
+	"""Unread, a fork reads the head, the index, and the older checkpoints
+	the saver keeps, newest first, until the one it copies; a plain write
+	reads the head, and its parent if the head is not it."""
+	costs = {}
+	for name, parent, fork in (
+		("f1", "c2", True),  # copies c3: head, index, c3
+		("f2", None, True),  # copies c1: head, index, c3, c2, c1
+		("p1", "c2", False),  # follows c2: head, c2
+	):
 		store = CountingStore()
-		put_named(KeyValueSaver(store, keep_last=2), "c1", campaign="u")
-		put_named(KeyValueSaver(store, keep_last=2), "c2", parent="c1", campaign="u")
+		put_named(KeyValueSaver(store, keep_last=4), "c1", campaign="u")
+		for i in (2, 3, 4):
+			put_named(KeyValueSaver(store, keep_last=4), f"c{i}", parent=f"c{i - 1}")
 		store.take()
-		saver = KeyValueSaver(store, keep_last=2)
-		put_named(saver, "c3", campaign=None if fork else "u", fork=fork)
-		costs.append(store.take())
-	named, forked = costs
-	assert forked == {**named, "get": named["get"] + 1}
+		saver = KeyValueSaver(store, keep_last=4)
+		saver._kept_carrier = counted(saver._kept_carrier, costs, name, store)
+		put_named(saver, name, parent=parent, fork=fork)
+		assert campaign_of(KeyValueSaver(store)) == "u"
+	assert costs == {"f1": 3, "f2": 5, "p1": 2}
+
+
+def counted(carrier, costs, name, store):
+	"""``carrier``, noting under ``name`` the gets made up to its return."""
+
+	def wrapped(*args):
+		found = carrier(*args)
+		costs[name] = store.calls["get"]
+		return found
+
+	return wrapped
 
 
 class CountingStore(MemoryStore):
