@@ -41,6 +41,16 @@ every call reuses. This costs one read of the parent's head (and of its index,
 above ``keep_last=1``) when a namespace registers, and nothing in the root
 namespace.
 
+A campaign's host names the campaign in each checkpoint of an agent's thread
+(``CAMPAIGN_KEY`` in its metadata), so that a later process resumes only its
+own campaign's threads (``GraphRunner.saved``). ``put`` carries that name
+forward in the root namespace: a checkpoint that names no campaign takes the
+name of the checkpoint it follows, so a write over a campaign's thread with a
+plain config, as ``aupdate_state``, leaves the thread the campaign's. A thread
+deleted and made again names none. The saver remembers which campaign the
+root checkpoint it last read or put for each thread names, so that this costs
+no store call after the read that starts a run or an update.
+
 One process owns each thread's writes. Within a process, the saver serializes
 updates for a thread and reads the persisted head and pending writes before
 merging a batch. Reopening a store or retrying a save preserves earlier writes.
@@ -72,7 +82,12 @@ from langgraph.checkpoint.base import (
 
 from flowgentic.store import KeyValueStore
 
-__all__ = ["KeyValueSaver"]
+__all__ = ["CAMPAIGN_KEY", "KeyValueSaver"]
+
+CAMPAIGN_KEY = "flowgentic_campaign"
+"""The key of the campaign's uid in the metadata of each checkpoint of a
+thread that an agent of a campaign runs on: ``GraphRunner.saved`` resumes only
+a thread of the host's campaign, and ``KeyValueSaver`` carries it forward."""
 
 # A synchronous LangGraph run may save on several executor threads. Savers
 # attached to the same store in this process must serialize a thread's updates.
@@ -172,6 +187,10 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 		self.store = store
 		self.keep_last = keep_last
 		self._counts = _Counts()
+		# For each thread, the id of the root checkpoint this saver (or a copy
+		# of it) last read or put, and the campaign it names: what ``put``
+		# carries forward. A checkpoint's metadata never changes.
+		self._heads: dict[str, tuple[str, str | None]] = {}
 
 	checkpoints_put = _Count()
 	"""Checkpoints put, by this saver and its copies."""
@@ -261,7 +280,22 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			record = self._record(thread_id, ns, checkpoint_id)
 		if record is None:
 			return None
-		return self._tuple(thread_id, ns, *record, config if checkpoint_id else None)
+		found = self._tuple(thread_id, ns, *record, config if checkpoint_id else None)
+		if not ns:
+			self._heads[thread_id] = (record[0], found.metadata.get(CAMPAIGN_KEY))
+		return found
+
+	def _campaign_of(self, thread_id: str, checkpoint_id: str) -> str | None:
+		"""The campaign that the thread's root checkpoint ``checkpoint_id``
+		names, if the saver keeps that checkpoint: known without a store call
+		when it is the last one this saver read or put."""
+		seen = self._heads.get(thread_id)
+		if seen is not None and seen[0] == checkpoint_id:
+			return seen[1]
+		record = self._record(thread_id, "", checkpoint_id)
+		if record is None:
+			return None
+		return self.serde.loads_typed(record[1][1]).get(CAMPAIGN_KEY)
 
 	def _history(self, typed: tuple) -> dict:
 		# A checkpoint with unsnapshotted delta channels carries their inherited
@@ -467,15 +501,22 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			prefix = self._prefix(thread_id, ns)
 			checkpoint_id = checkpoint["id"]
 			typed_checkpoint = self._serialize_checkpoint(config, checkpoint, metadata)
-			typed_metadata = self.serde.dumps_typed(
-				get_checkpoint_metadata(config, metadata)
-			)
+			parent_id = config["configurable"].get("checkpoint_id")
+			saved_metadata = get_checkpoint_metadata(config, metadata)
+			if not ns:
+				campaign = saved_metadata.get(CAMPAIGN_KEY)
+				if campaign is None and parent_id is not None:
+					# A write with a plain config over a campaign's thread.
+					campaign = self._campaign_of(thread_id, parent_id)
+					if campaign is not None:
+						saved_metadata[CAMPAIGN_KEY] = campaign
+				self._heads[thread_id] = (checkpoint_id, campaign)
+			typed_metadata = self.serde.dumps_typed(saved_metadata)
 			self._counts.checkpoint_bytes += len(typed_checkpoint[1]) + len(
 				typed_metadata[1]
 			)
 			if len(typed_checkpoint) == 3:
 				self._counts.checkpoint_bytes += len(typed_checkpoint[2][1])
-			parent_id = config["configurable"].get("checkpoint_id")
 			if self.keep_last > 1:
 				self._keep_previous(prefix, checkpoint_id)
 			self._register_namespace(
@@ -555,6 +596,7 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			for ns in self._namespaces(thread_id):
 				self._delete_namespace(thread_id, ns)
 			self.store.delete(f"lg/{_key_part(thread_id)}/namespaces")
+			self._heads.pop(thread_id, None)
 
 	def get_next_version(self, current: str | None, channel: None) -> str:
 		"""As ``InMemorySaver.get_next_version`` in langgraph-checkpoint 4.3."""

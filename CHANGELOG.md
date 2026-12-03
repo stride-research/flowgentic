@@ -196,12 +196,16 @@ agent sooner than 0.7.1 did.
   from another process, never makes it wait with its agent's slot. A thread whose
   run finished, or stopped on another interrupt, ends its agent so without
   running. Each checkpoint names its campaign (`CAMPAIGN_KEY` in its
-  metadata; both exported from `flowgentic.langgraph`): a thread whose last
-  checkpoint names another campaign, or none while the campaign has no
-  record of running the agent, is deleted with a warning, and the agent
-  starts from its input; a checkpointer that cannot delete threads fails the
-  agent instead, naming itself and the thread. With `delete_finished`, a
-  campaign's thread goes once the host has recorded the agent's end.
+  metadata; both exported from `flowgentic.langgraph`), and `KeyValueSaver`
+  carries the name forward over a write with a plain config, at no store
+  call: a thread whose last checkpoint names another campaign, or on
+  `KeyValueSaver` none (a thread made again outside the campaign), is
+  deleted with a warning, and the agent starts from its input. On another
+  checkpointer, a thread that names none is the campaign's if the campaign
+  records the agent as run and not ended. A checkpointer that cannot delete
+  threads fails the agent instead, naming itself and the thread. With
+  `delete_finished`, a campaign's thread goes once the host has recorded the
+  agent's end.
 - **Ids that outlive the process.** `Campaign.open()` gives a campaign a uid,
   and `Campaign.token(agent_id)` a token for the agent, the same in every
   process. The agent loop keys the turns of an agent its host records in the

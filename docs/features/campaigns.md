@@ -83,16 +83,34 @@ with its slot.
 Each checkpoint names the campaign that saved it, in its metadata
 (`CAMPAIGN_KEY`). A thread whose last checkpoint names another campaign, as
 on a checkpointer two campaigns share, is deleted with a warning, and the
-agent starts from its input. So is a thread that names no campaign, as one a
-run outside the campaign left, unless the campaign records the agent as run
-in an earlier process (suspended, or with model calls made) and not ended:
-then a checkpoint written over the campaign's with a plain config is taken
-as the campaign's, with a warning. So is a whole run made on the thread
-outside the host, as a debugging `ainvoke`: the agent goes on from where
-that run stopped, and if it finished, its output is the agent's. Give each
-campaign a checkpointer of its own, `KeyValueSaver(campaign.store)`, and
-give writes to a campaign's thread the campaign's uid, read from its meta
-(a script that opened the campaign would take it over, with a new epoch):
+agent starts from its input.
+
+`KeyValueSaver` carries the name forward. A checkpoint written over a
+campaign's thread with a plain config, as by `aupdate_state` or a debugging
+`ainvoke`, takes the name of the checkpoint it follows, so the thread stays
+the campaign's: the agent goes on from where that write left it, and if a
+run outside the host finished it, its output is the agent's. A thread that
+names no campaign was made outside the campaign, as by a run that deleted
+the agent's thread and ran again on its id: it is deleted, with a warning,
+and the agent starts from its input. The saver knows the name from the read
+that starts each run or update, so carrying it costs no store call.
+
+Another checkpointer, as LangGraph's own, does not carry the name. There, a
+thread whose last checkpoint names none is the campaign's, with a warning,
+if the campaign records the agent as run in an earlier process (suspended,
+or with model calls made) and not ended; otherwise it is deleted. The record
+cannot tell every case apart:
+
+- a thread deleted and made again outside the campaign is taken as the
+  agent's when the campaign records the agent as run;
+- an agent the campaign has no run recorded for loses its thread to one
+  write with a plain config: one whose model reports no model calls, as a
+  plain LangChain model, left before its first suspension.
+
+Give each campaign a checkpointer of its own, `KeyValueSaver(campaign.store)`.
+On another checkpointer, give writes to a campaign's thread the campaign's
+uid, read from its meta (a script that opened the campaign would take it
+over, with a new epoch):
 
 ```python
 from flowgentic.langgraph import CAMPAIGN_KEY

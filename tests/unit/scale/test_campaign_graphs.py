@@ -650,15 +650,19 @@ async def test_a_thread_another_campaign_saved_on_a_checkpointer_that_cannot_del
     assert (await first.graph.aget_state({"configurable": {"thread_id": "a"}})).metadata[CAMPAIGN_KEY] == first.campaign.uid
 
 
-async def test_a_checkpoint_written_with_a_plain_config_leaves_the_thread_the_campaigns(tmp_path, caplog):
-    """A write with a plain config, as ``aupdate_state``, puts a checkpoint
-    that names no campaign on a suspended agent's thread, and the campaign's
-    ``KeyValueSaver`` keeps only that one. The campaign records the agent as
-    run: the next process resumes it from the thread, with a warning, and its
+@pytest.mark.parametrize("kind", ["kv", "memory"])
+async def test_a_checkpoint_written_with_a_plain_config_leaves_the_thread_the_campaigns(tmp_path, caplog, kind):
+    """A write with a plain config, as ``aupdate_state``, puts a checkpoint on
+    a suspended agent's thread. ``KeyValueSaver`` carries the campaign's name
+    forward to it; another checkpointer, as an ``InMemorySaver`` that
+    outlives the allocation, leaves it unnamed, and the campaign, which
+    records the agent as run, takes the thread as its own with a warning.
+    Either way the next process resumes the agent from the thread, and its
     task, which ended after the leave, is found, not run again."""
     store = FileStore(tmp_path, fsync=False)
+    shared = InMemorySaver() if kind == "memory" else None
     SLOW["on"] = True
-    first = await allocation(store, calls_then_answer(*CALLS), TOOLS)
+    first = await allocation(store, calls_then_answer(*CALLS), TOOLS, saver=shared)
     await first.host.start()
     first.host.submit(go())
     await until(suspended(first, 1))
@@ -669,24 +673,26 @@ async def test_a_checkpoint_written_with_a_plain_config_leaves_the_thread_the_ca
     await first.session.close()
     thread = {"configurable": {"thread_id": "a"}}
     await first.graph.aupdate_state(thread, {"messages": [HumanMessage("a note added by hand")]})
-    assert CAMPAIGN_KEY not in (await first.graph.aget_state(thread)).metadata
+    named = (await first.graph.aget_state(thread)).metadata.get(CAMPAIGN_KEY)
+    assert named == (first.campaign.uid if kind == "kv" else None)
 
-    second = await allocation(store, calls_then_answer(*CALLS), TOOLS)
+    second = await allocation(store, calls_then_answer(*CALLS), TOOLS, saver=shared)
     with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
         report = await second.host.run([go()])
     await second.session.close()
-    assert report.outcomes == {"done": 1}
-    assert "names no campaign" in caplog.text and "did not save" not in caplog.text
+    assert report.outcomes == {"done": 1} and "did not save" not in caplog.text
+    assert ("names no campaign" in caplog.text) == (kind == "memory")
     assert RUNS == {"long_sim": 1, "long_sim ended": 1, "note": 1}
     assert "a note added by hand" in [m.content for m in second.outputs["a"]["messages"]]
 
 
-async def test_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_calls(tmp_path, caplog):
+async def test_on_another_checkpointer_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_calls(tmp_path, caplog):
     """An agent that never suspended, left in a model call: its record has
     its model calls (its model reports them, as the fleet's does) and no
-    suspension. Written over with a plain config, its thread is still the
-    campaign's: the next process goes on from it, and the note, which ended
-    there, is not run again."""
+    suspension. Written over with a plain config on a checkpointer that does
+    not carry the campaign's name, its thread is still the campaign's: the
+    next process goes on from it, and the note, which ended there, is not
+    run again."""
     answer = threading.Event()
     waiting = []
 
@@ -699,9 +705,10 @@ async def test_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_
                         await asyncio.sleep(0.01)
                 return await super()._agenerate(messages, stop, run_manager, **kwargs)
 
+    shared = InMemorySaver()
     notes = [task_tool(note)]
     script = calls_then_answer(("note", {"text": "hi"}))
-    first = await allocation(FileStore(tmp_path, fsync=False), script, notes, model=Paused)
+    first = await allocation(FileStore(tmp_path, fsync=False), script, notes, model=Paused, saver=shared)
     await first.host.start()
     first.host.submit(go())
     await until(lambda: waiting)  # in the model call after the note
@@ -713,12 +720,109 @@ async def test_a_thread_written_over_is_the_campaigns_when_its_agent_made_model_
     thread = {"configurable": {"thread_id": "a"}}
     await first.graph.aupdate_state(thread, {"messages": [HumanMessage("a note added by hand")]})
 
-    second = await allocation(FileStore(tmp_path, fsync=False), script, notes)
+    second = await allocation(FileStore(tmp_path, fsync=False), script, notes, saver=shared)
     with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
         report = await second.host.run([go()])
     await second.session.close()
     assert report.outcomes == {"done": 1} and "names no campaign" in caplog.text
     assert RUNS == {"note": 1}
+
+
+def outside(saver):
+    """A graph run outside any campaign: it answers at once."""
+
+    async def answer(state: MessagesState):
+        return {"messages": [AIMessage("the outside run's answer")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("answer", answer)
+    graph.add_edge(START, "answer")
+    return graph.compile(checkpointer=saver)
+
+
+@pytest.mark.parametrize("kind", ["kv", "memory"])
+async def test_a_thread_made_again_outside_the_campaign(tmp_path, caplog, kind):
+    """The agent suspends and its allocation leaves; then a run outside the
+    campaign deletes the agent's thread and makes it again, to its end, on
+    the campaign's checkpointer. On ``KeyValueSaver`` the new thread names no
+    campaign, as only a write over the campaign's checkpoint would: it is not
+    the agent's, and the agent runs from its input. Another checkpointer
+    keeps no name to tell the two apart: the campaign records the agent as
+    run, so it takes the thread, and the outside run's answer, as its own."""
+    store = FileStore(tmp_path, fsync=False)
+    shared = InMemorySaver() if kind == "memory" else None
+    SLOW["on"] = True
+    first = await allocation(store, calls_then_answer(*CALLS), TOOLS, saver=shared)
+    await first.host.start()
+    first.host.submit(go())
+    await until(suspended(first, 1))
+    await first.host.stop(leave=True)
+    SLOW["on"] = False
+    await until(lambda: any(t.info.tool == "long_sim" for t in first.tasks))
+    await first.campaign.flush()
+    await first.session.close()
+    thread = {"configurable": {"thread_id": "a"}}
+    await first.graph.checkpointer.adelete_thread("a")
+    await outside(first.graph.checkpointer).ainvoke({"messages": [HumanMessage("outside")]}, thread)
+    assert CAMPAIGN_KEY not in (await first.graph.aget_state(thread)).metadata
+
+    second = await allocation(store, calls_then_answer(*CALLS), TOOLS, saver=shared)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    if kind == "kv":
+        assert "did not save: deleted" in caplog.text
+        assert second.seen[0] == ["human"] and len(second.seen) == 2
+        assert last(second.outputs["a"]) == '{"y": 2.0} | noted hi'
+    else:
+        assert "names no campaign" in caplog.text
+        assert second.seen == [] and last(second.outputs["a"]) == "the outside run's answer"
+
+
+@pytest.mark.parametrize("kind", ["kv", "memory"])
+async def test_an_agent_left_before_its_first_suspension_and_written_over(tmp_path, caplog, kind):
+    """A graph agent whose model reports no model calls leaves while a task
+    that does not suspend it runs: its thread is saved, but the campaign
+    records nothing of it. A write with a plain config then goes over the
+    thread, after the model's reply, so the run ends there. On
+    ``KeyValueSaver`` the thread keeps the campaign's name: the next process
+    takes it, and the agent ends as the write left it, with no model call.
+    Another checkpointer keeps no name, and with no record of a run the
+    thread is not the campaign's: deleted, and the agent runs again."""
+    store = FileStore(tmp_path, fsync=False)
+    shared = InMemorySaver() if kind == "memory" else None
+    NOTE_GATE.clear()
+    notes = [task_tool(note)]
+    script = calls_then_answer(("note", {"text": "hi"}))
+    first = await allocation(store, script, notes, saver=shared)
+    await first.host.start()
+    first.host.submit(go())
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 1)
+    await first.host.stop(leave=True)
+    NOTE_GATE.set()
+    await until(lambda: any(t.info.tool == "note" for t in first.tasks))
+    await first.campaign.flush()
+    await first.session.close()
+    assert await first.campaign.record("a") is None
+    thread = {"configurable": {"thread_id": "a"}}
+    assert (await first.graph.aget_state(thread)).next == ("tools",)
+    await first.graph.aupdate_state(thread, {"messages": [HumanMessage("a note added by hand")]})
+
+    second = await allocation(store, script, notes, saver=shared)
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await second.host.run([go()])
+    await second.session.close()
+    assert report.outcomes == {"done": 1}
+    messages = [m.content for m in second.outputs["a"]["messages"]]
+    if kind == "kv":
+        assert "did not save" not in caplog.text and "names no campaign" not in caplog.text
+        assert second.steps == ["Finished"] and second.seen == [] and RUNS == {"note": 1}
+        assert messages[-1] == "a note added by hand"
+    else:
+        assert "did not save: deleted" in caplog.text
+        assert len(second.seen) == 2 and RUNS == {"note": 2}
+        assert "a note added by hand" not in messages
 
 
 def test_the_campaign_names_of_langgraph_are_exported():

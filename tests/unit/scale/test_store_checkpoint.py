@@ -20,7 +20,7 @@ from langgraph.types import Command, interrupt
 from _basics import until
 from _fake_radex import FakeRadex
 
-from flowgentic.langgraph import KeyValueSaver
+from flowgentic.langgraph import CAMPAIGN_KEY, KeyValueSaver
 from flowgentic.store import (
 	AsyncKeyValueStore,
 	KeyValueStore,
@@ -293,7 +293,9 @@ async def test_a_wait_for_a_lane_without_a_deadline_ends_when_the_lane_frees():
 	assert lanes._busy == {0}
 
 
-def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(monkeypatch, caplog):
+def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(
+	monkeypatch, caplog
+):
 	fake = FakeRadex()
 	fake.install(monkeypatch)
 	s = RadexStore("d", deadline=0)  # out of time at the first timeout
@@ -356,11 +358,15 @@ async def test_a_call_that_waits_for_a_lane_is_out_of_time_at_its_deadline(monke
 	# half a second after it was made, with the error of a call that timed out
 	# on its manager; they do not wait for the one in flight, and one another.
 	waiting = [asyncio.ensure_future(s.aget(f"k-{2 * i}", None)) for i in (1, 2, 3)]
-	results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 5)
+	results = await asyncio.wait_for(
+		asyncio.gather(*waiting, return_exceptions=True), 5
+	)
 	assert all(isinstance(r, FakeRadex.TimeoutError) for r in results)
 	assert s.timeouts == 3 and not held.done()
 	lanes = s._lanes_of(asyncio.get_running_loop())
-	assert lanes._busy == {0} and not lanes._waiting  # consistent: only the call in flight
+	assert (
+		lanes._busy == {0} and not lanes._waiting
+	)  # consistent: only the call in flight
 	fake.release(0)
 	assert await held is None
 	assert await asyncio.wait_for(s.aget("k-2", None), 5) is None  # the lane is free
@@ -386,7 +392,9 @@ async def test_a_cancelled_call_keeps_its_lanes_until_its_thread_is_done(monkeyp
 	assert "k-0" not in fake.data  # the put landed first, then the delete
 
 
-async def test_a_call_cancelled_before_its_thread_starts_it_gives_its_lanes_back(monkeypatch):
+async def test_a_call_cancelled_before_its_thread_starts_it_gives_its_lanes_back(
+	monkeypatch,
+):
 	fake = FakeRadex(managers=2)
 	fake.install(monkeypatch)
 	s = RadexStore("d", timeout=1, clients=1)
@@ -650,6 +658,73 @@ def test_namespaces_are_listed_and_deleted_with_the_thread():
 	assert store.keys() == []
 
 
+def put_named(saver, checkpoint_id, parent=None, campaign=None, ns="") -> None:
+	"""Put an empty checkpoint, named after ``campaign`` as a campaign's
+	host's config names it, or with a plain config."""
+	configurable = {"thread_id": "t", "checkpoint_ns": ns}
+	if parent:
+		configurable["checkpoint_id"] = parent
+	config = {"configurable": configurable}
+	if campaign:
+		config["metadata"] = {CAMPAIGN_KEY: campaign}
+	cp = empty_checkpoint()
+	cp["id"] = checkpoint_id
+	saver.put(config, cp, {"step": 0}, {})
+
+
+def campaign_of(saver, ns="", checkpoint_id=None):
+	configurable = {"thread_id": "t", "checkpoint_ns": ns}
+	if checkpoint_id:
+		configurable["checkpoint_id"] = checkpoint_id
+	return saver.get_tuple({"configurable": configurable}).metadata.get(CAMPAIGN_KEY)
+
+
+@pytest.mark.parametrize("keep_last", [1, 2])
+def test_a_plain_write_keeps_the_campaign_of_the_checkpoint_it_follows(keep_last):
+	"""A root checkpoint put with a plain config names the campaign of the
+	one it follows, read from the store by a saver that has not seen it; a
+	name given wins; a subgraph's checkpoint takes none, and a thread made
+	again after a delete names none, by this saver or another."""
+	store = MemoryStore()
+	saver = KeyValueSaver(store, keep_last=keep_last)
+	put_named(saver, "c1", campaign="u")
+	put_named(saver, "c2", parent="c1")
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(KeyValueSaver(store, keep_last=keep_last), "c3", parent="c2")
+	assert campaign_of(KeyValueSaver(store)) == "u"
+	put_named(saver, "s1", ns="child:1", campaign="u")
+	put_named(saver, "s2", parent="s1", ns="child:1")
+	assert campaign_of(saver, ns="child:1") is None  # the root's name only
+	put_named(saver, "c4", parent="c3", campaign="v")
+	put_named(saver, "c5", parent="c4")
+	assert campaign_of(KeyValueSaver(store)) == "v"
+	if keep_last == 2:  # from an older checkpoint the saver keeps, its name
+		put_named(KeyValueSaver(store, keep_last=2), "c6", parent="c4")
+		assert campaign_of(KeyValueSaver(store)) == "v"
+	saver.delete_thread("t")
+	put_named(saver, "c7")
+	put_named(saver, "c8", parent="c7")
+	assert campaign_of(KeyValueSaver(store)) is None
+	# Another saver deletes the thread and makes it again: what this one
+	# remembers is of a checkpoint that is gone.
+	put_named(saver, "c9", parent="c8", campaign="u")
+	other = KeyValueSaver(store, keep_last=keep_last)
+	other.delete_thread("t")
+	put_named(other, "d1")
+	put_named(saver, "d2", parent="d1")
+	assert campaign_of(KeyValueSaver(store)) is None
+
+
+def test_a_plain_write_after_an_evicted_parent_names_no_campaign():
+	"""A parent the saver no longer keeps gives no name to carry."""
+	store = MemoryStore()
+	saver = KeyValueSaver(store)
+	put_named(saver, "c1", campaign="u")
+	put_named(saver, "c2", parent="c1", campaign="u")
+	put_named(KeyValueSaver(store), "c3", parent="c1")
+	assert campaign_of(KeyValueSaver(store)) is None
+
+
 class CountingStore(MemoryStore):
 	"""Counts the store calls, by operation."""
 
@@ -698,6 +773,32 @@ async def test_an_agent_that_suspends_costs_six_store_calls_per_suspension():
 	await g.ainvoke({"messages": [("human", "again")]}, config, durability="exit")
 	await g.ainvoke(Command(resume="done"), config, durability="exit")
 	assert store.take() == {"get": 6, "put": 3}  # the same, on a thread with history
+
+
+async def test_carrying_a_campaign_costs_no_store_call():
+	"""A write with a plain config over a campaign's thread, from a saver in
+	a new process, costs what one over a thread that names no campaign costs:
+	the saver knows the name from the read that starts the write. The update
+	reads the head and its writes, and puts a checkpoint and its writes; the
+	resume reads them back and puts the last checkpoint."""
+	for named in (False, True):
+		store = CountingStore()
+		config = {"configurable": {"thread_id": "agent-1"}}
+		if named:
+			config["metadata"] = {CAMPAIGN_KEY: "u"}
+		await graph(KeyValueSaver(store), stop_inside=True).ainvoke(
+			{"messages": [("human", "hi")]}, config, durability="exit"
+		)
+		store.take()
+		fresh = graph(KeyValueSaver(store), stop_inside=True)
+		plain = {"configurable": {"thread_id": "agent-1"}}
+		await fresh.aupdate_state(plain, {"messages": [("human", "a note")]})
+		assert store.take() == {"get": 4, "put": 2}
+		await fresh.ainvoke(Command(resume="done"), plain, durability="exit")
+		assert store.take() == {"get": 2, "put": 1}
+		assert (await fresh.aget_state(plain)).metadata.get(CAMPAIGN_KEY) == (
+			"u" if named else None
+		)
 
 
 @pytest.mark.parametrize("keep_last", [1, 2])

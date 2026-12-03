@@ -24,10 +24,10 @@ tolerance does. Each checkpoint names the campaign that saved it
 (``CAMPAIGN_KEY`` in its metadata): a thread another campaign saved, as on a
 checkpointer two campaigns share, is deleted, and the agent starts from its
 input (``saved`` has the rule for a checkpoint that names no campaign).
-Writes to a campaign's thread from outside its host should carry the
-campaign's uid, from ``Campaign.meta()``, under ``CAMPAIGN_KEY`` in their
-config's ``metadata``. A run
-that stopped on task tools' interrupts runs the calls
+``KeyValueSaver`` carries the name forward over a write from outside the
+host; on another checkpointer, such writes should carry the campaign's uid,
+from ``Campaign.meta()``, under ``CAMPAIGN_KEY`` in their config's
+``metadata``. A run that stopped on task tools' interrupts runs the calls
 that interrupted again, under the same keys: LangGraph gives a step's tasks
 the same ids from the same checkpoint. Each such task call has the runtime
 read back what its campaign kept of the call's task (``ToolRuntime.recall``):
@@ -125,6 +125,7 @@ from langgraph.types import Command, Send
 
 from flowgentic import _agents
 from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
+from flowgentic.langgraph.checkpoint import CAMPAIGN_KEY, KeyValueSaver
 from flowgentic.tools.conversations import Turn, TurnOrder, conversation_key
 
 if TYPE_CHECKING:
@@ -151,11 +152,6 @@ log = logging.getLogger(__name__)
 
 PENDING_KEY = "flowgentic_pending"
 """The key of the interrupt value a task tool raises: the task's key."""
-
-CAMPAIGN_KEY = "flowgentic_campaign"
-"""The key of the campaign's uid in the metadata of each checkpoint of a
-thread that an agent of a campaign runs on: ``saved`` resumes only a thread
-of the host's campaign."""
 
 _DONE_KEY = "flowgentic_done"  # the key in the agent host's resume values
 
@@ -404,15 +400,18 @@ class GraphRunner:
 		agent runs. Without a checkpointer, nothing is kept.
 
 		A thread is this campaign's when its last checkpoint names the campaign
-		(``CAMPAIGN_KEY`` in its metadata). One that names none, written with a
-		plain config as by ``aupdate_state``, is the campaign's if the campaign
-		records the agent as run in an earlier process, suspended or with model
-		calls made, and not ended; this is logged. Any other thread, saved by
-		another campaign on a checkpointer two campaigns share or by a run
-		outside the campaign, is not this agent's: it is deleted, with a
-		warning, and the agent starts from its input on a new thread. A
-		checkpointer that cannot delete threads fails the agent rather than
-		start it on another's thread."""
+		(``CAMPAIGN_KEY`` in its metadata). ``KeyValueSaver`` carries the name
+		forward over a write with a plain config, as by ``aupdate_state``, so
+		on it a last checkpoint that names none is not the campaign's: the
+		thread was made outside the campaign. Another checkpointer does not
+		carry it: there, a thread whose last checkpoint names none is the
+		campaign's if the campaign records the agent as run in an earlier
+		process, suspended or with model calls made, and not ended; this is
+		logged. Any other thread, saved by another campaign on a checkpointer
+		two campaigns share or by a run outside the campaign, is not this
+		agent's: it is deleted, with a warning, and the agent starts from its
+		input on a new thread. A checkpointer that cannot delete threads fails
+		the agent rather than start it on another's thread."""
 		_READ.set(None)
 		saver = self._saver()
 		if saver is None:
@@ -426,7 +425,7 @@ class GraphRunner:
 		if state.created_at is None:  # no checkpoint
 			return False
 		uid = _campaign_uid()
-		if uid is not None and not await self._campaigns(agent_id, state, uid):
+		if uid is not None and not await self._campaigns(saver, agent_id, state, uid):
 			name = getattr(_agents.campaign(), "name", None)
 			try:
 				await saver.adelete_thread(agent_id)
@@ -442,7 +441,7 @@ class GraphRunner:
 				"the checkpointer kept a thread for agent %s that campaign %s did "
 				"not save: deleted, and the agent starts from its input; give each "
 				"campaign a checkpointer of its own, as KeyValueSaver on the "
-				"campaign's store",
+				"campaign's store, and runs outside it threads of their own",
 				agent_id,
 				name,
 			)
@@ -450,14 +449,23 @@ class GraphRunner:
 		_READ.set((self, asyncio.current_task(), agent_id, state))
 		return True
 
-	async def _campaigns(self, agent_id: str, state: StateSnapshot, uid: str) -> bool:
+	async def _campaigns(
+		self,
+		saver: BaseCheckpointSaver,
+		agent_id: str,
+		state: StateSnapshot,
+		uid: str,
+	) -> bool:
 		"""Whether the thread whose last checkpoint is ``state`` is that of the
 		campaign ``uid``, the current agent's (``saved``). A checkpointer may
-		keep only a thread's last checkpoint, as ``KeyValueSaver`` does: so a
-		checkpoint that names no campaign leaves it to the campaign's record."""
+		keep only a thread's last checkpoint, as ``KeyValueSaver`` does: so on
+		one that does not carry the campaign's name forward, a checkpoint that
+		names no campaign leaves it to the campaign's record."""
 		named = (state.metadata or {}).get(CAMPAIGN_KEY)
 		if named is not None:
 			return named == uid
+		if isinstance(saver, KeyValueSaver):
+			return False
 		campaign = _agents.campaign()
 		record = None if campaign is None else await campaign.record(agent_id)
 		if (
