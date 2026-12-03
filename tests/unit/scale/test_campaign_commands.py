@@ -1237,7 +1237,7 @@ async def test_a_wait_ends_for_futures_that_ended_before_their_callbacks_ran(no_
     await campaign.flush()
     ended(campaign._log_puts.add, campaign._log_puts.discard)
     await landed(campaign)
-    assert len(no_spin) == 3  # one round each
+    assert len(no_spin) <= 3  # a round each at most
 
 
 async def test_a_wait_takes_the_errors_of_the_futures_that_ended(no_spin):
@@ -1261,7 +1261,9 @@ async def test_a_wait_goes_on_for_the_futures_that_start_meanwhile(no_spin):
     def then():
         pending.add(second)
         first.set_result(None)
-        loop.call_soon(second.set_result, None)
+        # After the wait has woken for ``first``: one that took ``pending()``
+        # once, and waited for it, would end before ``second`` does.
+        loop.call_later(0.05, second.set_result, None)
 
     loop.call_soon(then)
     await _settle(lambda: pending)

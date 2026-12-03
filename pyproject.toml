@@ -155,6 +155,8 @@ convention = "google"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# A test that hangs prints every thread's stack after five minutes.
+faulthandler_timeout = 300
 markers = [
     "dragon: needs a Dragon runtime, RaDEX and RHAPSODY's Dragon backends; skipped unless run under `dragon` (tests/_dragon.py)",
 ]
