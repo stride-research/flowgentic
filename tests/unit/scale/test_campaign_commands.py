@@ -970,9 +970,12 @@ async def test_a_message_given_again_after_a_kill_is_taken_once(tmp_path):
     second = await tasks_holder(inner, ScriptedTransport(script), tools)
     again = second.campaign
     try:
-        async with second:
+        await second.start(take_over=True)  # the killed holder's lease is still live
+        try:
             await second.resume_agents()
             await second.idle()
+        finally:
+            await second.stop()
     finally:
         await second.session.close()
     record = await again.record("a")
@@ -1025,7 +1028,8 @@ async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_n
     model = ScriptedTransport(script)
     second = holder_for(inner, model, [note_it, request_approval])
     again = second.campaign
-    async with second:
+    await second.start(take_over=True)  # the killed holder's lease is still live
+    try:
         assert second._pending == {}
         if how == "done":
             more = await again.send("message", actor="ana", agent="a", text="and 8 more")
@@ -1033,6 +1037,8 @@ async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_n
             await again.send("answer", actor="ana", agent="a", call_id="c-approve", decision="approved")
         await second.poll()
         await second.idle()
+    finally:
+        await second.stop()
     assert await again.messages() == []
     record = await again.record("a")
     assert record.status == "done"
