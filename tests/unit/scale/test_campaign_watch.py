@@ -728,6 +728,19 @@ def test_the_command_line_checks_its_arguments(argv, says, capsys, tmp_path, mon
     assert says in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("typed", [["--token", "t0ken-typed"], ["--token=t0ken-typed"]])
+def test_a_token_typed_on_the_command_line_is_refused_and_not_repeated(typed, capsys, tmp_path, monkeypatch):
+    """--token is no prefix of --token-file, and the error names the
+    option, not its value."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exit:
+        main(["--once", "--service", "127.0.0.1:1", "--campaign", "screen", *typed, "resume.sbatch"])
+    assert exit.value.code == 2
+    err = capsys.readouterr().err
+    assert "unrecognized options: --token\n" in err
+    assert "t0ken-typed" not in err
+
+
 def test_the_command_line_passes_its_defaults_and_sbatch_options(tmp_path, monkeypatch):
     made = {}
 

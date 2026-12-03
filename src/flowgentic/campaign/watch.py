@@ -423,9 +423,12 @@ def _store(args: argparse.Namespace) -> KeyValueStore:
 
 def main(argv: list[str] | None = None) -> None:
 	"""``python -m flowgentic.campaign.watch``: watch a campaign."""
+	from flowgentic.store.service import _parsed
+
 	parser = argparse.ArgumentParser(
 		prog="python -m flowgentic.campaign.watch",
 		description="Submit a campaign's resume job when its agents need one.",
+		allow_abbrev=False,  # --token would be --token-file
 	)
 	where = parser.add_mutually_exclusive_group(required=True)
 	where.add_argument("--root", help="the FileStore's directory")
@@ -444,7 +447,7 @@ def main(argv: list[str] | None = None) -> None:
 		nargs=argparse.REMAINDER,
 		help="sbatch's options, after the script",
 	)
-	args = parser.parse_args(argv)
+	args = _parsed(parser, argv)  # names options, not values: no token
 	if args.service and not args.token_file:
 		parser.error("--service needs --token-file")
 	if args.token_file and not args.service:
