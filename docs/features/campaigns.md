@@ -66,8 +66,10 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. An agent that left in the middle of a step goes
 on from the last step it finished. A thread whose run finished, or stopped
 on another interrupt, ends its agent as it did, without running: the
-process before ended it, but its record lost the end. One whose run failed
-runs its failed step again.
+process before ended it, but its record lost the end. But one stopped on
+questions (`interrupt()` in a tool or a node) that `answer` commands have
+decided goes on from that thread, its questions answered (see the commands
+below). One whose run failed runs its failed step again.
 
 LangGraph gives a task's resume values to its interrupts by their order. A
 `ToolNode` runs all of a reply's calls as one task: when one call suspends
@@ -340,7 +342,7 @@ in the order sent, and logs its outcome under the command's key:
 |---|---|---|
 | `add` | `agents`: a list of `{"id", "input"}`, at most 1,000 | `agents_added`: the ids queued, and those the campaign knew. Within the `max_agents` ceiling, if one is set. The host gets the new agents. |
 | `message` | `agent`, `text` (at most 100,000 characters) | `message`: when it is delivered. A live or suspended agent reads it before its next model call, as a user message, through its `LoopRunner`'s inbox. One that finished goes on from its history with it; one that failed or was cancelled starts again from its input, or from its last decision. One interrupted reads it once its escalations are decided: at once if they are, as when they were answered at its bound, and from its input if its record kept none. A holder with no host keeps it for the next host. |
-| `answer` | `agent`, `call_id`, `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. |
+| `answer` | `agent`, `call_id` (the tool call's id, or a graph's interrupt id), `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on. An agent loop's goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. A graph's resumes the thread its checkpointer kept: each question's `interrupt()` returns `{"decision": "approved" or "denied", "note": ...}`. |
 | `limits` | each limit's new value | `limits_changed`: the values, and those before. Any limit with a ceiling, from 1 up to it, such as `max_model_calls`, `max_agents` and `max_live_agents`. A `max_live_agents` ceiling in the meta replaces the host's cap, raising it too; with none, the host's cap when the holder starts is the ceiling. |
 | `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
 | `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold, and an interrupted one whose escalations are all decided goes on from them, as after an `answer` (`reopened`). With no host, `woken` is empty and `waiting` names the agents that have not ended, for the next host. |
@@ -352,14 +354,27 @@ agent sets its record's `restart`: the host starts it from what it goes on
 from, and deletes its runner's saved state, if any (the runner's `discard`),
 rather than resume it. A cancelled agent's tasks are not run again.
 
-An escalation is a tool call that raised `Interrupt`, in an agent loop. Its
-id is `<agent>:<model calls>:<call id>` (`escalation_id`), the same in every
-process. The log has an `escalation` entry for each, with the tool and its
-request, and `AgentRecord.escalations()` lists those of an interrupted agent.
-A graph's interrupts are logged as `escalation` entries with no id: no
-command answers them. `AgentRecord.decisions` holds an agent's answers until
-it goes on; its next suspension or end writes a record without them, and the
-log keeps them all.
+An escalation is a tool call that raised `Interrupt`, in an agent loop, or
+a graph's question: an interrupt raised by LangGraph's `interrupt()`, in a
+tool or a node, but not one a Flowgentic task tool raises to wait on its
+task. Its id is `<agent>:<model calls>:<call id>` (`escalation_id`), with the
+tool call's id or the interrupt's own, the same in every process. The log
+has an `escalation` entry for each, with its call id, its tool (empty for a
+graph's) and its request, and `AgentRecord.escalations()` lists those of an
+interrupted agent. Several in one reply, or several parallel nodes, wait
+until each is decided, in this process or a later one. A tool that asks
+again once answered (a second `interrupt()`) stops the agent again, on an
+escalation with an id of its own. Other runners' interrupts are logged as
+`escalation` entries with no id: no command answers them.
+`AgentRecord.decisions` holds an agent's answers until it goes on; its next
+suspension or end writes a record without them, and the log keeps them all.
+
+An answered graph's agent resumes its kept thread with
+`Command(resume=...)`: its record is reopened `queued` with `answers`, the
+value each interrupt resumes with, by id, not `restart`. Its tasks that the
+same step started are found in the campaign, as on any resume. A
+checkpointer that lost the thread fails the agent, rather than start it
+again without its answers.
 
 **The log.** `await campaign.log(after, limit)` reads the entries after number
 `after`, oldest first, without listing: each a `LogEntry` with its number,
@@ -391,6 +406,18 @@ or end is recorded after it read it: a run that fails, is cancelled or leaves
 reads it again in its next run. An agent that finishes before it reads its
 messages, though its run read its inbox, goes on with them. A failed or
 cancelled one keeps them for the run the next `message` starts.
+
+So a message reaches an agent at least once, but joins its history once.
+A process killed after the agent's state, which holds a message, was saved,
+and before the record was, leaves the message in the store; so does one
+killed after its end was recorded, before the message's delete. The holder
+gives each message as an `InboxMessage` keyed by its command, and the agent
+loop takes each key once: the keys its history holds go with it, in its
+saved state, its `LoopOutput.read`, each `Interruption.read`, and the input
+it goes on from. A holder that starts takes out of the inbox the messages an
+agent's record says its history holds; a resumed agent leaves out those its
+state holds. The log may then note `message_read` for a message twice, once
+in each process.
 
 `stop(leave=True)`, the default and what `async with` does, makes the host's
 agents leave; `stop(leave=False)` lets them end first, and waits for the log.
