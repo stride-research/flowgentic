@@ -90,12 +90,21 @@ class Gate:
         return reply(out) if isinstance(out, str) else out
 
 
+async def landed(campaign):
+    """Wait for the log's entries on their way: notes are written a few at a
+    time, and a slow machine may not have written one yet."""
+    while campaign._log_puts:
+        await asyncio.gather(*campaign._log_puts, return_exceptions=True)
+
+
 async def entries(campaign, kind=None):
+    await landed(campaign)
     return [e for e in await campaign.log(0, 10_000) if kind in (None, e.kind)]
 
 
 async def outcome(campaign, key):
     """The log's entry for the command ``key``: its outcome."""
+    await landed(campaign)
     (entry,) = [e for e in await campaign.log(0, 10_000) if e.detail.get("command") == key]
     return entry
 
