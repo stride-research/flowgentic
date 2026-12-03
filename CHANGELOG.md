@@ -25,6 +25,32 @@ predate this changelog, so their changes are not listed here.
   queue is full waits in the door for room. Every command is an event, with
   its actor. `examples/campaign-door/campaign.py` is a demo that Claude Code
   can drive.
+- **A campaign's commands, its log and its holder**
+  (`flowgentic.campaign`). Any process that reaches a campaign's store
+  sends it a command, `Campaign.send(kind, actor=..., ...)`: `add` agents,
+  `message` an agent, `answer` one of its escalations, change `limits`
+  within the ceilings its author set, `cancel` an agent, or `wake` those
+  that have not ended. The process that runs the agents holds the campaign
+  with `Holder(campaign, host)`. It applies each command once, in the
+  order sent, even across a holder killed while it closes one, and logs its
+  outcome, or why it refused it. It gives each agent its messages through
+  its `LoopRunner`'s inbox, keeps them until the agent's next suspension or
+  end is recorded, and reopens an agent that has ended when a message or
+  the last decision of its escalations calls for it. The log
+  (`Campaign.log`), which only the holder writes, numbers its entries and
+  is read without listing. It also notes when agents start, resume, end,
+  escalate and read their messages. `AgentRecord.escalations()` gives an
+  interrupted agent's escalations by id (`escalation_id`). Documented in
+  "Commands, the log and the holder" on the Campaigns page.
+- A campaign's `max_model_calls` limit bounds each agent's model calls over
+  all its runs: the host stops the agent at its next model request with
+  `ModelCallLimitExceeded`, now in `flowgentic._agents` and still exported
+  from `flowgentic.loop`. `Campaign.limit(name)` gives a limit in force:
+  the value a `limits` command set, kept in the meta's `settings`, within
+  its ceiling.
+- `AgentHost.cancel(agent_id)` cancels a submitted agent by its id;
+  `AgentHost.holds(agent_id)` says whether the host holds it, live or
+  waiting; `AgentHost.running` says whether the host runs.
 - `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
   the agent's history before its next model call.
 - `AgentHost.max_live_agents` may change while the host runs, on its event

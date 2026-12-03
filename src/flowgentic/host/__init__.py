@@ -846,6 +846,40 @@ class AgentHost:
 		s.wake.set()
 		return future
 
+	def cancel(self, agent_id: str) -> bool:
+		"""Cancel a submitted agent by its id, as its caller would by cancelling
+		its future: one waiting never starts, and one live ends as
+		``cancelled``, which a campaign records as its end. Whether the host
+		held an agent of that id. Call it on the host's event loop. Agents of
+		``run`` and ``run_indexed`` have no future, and are not cancelled."""
+		s = self._session
+		if s is None or agent_id not in s.ids:
+			return False
+		for g in s.groups.values():
+			entry = g.queue.get(agent_id)
+			if entry is not None:
+				return entry.future.cancel()
+		for held in s.tasks.values():
+			if type(held) is _Submitted and held.agent is not None:
+				if held.agent.id == agent_id:
+					return held.future.cancel()
+		return False
+
+	@property
+	def running(self) -> bool:
+		"""Whether the host runs: from ``start``, or ``run``, to the end of
+		``stop``, or of ``run``."""
+		return self._session is not None
+
+	def holds(self, agent_id: str | None = None) -> bool:
+		"""Whether the host holds the agent of ``agent_id``, live or waiting for
+		a slot, its future not yet resolved; with no id, whether it holds
+		any."""
+		s = self._session
+		if s is None:
+			return False
+		return bool(s.ids) if agent_id is None else agent_id in s.ids
+
 	def slots(self, group: str | None = None) -> Slots:
 		"""``group``'s slots now: ``None`` for the default group, whose cap is
 		``max_live_agents``, or a group named in ``groups``. Its agents live,
@@ -1413,6 +1447,8 @@ class AgentHost:
 				record = None if campaign is None else await campaign.record(agent.id)
 				if record is not None:
 					calls = record.model_calls
+				# Its campaign's bound counts the model calls of its earlier runs.
+				handle.calls_before = calls
 				if record is not None and record.ended:
 					# It ended in an earlier process: nothing runs again.
 					read = True
@@ -1420,6 +1456,8 @@ class AgentHost:
 				else:
 					agent, resume = await self._resumes(agent, record, result)
 					read = True
+					if campaign is not None:
+						campaign.started(agent.id, resumed=resume)
 					if resume:
 						step = await self.runner.resume(agent, {})
 					else:

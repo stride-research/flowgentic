@@ -181,7 +181,7 @@ from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel, ValidationError, create_model
 
 from flowgentic import _agents, _telemetry
-from flowgentic._agents import AgentState, ToolSetupError
+from flowgentic._agents import AgentState, ModelCallLimitExceeded, ToolSetupError
 from flowgentic.fleet import Fleet, Reply, _as_transport, _complete
 from flowgentic.fleet._transport import _sendable
 from flowgentic.host import (
@@ -276,10 +276,6 @@ class Interrupt(Exception):  # noqa: N818  # a signal, as LangGraph's interrupt
 	def __init__(self, value: object = None) -> None:
 		super().__init__(value)
 		self.value = value
-
-
-class ModelCallLimitExceeded(RuntimeError):  # noqa: N818
-	"""An agent needed more model calls than its runner's ``max_model_calls``."""
 
 
 @dataclass(frozen=True, slots=True)

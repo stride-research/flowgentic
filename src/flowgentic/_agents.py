@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 	from flowgentic.tools.agents import Incoming
 
 
+class ModelCallLimitExceeded(RuntimeError):  # noqa: N818
+	"""An agent needed more model calls than its bound allows: its runner's
+	``max_model_calls`` for one run, or its campaign's over all its runs."""
+
+
 class AgentState(IntEnum):
 	"""What an agent is doing."""
 
@@ -246,6 +251,7 @@ class _Agent:
 		"durable",
 		"campaign",
 		"model_calls",
+		"calls_before",
 	)
 
 	def __init__(
@@ -270,12 +276,28 @@ class _Agent:
 		self.campaign: object | None = None
 		# The model requests its runner reported: one per MODEL_REQUEST opened.
 		self.model_calls = 0
+		# Its campaign's count of its model requests before this run.
+		self.calls_before = 0
 
 	def open(self, state: AgentState) -> None:
 		if state == AgentState.MODEL_REQUEST:
+			self._check_bound()
 			self.model_calls += 1
 		self._open[state] += 1
 		self._update()
+
+	def _check_bound(self) -> None:
+		"""Refuse a model request past the campaign's bound on the agent's
+		model calls over all its runs (``max_model_calls``), read at each
+		request, so that a change applies to agents that run."""
+		limit = getattr(self.campaign, "limit", None)
+		bound = None if limit is None else limit("max_model_calls")
+		made = self.calls_before + self.model_calls
+		if bound is not None and made >= bound:
+			raise ModelCallLimitExceeded(
+				f"agent {self.id!r} has made {made} model calls in all its runs, "
+				f"its campaign's bound (max_model_calls={bound})"
+			)
 
 	def close(self, state: AgentState) -> None:
 		self._open[state] -= 1

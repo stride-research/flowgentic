@@ -231,9 +231,13 @@ after its last write are made again, and count again: they are real
 requests. `AgentResult.model_calls` carries the same count.
 
 `await campaign.open(limits={...})` before the host starts keeps the
-campaign's limits in its meta, such as a bound on each agent's model calls
-over all its runs, for what steers the campaign to check against the record.
-An `open` without `limits` keeps those the meta holds.
+campaign's limits in its meta. An `open` without `limits` keeps those the
+meta holds. With `max_model_calls`, the host stops an agent at its next model
+request once it has made that many over all its runs: the run fails with
+`ModelCallLimitExceeded`. Its record counts the calls made, and nothing
+reopens it. The limits are ceilings: a `limits` command (below) sets a value
+within one, kept in the meta's `settings`, and `campaign.limit(name)` gives
+the value in force.
 
 In a campaign an id names one agent, in every process: an agent submitted
 again after it ended, in the same process or a later one, gets its recorded
@@ -247,9 +251,12 @@ disk. A put writes a file of its own, flushes it, and renames it over the
 key's file, so a process killed during a put leaves the old value. Values are
 pickled: use a directory only you can write.
 
-A campaign's keys start with `campaign/<name>/`: `meta` (its uid, epoch, owner and limits),
-`agents/<id>` (one record per agent), `tasks/<task key>` (each ended task's
-outcome) and `state/`, where the runner keeps its agents' state.
+A campaign's keys start with `campaign/<name>/`: `meta` (its uid, epoch,
+owner, limits and settings), `agents/<id>` (one record per agent),
+`tasks/<task key>` (each ended task's outcome), `state/`, where the runner
+keeps its agents' state, and, for its holder (below), `events/<key>` (the
+commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
+messages not read for good yet) and `applied` (the command being closed).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -305,6 +312,74 @@ running. The agents leave. Only an explicit cancel ends them:
 `cancelled`, and the campaign records them as ended, those still waiting for
 a slot too.
 
+## Commands, the log and the holder
+
+A campaign takes commands from any process that reaches its store, such as a
+front door that a harness drives, while its agents run elsewhere. The
+process that runs the agents holds the campaign with a `Holder`, which applies
+the commands, keeps the log and gives the agents their messages:
+
+```python
+from flowgentic.campaign import Campaign, Holder
+
+campaign = Campaign(FileStore("/project/campaigns"), "screen")
+host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campaign)
+async with Holder(campaign, host) as holder:  # leaves its agents at the end
+    await holder.resume_agents()  # those that have not ended
+    await holder.idle()  # until none is live, or each waits for a human
+```
+
+Elsewhere, `await Campaign(store, "screen").send(kind, actor=..., ...)` sends
+a command and returns its key. `actor` names who sends it, as the log will.
+The holder looks for commands every `every` seconds (2 by default), with one
+listing, or at once with `await holder.poll()`. It applies each command once,
+in the order sent, and logs its outcome under the command's key:
+
+| Command | Arguments | Outcome |
+|---|---|---|
+| `add` | `agents`: a list of `{"id", "input"}`, at most 1,000 | `agents_added`: the ids queued, and those the campaign knew. Within the `max_agents` ceiling, if one is set. The host gets the new agents. |
+| `message` | `agent`, `text` (at most 100,000 characters) | `message`: when it is delivered. A live or suspended agent reads it before its next model call, as a user message, through its `LoopRunner`'s inbox. One that finished goes on from its history with it; one that failed or was cancelled starts again from its input, or from its last decision. One interrupted reads it once its escalations are decided. |
+| `answer` | `agent`, `call_id`, `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. |
+| `limits` | each limit's new value | `limits_changed`: the values, and those before. Only limits with a ceiling, from 1 up to it: `max_model_calls`, `max_agents`, and `max_live_agents`, whose ceiling is the host's cap when the holder starts. |
+| `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
+| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold. |
+
+A command the holder cannot apply is logged as `refused`, with its kind and
+why. An agent that has made its `max_model_calls` cannot go on: a message or
+an answer leaves it as it is.
+
+An escalation is a tool call that raised `Interrupt`, in an agent loop. Its
+id is `<agent>:<model calls>:<call id>` (`escalation_id`), the same in every
+process. The log has an `escalation` entry for each, with the tool and its
+request, and `AgentRecord.escalations()` lists those of an interrupted agent.
+
+**The log.** `await campaign.log(after, limit)` reads the entries after number
+`after`, oldest first, without listing: each a `LogEntry` with its number,
+time, epoch, kind, actor, agent and detail. Only the holder writes it, in
+order, numbered from 1. Besides the commands' outcomes, it notes
+`campaign_opened` and `campaign_left` (or `campaign_stopped`), and, for each
+agent, `agent_started`, `agent_resumed`, `message_read`, `agent_ended` (its
+outcome and model calls), `escalation`, `agent_reopened` and `agent_held`
+(one its host's queue had no room for yet). An entry whose put fails three
+times is lost, with a warning: the log has a gap there, and reading stops at
+it.
+
+**Once.** The holder writes a command's effect, then a marker that holds its
+outcome, then the log entry, then deletes the command. A holder killed in
+between leaves the command for the next, which logs the outcome if the log
+lacks it, or applies the command again, which changes nothing twice.
+
+**Messages.** A message stays in the store until the agent's next suspension
+or end is recorded after it read it: a run that fails, is cancelled or leaves
+reads it again in its next run. An agent that finishes before it reads its
+messages, though its run read its inbox, goes on with them. A failed or
+cancelled one keeps them for the run the next `message` starts.
+
+`stop(leave=True)`, the default and what `async with` does, makes the host's
+agents leave; `stop(leave=False)` lets them end first. A holder takes a host
+whose `LoopRunner` has no inbox of its own. Another runner's agents are sent
+no messages: a `message` to one is refused.
+
 ## Limits
 
 - One host process holds a campaign at a time. Each `open` (the host opens
@@ -328,10 +403,14 @@ a slot too.
   agent calls' replies yet.
 - A `GraphRunner` whose checkpointer does not outlive the process, as
   LangGraph's `InMemorySaver`, starts its agents again in the next one.
+- One holder holds a campaign at a time. Nothing yet stops a second, which
+  would apply the same commands again and number its log entries over the
+  first's.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
   its campaign in memory.
 - An `interrupted` agent has ended: its record keeps its interruptions, and
   submitting its id again returns the recorded result rather than run it.
+  An `answer` that decides its last escalation reopens it.
 - Each suspension waits for its record's write, and each task's end for its
   outcome's, through the campaign's threads (4 by default), while the agent
   holds its slot. On a parallel filesystem, large fleets may wait on them.
