@@ -71,6 +71,7 @@ from flowgentic.campaign import (
 	Command,
 	_escape,
 	_record,
+	_settle,
 )
 from flowgentic.host import _SERVED, Agent, QueueFull
 from flowgentic.store import StaleEpoch
@@ -280,8 +281,7 @@ class Holder:
 		try:
 			if self.host is not None and self.host.running:
 				report = await self.host.stop(leave=leave, drain=not leave)
-			while self._tasks:
-				await asyncio.gather(*self._tasks, return_exceptions=True)
+			await _settle(lambda: self._tasks)
 			c.note("campaign_left" if leave else "campaign_stopped", epoch=c.epoch)
 			await c.flush()
 			await c._flush_log()
