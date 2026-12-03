@@ -499,10 +499,15 @@ absent, as `FileStore` does, and fences a campaign's writes. Each thread
 keeps one connection; a call whose connection broke is made once more on a
 new one. Values travel pickled, and the service stores them as they are,
 never unpickling them; only clients with the token connect. Nothing is
-encrypted: listen on a loopback address or a socket file, and reach it from
-other machines through an SSH tunnel. The service fences only the writes it
-serves: a `FileStore` on the same directory may take turns with it, not
-write at the same time.
+encrypted: the service listens on a loopback address or a socket file, and
+other machines reach it through an SSH tunnel, such as
+`ssh -L 7461:127.0.0.1:7461 <the service's machine>`. It refuses any other
+address unless given `--allow-network` (`allow_network=True`), for a network
+you trust, and then logs a warning: whoever reads the token on the network
+can put values that every job unpickles. The token comes only from its
+file, and the service and `ServiceStore` warn of a file others can read.
+The service fences only the writes it serves: a `FileStore` on the same
+directory may take turns with it, not write at the same time.
 
 A client has 10 s to send the token, in a frame of 4 KiB at most, and the
 service keeps 1,024 connections at most; it asks TCP to find out the

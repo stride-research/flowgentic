@@ -719,12 +719,19 @@ async def test_the_service_drops_a_client_that_sends_no_token_in_time(
 async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, capsys, monkeypatch):
     """The token keeps the service's machine's other users out: no log,
     error or repr holds it, and the command line takes only its file. A
-    service on an address other machines reach logs that nothing is
-    encrypted."""
+    service refuses an address other machines reach, unless allowed to, and
+    then logs that nothing is encrypted."""
     caplog.set_level(logging.DEBUG)
     token, wrong = "t0ken-of-the-service", "t0ken-of-no-one"
-    server = StoreService(FileStore(tmp_path, fsync=False), "0.0.0.0:0", token)  # noqa: S104
+    for address in ("0.0.0.0:0", "example.org:0"):  # noqa: S104
+        with pytest.raises(ValueError, match="allow_network") as far:
+            await StoreService(FileStore(tmp_path, fsync=False), address, token).start()
+        assert token not in str(far.value)
+    # Allowed, on an address taken for another machine's: it binds loopback.
+    monkeypatch.setattr(service_module, "_loopback", lambda host: False)
+    server = StoreService(FileStore(tmp_path, fsync=False), "127.0.0.1:0", token, allow_network=True)
     await server.start()
+    monkeypatch.undo()
     task = asyncio.ensure_future(server.serve_forever())
     try:
         assert "nothing is encrypted" in caplog.text
@@ -735,14 +742,15 @@ async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, capsys, mo
             await asyncio.to_thread(ServiceStore(address, token=wrong).get, "k")
         host, port = address.rsplit(":", 1)
 
-        def garbled():  # a hello cut short, its token in it
+        def garbled(body):  # a hello the service cannot read, its token in it
             with socket.create_connection((host, int(port)), timeout=5) as sock:
-                body = json.dumps({"token": token}).encode()[:-2]
                 sock.sendall(struct.pack(">I", len(body)) + body)
                 return sock.recv(1)
 
-        assert await asyncio.to_thread(garbled) == b""
-        await until(lambda: "a client's connection ended" in caplog.text)
+        hello = json.dumps({"token": token}).encode()
+        assert await asyncio.to_thread(garbled, hello[:-2]) == b""  # cut short
+        assert await asyncio.to_thread(garbled, b"\xff" + hello) == b""  # not UTF-8
+        await until(lambda: caplog.text.count("a client's connection ended") == 2)
         said = " ".join([caplog.text, str(refused.value), repr(refused.value), repr(store), repr(server)])
         assert token not in said and wrong not in said
         store.close()
@@ -754,13 +762,27 @@ async def test_the_token_is_in_no_log_error_or_repr(tmp_path, caplog, capsys, mo
     # rather than serve.)
     monkeypatch.chdir(tmp_path)
     capsys.readouterr()
-    for typed in (["--token", token], [f"--token={token}"], [token]):
+    typed_as = [("--token", ["--token", token]), ("--token", [f"--token={token}"]), ("-t", [f"-t{token}"]), (None, [token])]
+    for option, typed in typed_as:
         with pytest.raises(SystemExit):
             service_module.main(["--root", str(tmp_path), "--listen", "no address", *typed])
         said = capsys.readouterr()
         assert token not in said.out + said.err
-        why = "unexpected arguments" if typed == [token] else "unrecognized options: --token\n"
+        why = "unexpected arguments" if option is None else f"unrecognized options: {option}\n"
         assert why in said.err
+
+
+async def test_a_token_file_others_can_read_is_warned_of(tmp_path, caplog):
+    path = tmp_path / "token"
+    path.write_text("s3cret\n")
+    path.chmod(0o644)
+    store = ServiceStore("127.0.0.1:1", token_file=path)
+    assert "can be read by others than its owner" in caplog.text and "s3cret" not in caplog.text
+    store.close()
+    caplog.clear()
+    path.chmod(0o600)
+    ServiceStore("127.0.0.1:1", token_file=path).close()
+    assert "can be read by others" not in caplog.text
 
 
 def test_the_service_runs_from_the_command_line(tmp_path):
