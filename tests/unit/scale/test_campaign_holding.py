@@ -137,11 +137,16 @@ def test_a_filestore_create_reraises_errors_other_than_no_links(tmp_path, monkey
 
 async def test_processes_that_open_a_campaign_at_once_claim_one_epoch_each(tmp_path):
     campaigns = [Campaign(FileStore(tmp_path, fsync=False), "screen") for _ in range(5)]
-    epochs = await asyncio.gather(*(c.open() for c in campaigns))
-    assert sorted(epochs) == [1, 2, 3, 4, 5]
+    found = await asyncio.gather(*(c.open() for c in campaigns), return_exceptions=True)
     assert FileStore(tmp_path).keys("campaign/screen/epochs/") == [
         epoch_key("campaign/screen/", n) for n in range(1, 6)
     ]
+    # An open that sees a newer claim before it writes gives way; the newest
+    # claim always opens.
+    opened = [f for f in found if isinstance(f, int)]
+    assert all(isinstance(f, CampaignHeld) for f in found if f not in opened)
+    assert 5 in opened and len(set(opened)) == len(opened)
+    assert [c.epoch for c in campaigns if c.opened] == opened
 
 
 async def test_of_two_opens_at_once_the_older_claim_gives_way_before_it_writes():
