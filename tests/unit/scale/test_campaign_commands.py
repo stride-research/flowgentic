@@ -973,6 +973,62 @@ async def test_a_message_given_again_after_a_kill_is_taken_once(tmp_path):
     assert reads == [[key], [key]]  # given in each process, taken once
 
 
+async def test_a_message_given_again_to_a_run_that_ends_without_asking_leaves_with_its_end(tmp_path):
+    """The kill of the test above, with a reply that waits on a task and asks
+    for an approval: the resumed run stops on the question without a model
+    call, so it never asks its inbox. Its end's history holds the message,
+    which leaves the inbox with the end, not at the next start."""
+    release = threading.Event()
+
+    def sim(x: float) -> dict:
+        """A simulation."""
+        release.wait(10)
+        return {"y": x}
+
+    def script(messages):
+        if not tool_results(messages):
+            return reply(calls=[("c-0", "sim", {"x": 0.0})])
+        args = {"action": "submit", "reason": "r"}
+        return reply(calls=[("c-1", "sim", {"x": 1.0}), ("c-approve", "request_approval", args)])
+
+    inner = FileStore(tmp_path, fsync=False)
+
+    def killed(name, key, value):  # at the record of its second suspension
+        return key.endswith("/agents/a") and (value or {}).get("suspensions") == 2
+
+    tools = [task_tool(sim, suspend=True), request_approval]
+    first = await tasks_holder(Dies(inner, killed), ScriptedTransport(script), tools)
+    campaign = first.campaign
+    try:
+        async with first:
+            await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+            await first.poll()
+            await until(lambda: inner.contains(campaign.agent_key("a")) and inner.get(campaign.agent_key("a"))["status"] == "suspended")
+            key = await campaign.send("message", actor="ana", agent="a", text="use 4 cores")
+            await first.poll()
+            release.set()  # it reads the message, then suspends again, and is killed
+            await first.idle()
+    finally:
+        await first.session.close()
+    assert first.campaign.backend.dead
+    assert inner.get(f"{campaign.prefix}state/loop/a")["read"] == [key]
+
+    model = ScriptedTransport(script)
+    second = await tasks_holder(inner, model, tools)
+    again = second.campaign
+    try:
+        async with second:
+            await second.resume_agents()
+            await second.idle()
+            record = await again.record("a")
+            assert record.status == "interrupted" and record.interrupts[0].read == (key,)
+            assert model.calls == [] and "a" not in second._asked  # no model call, no inbox
+            assert second._pending == {}
+            await until(lambda: inner.keys(f"{again.prefix}inbox/") == [])
+    finally:
+        await second.session.close()
+
+
 @pytest.mark.parametrize("how", ["done", "interrupted"])
 async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_next_start(tmp_path, how):
     """A process killed after an agent's end was recorded, before the
@@ -1032,6 +1088,74 @@ async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_n
         assert users(record) == ["go", "use 4 cores"]
         assert record.output.messages[-1]["content"] == f"go / noted x / use 4 cores / {APPROVED}"
         assert record.output.read == (key,)
+
+
+class Lags(Dies):
+    """A ``Dies`` whose deletes of inbox messages never land, as if still on
+    their way when the process is killed."""
+
+    def delete(self, key):
+        if "/inbox/" not in key:
+            super().delete(key)
+
+
+async def test_a_message_a_reopened_agents_input_holds_leaves_the_store_at_the_next_start(tmp_path):
+    """An agent that ended with a message in its history, reopened by the next
+    message before the first one's delete landed, and the process killed:
+    the reopened record's input holds the first message's key, and the next
+    holder takes that message out as it starts, rather than give it again."""
+    inner = FileStore(tmp_path, fsync=False)
+    reopened = False
+
+    def killed(name, key, value):  # the write after the reopen's
+        nonlocal reopened
+        if reopened:
+            return True
+        reopened = name == "put" and key.endswith("/agents/a") and value.get("reopened") == 1
+        return False
+
+    def script(messages):  # a note, then an answer
+        if not tool_results(messages):
+            return reply(calls=[("c-1", "note_it", {"text": "x"})])
+        return reply(" / ".join(said(messages)))
+
+    gate = Gate(script)
+    first = holder_for(Lags(inner, killed), gate, [note_it])
+    campaign = first.campaign
+    async with first:
+        await campaign.send("add", actor="h", agents=[{"id": "a", "input": "go"}])
+        await first.poll()
+        await asyncio.wait_for(gate.waiting.wait(), 10)
+        key = await campaign.send("message", actor="ana", agent="a", text="use 4 cores")
+        await first.poll()
+        gate.opened.set()  # it reads the message before its second model call
+        await first.idle()
+        assert (await campaign.record("a")).status == "done"
+        more = await campaign.send("message", actor="ana", agent="a", text="and 8 more")
+        await first.poll()  # reopens it, and the process is killed
+        await first.idle()
+    assert campaign.backend.dead
+    record = await Campaign(inner, "screen").record("a")
+    assert (record.status, record.output) == ("queued", None)
+    assert record.input["read"] == [key]
+    assert sorted(m[1] for m in await Campaign(inner, "screen").messages("a")) == sorted([key, more])
+
+    second = holder_for(inner, ScriptedTransport(script), [note_it])
+    again = second.campaign
+    await second.start()
+    try:
+        assert [k for k, _ in second._pending["a"]] == [more]
+        await second.poll()
+        await second.idle()
+    finally:
+        await second.stop()
+    assert await again.messages() == []
+    record = await again.record("a")
+    assert record.status == "done"
+    assert users(record) == ["go", "use 4 cores", "and 8 more"]
+    assert record.output.read == (key, more)
+    reads = [e.detail["commands"] for e in await entries(again, "message_read")]
+    assert reads[-1] == [more]  # the next process gives only the new one
 
 
 async def test_two_escalations_of_one_turn_are_decided_across_a_restart(tmp_path):

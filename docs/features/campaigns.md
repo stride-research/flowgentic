@@ -361,10 +361,15 @@ task. Its id is `<agent>:<model calls>:<call id>` (`escalation_id`), with the
 tool call's id or the interrupt's own, the same in every process. The log
 has an `escalation` entry for each, with its call id, its tool (empty for a
 graph's) and its request, and `AgentRecord.escalations()` lists those of an
-interrupted agent. Several in one reply, or several parallel nodes, wait
-until each is decided, in this process or a later one. A tool that asks
-again once answered (a second `interrupt()`) stops the agent again, on an
-escalation with an id of its own. Other runners' interrupts are logged as
+interrupted agent. Several asked at once wait until each is decided, in
+this process or a later one: the calls of one reply, when each runs as a
+task of its own (one `Send` per call, as `route_tool_calls` does), or
+parallel nodes. LangGraph's `ToolNode` runs a reply's calls in one task,
+so its questions stop the agent one at a time, each answered before the
+next is asked. A tool that asks again once answered (a second
+`interrupt()`) stops the agent again, on an escalation with an id of its
+own; LangGraph gives each `interrupt()` of a task its own id from 1.2.20,
+which the `langgraph` extra requires. Other runners' interrupts are logged as
 `escalation` entries with no id: no command answers them.
 `AgentRecord.decisions` holds an agent's answers until it goes on; its next
 suspension or end writes a record without them, and the log keeps them all.

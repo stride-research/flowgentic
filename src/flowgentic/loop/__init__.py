@@ -179,7 +179,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields
 from functools import partial
 from typing import Any
 
@@ -276,6 +276,9 @@ class LoopOutput:
 	model_calls: int = 0
 	read: tuple[str, ...] = ()
 
+	def __setstate__(self, state: Sequence[Any]) -> None:
+		_set_state(self, state)
+
 
 @dataclass(frozen=True, slots=True)
 class Interruption:
@@ -289,6 +292,25 @@ class Interruption:
 	messages: list[dict]
 	model_calls: int
 	read: tuple[str, ...] = ()
+
+	def __setstate__(self, state: Sequence[Any]) -> None:
+		_set_state(self, state)
+
+
+def _set_state(obj: object, state: Sequence[Any]) -> None:
+	"""Set a frozen dataclass's fields from its pickled ``state``, their
+	values in order: the fields a pickle made before they were added lacks
+	take their defaults."""
+	for i, f in enumerate(fields(obj)):
+		if i < len(state):
+			value = state[i]
+		elif f.default is not MISSING:
+			value = f.default
+		elif f.default_factory is not MISSING:
+			value = f.default_factory()
+		else:
+			raise TypeError(f"a pickled {type(obj).__name__} lacks {f.name}")
+		object.__setattr__(obj, f.name, value)
 
 
 class Interrupt(Exception):  # noqa: N818  # a signal, as LangGraph's interrupt
