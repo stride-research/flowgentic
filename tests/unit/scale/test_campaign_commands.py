@@ -615,10 +615,12 @@ async def test_a_command_is_applied_once_across_a_killed_holder(tmp_path, dies):
         campaign._listener = None
         campaign._logging = False
         first._open = False
+        campaign.close()  # its lease is not renewed, nor ended
         await first.host.stop(leave=True)
     second = holder_for(store, ScriptedTransport(answers))
     again = second.campaign
-    async with second:
+    await second.start(take_over=True)  # its lease is still live
+    try:
         await second.resume_agents()  # as a new allocation does
         await second.idle()
         assert await again.commands() == []
@@ -626,6 +628,8 @@ async def test_a_command_is_applied_once_across_a_killed_holder(tmp_path, dies):
         record = await again.record("a")
         assert (record.status, record.model_calls) == ("done", 2)
         assert record.output.messages[-1]["content"] == "go / more"
+    finally:
+        await second.stop()
 
 
 async def test_an_add_applied_again_queues_nothing_twice():

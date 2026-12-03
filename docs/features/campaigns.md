@@ -256,7 +256,9 @@ owner, limits and settings), `agents/<id>` (one record per agent),
 `tasks/<task key>` (each ended task's outcome), `state/`, where the runner
 keeps its agents' state, and, for its holder (below), `events/<key>` (the
 commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
-messages not read for good yet) and `applied` (the command being closed).
+messages not read for good yet) and `applied` (the command being closed);
+then `epochs/<number>` (one per process that opened it) and `lease` (the
+holder's, below).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -380,14 +382,77 @@ agents leave; `stop(leave=False)` lets them end first. A holder takes a host
 whose `LoopRunner` has no inbox of its own. Another runner's agents are sent
 no messages: a `message` to one is refused.
 
+## Holding a campaign, one process at a time
+
+Each `open` claims the campaign's next epoch, once: the store creates
+`epochs/<number>` only if it is absent, so two processes that open at once
+get two epochs. A holder also keeps a lease, `{epoch, owner, expires, ttl}`,
+renewed every third of its `ttl` (`Holder(..., ttl=60.0)`, `open(ttl=...)`).
+While a process's lease is live, `open` refuses another with `CampaignHeld`,
+which says who holds it and for how long. `stop()` ends the lease, so the
+next job opens the campaign at once; a process killed leaves its lease to
+lapse, `ttl` seconds at most. To take over a campaign whose holder hangs, or
+runs in a job that will not end:
+
+```python
+await Holder(campaign, host).start(take_over=True)
+```
+
+The process taken over is stale: a newer epoch holds the campaign. It writes
+nothing more: its writes raise `StaleEpoch`, and it notes nothing in the
+log. Its holder stops, and its agents leave as they are, for the new holder
+to resume. When it finds out depends on the store:
+
+- `MemoryStore` and the service store (below) fence writes. Each write of
+  the stale process is refused at once, its check and its write made as one,
+  so nothing it writes lands after the newer epoch's claim.
+- `FileStore` does not. The stale process finds out when it next renews its
+  lease, within a third of its `ttl`, and refuses its own writes from then
+  on. Until then its writes land: take over a hung process, or one whose
+  writes can wait, not one at work.
+
+Expiry is by each machine's clock: hosts that share a campaign keep their
+clocks in step. A host with no holder opens its campaign with no lease, as
+before, and `open` still refuses while a holder's lease is live.
+
+### A store on a service
+
+`FileStore` needs a filesystem every job sees. Where jobs run on machines that
+share none, or a campaign needs writes fenced, one process serves a
+`FileStore` and the jobs reach it:
+
+```bash
+python -m flowgentic.store.service --root ~/campaigns --listen 127.0.0.1:7461
+```
+
+It prints its address, and writes a token to `<root>/.token` (mode 0600)
+unless given `--token-file`. `--listen` takes `host:port`, or the path of a
+socket file. A job opens the store with the token:
+
+```python
+from flowgentic.store.service import ServiceStore
+
+store = ServiceStore("127.0.0.1:7461", token_file="~/campaigns/.token")
+campaign = Campaign(store, "screen")
+```
+
+`ServiceStore` is a `KeyValueStore`: it lists keys and creates a key only if
+absent, as `FileStore` does, and fences a campaign's writes. Each thread
+keeps one connection; a call whose connection broke is made once more on a
+new one. Values travel pickled, and the service stores them as they are,
+never unpickling them; only clients with the token connect. Nothing is
+encrypted: listen on a loopback address or a socket file, and reach it from
+other machines through an SSH tunnel. The service fences only the writes it
+serves: a `FileStore` on the same directory may take turns with it, not
+write at the same time.
+
 ## Limits
 
-- One host process holds a campaign at a time. Each `open` (the host opens
-  its campaign as it starts) takes the next epoch, and the records carry it,
-  but nothing yet stops an older process still running. A second process
-  resumes the agents the first still runs, runs their pending tasks again, and
-  deletes states the first reads: an agent the first finished can end `failed`
-  in the second, and the record keeps whichever end lands last.
+- Hosts with no holder keep no lease: nothing stops a second such process
+  while the first runs. It resumes the agents the first still runs, runs
+  their pending tasks again, and deletes states the first reads: an agent the
+  first finished can end `failed` in the second, and the record keeps
+  whichever end lands last. Hold the campaign with a `Holder` to stop it.
 - An agent that never suspended restarts from its input in the next
   allocation, and its model calls are made again: their tasks are found only
   if the model asks for the same tools with the same arguments in the same
@@ -403,9 +468,9 @@ no messages: a `message` to one is refused.
   agent calls' replies yet.
 - A `GraphRunner` whose checkpointer does not outlive the process, as
   LangGraph's `InMemorySaver`, starts its agents again in the next one.
-- One holder holds a campaign at a time. Nothing yet stops a second, which
-  would apply the same commands again and number its log entries over the
-  first's.
+- On a `FileStore`, a process taken over writes on until it next renews
+  its lease, within a third of its `ttl`: its writes and the new holder's can
+  cross meanwhile. The service store fences them at once.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
   its campaign in memory.
 - An `interrupted` agent has ended: its record keeps its interruptions, and

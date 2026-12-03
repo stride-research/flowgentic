@@ -33,8 +33,10 @@ its messages. Only the holder writes it, in order.
 
 The holder holds the campaign from ``start`` to ``stop``, which leaves the
 host's agents by default: they go on in the next allocation, under the next
-holder. With no host it applies commands to the records alone. One holder per
-campaign: nothing yet stops a second.
+holder. With no host it applies commands to the records alone. It keeps a
+lease on the campaign meanwhile, so no other process opens it unless told to
+take over; a holder taken over is stale: it stops, its agents left as they
+are, and applies nothing more.
 """
 
 from __future__ import annotations
@@ -99,15 +101,24 @@ class Holder:
 	holder starts it if not. Its runner's inbox, if it has one
 	(``LoopRunner``), must be free: the holder gives it its own. Another
 	runner's agents are sent no messages. ``every``: seconds between two
-	looks for commands, each one listing of the campaign's commands."""
+	looks for commands, each one listing of the campaign's commands.
+	``ttl``: seconds of the lease it keeps on the campaign, renewed every
+	third of them: a holder killed holds it that long at most."""
 
 	def __init__(
-		self, campaign: Campaign, host: AgentHost | None = None, *, every: float = 2.0
+		self,
+		campaign: Campaign,
+		host: AgentHost | None = None,
+		*,
+		every: float = 2.0,
+		ttl: float = 60.0,
 	) -> None:
 		if host is not None and host.campaign is not campaign:
 			raise ValueError("the host's campaign is not this campaign object")
 		if not every > 0:
 			raise ValueError("every must be more than 0 seconds")
+		if not ttl > 0:
+			raise ValueError("ttl must be more than 0 seconds")
 		runner = None if host is None else host.runner
 		self._reads = runner is not None and hasattr(runner, "inbox")
 		if self._reads and runner.inbox is not None:
@@ -117,6 +128,7 @@ class Holder:
 		self.campaign = campaign
 		self.host = host
 		self.every = every
+		self.ttl = ttl
 		self.ceilings: dict[str, Any] = {}
 		self._pending: dict[str, list[tuple[str, dict]]] = {}  # unread, in order
 		self._reading: dict[str, list[tuple[str, dict]]] = {}  # read by its run
@@ -129,6 +141,8 @@ class Holder:
 		self._watch: asyncio.Task | None = None
 		self._open = False
 		self._closed = False
+		self._stopping: asyncio.Future | None = None  # a stale holder's stop
+		self._ending: asyncio.Future | None = None  # the one stop
 
 	# --- its life ---------------------------------------------------------
 
@@ -137,12 +151,13 @@ class Holder:
 		"""Whether the holder holds its campaign: from ``start`` to ``stop``."""
 		return self._open
 
-	async def start(self) -> None:
-		"""Take the campaign: open it, take its log, finish the command a
-		holder before was killed applying, if any, load the messages not read
-		yet, set the host's cap from the campaign's settings, start the host,
-		and apply the commands waiting; then look again every ``every``
-		seconds."""
+	async def start(self, *, take_over: bool = False) -> None:
+		"""Take the campaign: open it with a lease (``CampaignHeld`` while
+		another process's is live, unless ``take_over``), take its log, finish
+		the command a holder before was killed applying, if any, load the
+		messages not read yet, set the host's cap from the campaign's
+		settings, start the host, and apply the commands waiting; then look
+		again every ``every`` seconds."""
 		if self._open or self._closed:
 			raise RuntimeError("a holder starts once")
 		c = self.campaign
@@ -151,7 +166,9 @@ class Holder:
 		c._listener = self
 		try:
 			if not c.opened:
-				await c.open()
+				await c.open(ttl=self.ttl, take_over=take_over)
+			elif c.ttl is None:
+				await c.hold(self.ttl)
 			await c._keep_log()
 			self.ceilings = dict(c.limits)
 			host = self.host
@@ -168,6 +185,8 @@ class Holder:
 				await host.start()
 		except BaseException:
 			self._release()
+			with contextlib.suppress(Exception):
+				await c.release()
 			raise
 		self._open = True
 		await self.poll()
@@ -179,10 +198,17 @@ class Holder:
 		"""Stop applying commands, and stop the host, if it runs: its agents
 		leave, to go on under the next holder, or, with ``leave=False``, run
 		to their ends first. The host's report; ``None`` without a host."""
-		if not self._open:
-			raise RuntimeError("this holder does not hold its campaign")
+		if self._ending is None:
+			if not self._open:
+				raise RuntimeError("this holder does not hold its campaign")
+			self._ending = asyncio.ensure_future(self._stop(leave))
+		return await asyncio.shield(self._ending)
+
+	async def _stop(self, leave: bool) -> HostReport | None:
 		self._closed = True
 		watch, self._watch = self._watch, None
+		if watch is asyncio.current_task():
+			watch = None  # stopping from its own look
 		if watch is not None:
 			watch.cancel()
 			with contextlib.suppress(asyncio.CancelledError):
@@ -198,6 +224,7 @@ class Holder:
 				await asyncio.gather(*self._tasks, return_exceptions=True)
 			c.note("campaign_left" if leave else "campaign_stopped", epoch=c.epoch)
 			await c.flush()
+			await c.release()
 		finally:
 			self._open = False
 			self._release()
@@ -222,7 +249,7 @@ class Holder:
 		tb: TracebackType | None,
 	) -> None:
 		"""``stop``, leaving: the agents go on under the next holder."""
-		if self._open:
+		if self._open or self._ending is not None:
 			await self.stop(leave=True)
 
 	async def resume_agents(self) -> list[str]:
@@ -251,11 +278,13 @@ class Holder:
 		look, with the commands after it, and refused at its third."""
 		if not self._open:
 			raise RuntimeError("this holder does not hold its campaign")
+		if self.campaign.stale:
+			return 0
 		async with self._lock:
 			self._submit_held()
 			applied = 0
 			for command in await self.campaign.commands():
-				if self._closed:
+				if self._closed or self.campaign.stale:
 					break
 				try:
 					await self._apply(command)
@@ -651,6 +680,21 @@ class Holder:
 			)
 
 	# --- what the campaign and the runner tell it -------------------------
+
+	def _stale(self) -> None:
+		"""A newer epoch holds the campaign: stop, leaving the agents."""
+		if self._open and not self._closed:
+			log.warning(
+				"campaign %s: another process holds it now: the holder stops, and "
+				"its agents leave",
+				self.campaign.name,
+			)
+			self._closed = True  # nothing more is applied or submitted
+			self._stopping = asyncio.ensure_future(self._stop_stale())
+
+	async def _stop_stale(self) -> None:
+		with contextlib.suppress(Exception):
+			await self.stop(leave=True)
 
 	def _started(self, agent_id: str, resumed: bool) -> None:
 		self._asked.discard(agent_id)

@@ -42,6 +42,23 @@ predate this changelog, so their changes are not listed here.
   escalate and read their messages. `AgentRecord.escalations()` gives an
   interrupted agent's escalations by id (`escalation_id`). Documented in
   "Commands, the log and the holder" on the Campaigns page.
+- **One process holds a campaign at a time.** Each `Campaign.open` claims
+  the next epoch once, by a key the store creates only if it is absent
+  (`create`, now on `FileStore` and `MemoryStore`). A `Holder` keeps a lease
+  on the campaign (`ttl`, 60 s by default, renewed every third of it), and
+  `open` refuses another process while it is live (`CampaignHeld`), unless
+  told to take over (`Holder.start(take_over=True)`, `open(take_over=True)`).
+  A process taken over is stale: its writes raise `StaleEpoch`, at once on a
+  store that fences them, at its next renewal on a `FileStore`; its holder
+  stops and its agents leave. `stop()` ends the lease. Documented in
+  "Holding a campaign, one process at a time" on the Campaigns page.
+- **A store on a service** (`flowgentic.store.service`).
+  `python -m flowgentic.store.service --root DIR` serves a `FileStore` to the
+  jobs of many machines; `ServiceStore(address, token_file=...)` is its
+  client, a `KeyValueStore` that creates keys only if absent and fences a
+  campaign's writes. A token guards it; values travel pickled and the
+  service never unpickles them. Nothing is encrypted: listen on a loopback
+  address or a socket file, and tunnel to it.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
   `ModelCallLimitExceeded`, now in `flowgentic._agents` and still exported
