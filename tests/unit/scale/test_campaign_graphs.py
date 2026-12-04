@@ -993,6 +993,18 @@ async def answer(made, call_id, decision="approved", note=""):
     return entry
 
 
+class Reopens(FileStore):
+    """A store that keeps the record of agent ``a`` that its reopen wrote:
+    the host may run the agent before a test reads the record."""
+
+    reopened = None
+
+    def put(self, key, value):
+        if self.reopened is None and key.endswith("/agents/a") and isinstance(value, dict) and value.get("reopened"):
+            self.reopened = value
+        super().put(key, value)
+
+
 async def test_a_graph_agent_answered_in_the_next_process_resumes_its_thread(tmp_path):
     """A graph's question (``interrupt()`` in a tool) is an escalation, by the
     interrupt's id. Answered in the next process, the agent resumes the thread
@@ -1010,14 +1022,15 @@ async def test_a_graph_agent_answered_in_the_next_process_resumes_its_thread(tmp
     (entry,) = [e for e in await first.campaign.log(0, 10_000) if e.kind == "escalation"]
     assert entry.detail == {"escalation": esc, "call_id": call_id, "tool": "", "request": {"question": "go on?"}}
 
-    second = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human])
+    store = Reopens(tmp_path, fsync=False)
+    second = await held(store, script, [ask_a_human])
     async with second.holder:
         decided = await answer(second, call_id, note="carefully")
         assert decided.detail["escalation"] == esc and decided.detail["reopened"] is True
-        record = await second.campaign.record("a")
-        assert (record.status, record.restart) == ("queued", False)
-        assert record.answers == {call_id: {"decision": "approved", "note": "carefully"}}
         await second.holder.idle()
+    reopened = store.reopened
+    assert (reopened["status"], reopened["restart"]) == ("queued", False)
+    assert reopened["answers"] == {call_id: {"decision": "approved", "note": "carefully"}}
     await second.session.close()
     record = await second.campaign.record("a")
     assert record.status == "done" and record.answers == {} and record.decisions == {}
@@ -1146,12 +1159,22 @@ async def test_a_second_question_asked_as_the_process_is_killed_waits_for_its_ow
     assert last(record.output) == "approved then denied (not twice)"
 
 
+@tool
+async def ask_at_once(question: str) -> str:
+    """Ask a human, from a coroutine."""
+    count("ask")
+    return interrupt({"question": question})
+
+
 async def test_a_tool_node_asks_a_replys_questions_one_at_a_time(tmp_path):
     """LangGraph's ``ToolNode`` runs a reply's calls in one task, so its
     questions stop the agent one at a time, each an escalation with an id of
-    its own, and each call's result has its own decision."""
-    script = calls_then_answer(("ask_a_human", {"question": "one?"}), ("ask_a_human", {"question": "two?"}))
-    made = await held(FileStore(tmp_path, fsync=False), script, [ask_a_human], build=with_a_tool_node)
+    its own, and LangGraph gives the task's answers to its ``interrupt()``
+    calls in the order they come. Coroutine tools that ask at once come in
+    the reply's order, run after run, so each call's result has its own
+    decision. (Sync tools run in threads, in an order that can change.)"""
+    script = calls_then_answer(("ask_at_once", {"question": "one?"}), ("ask_at_once", {"question": "two?"}))
+    made = await held(FileStore(tmp_path, fsync=False), script, [ask_at_once], build=with_a_tool_node)
     decide = {"one?": ("denied", "no to one"), "two?": ("approved", "yes to two")}
     seen = []
     async with made.holder:

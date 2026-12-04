@@ -366,7 +366,11 @@ this process or a later one: the calls of one reply, when each runs as a
 task of its own (one `Send` per call, as `route_tool_calls` does), or
 parallel nodes. LangGraph's `ToolNode` runs a reply's calls in one task,
 so its questions stop the agent one at a time, each answered before the
-next is asked. A tool that asks again once answered (a second
+next is asked, and LangGraph gives the task's answers to its
+`interrupt()` calls in the order they come. `ToolNode` runs sync tools in
+threads, at once, so that order can change from one run to the next, and
+one tool's question can take another's answer: give tools that ask a task
+each (`route_tool_calls`). A tool that asks again once answered (a second
 `interrupt()`) stops the agent again, on an escalation with an id of its
 own; LangGraph gives each `interrupt()` of a task its own id from 1.2.20,
 which the `langgraph` extra requires. Other runners' interrupts are logged as
