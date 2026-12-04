@@ -76,9 +76,12 @@ async with AgentClient(table, settings.client, security) as client:
   event loop that ends leaves the callee's task running, for a resume to
   fetch. The runtime cancels the task when it gives the call up: the
   transport cancels the call's latest task too, if a resubmission gave it a
-  new one, and any it gets after. A send cancelled before the endpoint had
-  the task, as at the call's deadline, cancels the task once its id comes,
-  unless the call is sent again under its key meanwhile.
+  new one, and any it gets after. A send given up before the endpoint had
+  the task, at the call's deadline or with the run that sent it, cancels the
+  task once its id comes, unless the call is sent again under its key
+  meanwhile. Any other cancel of a send, as when the event loop ends or a
+  run leaves its host, leaves the task to run on, and the call sent again
+  under its key attaches to it.
 - **A fetch in another process** asks the endpoint its task id names. A task
   the endpoint no longer keeps is `lost`, and is not sent again. An ended task
   gives its reply. A running one is sent again under its key, which attaches

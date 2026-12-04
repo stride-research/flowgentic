@@ -20,6 +20,7 @@ from flowgentic.loop import LoopRunner  # noqa: E402
 from flowgentic.store import MemoryStore  # noqa: E402
 from flowgentic.tools import (  # noqa: E402
 	AgentCall,
+	Incoming,
 	ToolRuntime,
 	ToolSetupError,
 	agent_tool,
@@ -319,9 +320,10 @@ async def test_a_wait_stopped_from_outside_leaves_the_callee_running():
 	assert agents.transport.stats()["cancelled"] == 0
 
 
-async def test_a_send_cancelled_before_the_endpoint_had_the_task_cancels_it():
-	"""The runtime has no task id to cancel: the transport cancels the task
-	once its id comes."""
+async def test_a_send_cancelled_from_outside_and_sent_again_after_its_id_came_goes_on():
+	"""As when a run leaves its host before the endpoint had its call's task,
+	and resumes: the runtime holds the call never sent, and sends it again
+	under its key, which finds the task still running."""
 
 	class SlowAccept(Later):
 		async def call(self, *args, on_task, **kwargs):
@@ -330,17 +332,20 @@ async def test_a_send_cancelled_before_the_endpoint_had_the_task_cancels_it():
 			return await self.client.call(*args, on_task=late, **kwargs)
 
 	agents = Agents(client=SlowAccept())
-	slow_callees(agents, 30.0)
+	slow_callees(agents, 0.6)
+	call = AgentCall("b", "hi", key="a/c1")
 	async with agents.serve():
-		send = asyncio.ensure_future(agents.transport.send(AgentCall("b", "hi", key="a/c1")))
+		first = asyncio.ensure_future(agents.transport.send(call))
 		await until(lambda: agents.agents.in_flight == 1)
-		send.cancel()
-		await asyncio.wait({send})
-		await until(lambda: agents.called)
-		await until(lambda: agents.transport.stats()["out"] == 0)
-	assert send.cancelled()
-	assert agents.callee_runs() == [("b", "cancelled")]
-	assert agents.transport.stats()["cancelled"] == 1
+		first.cancel()
+		await asyncio.wait({first})
+		await until(lambda: agents.transport._out["a/c1"].task_id is not None)
+		again = await agents.transport.send(call)
+		done = await agents.transport.fetch(call, again.task_id)
+	assert first.cancelled() and again.status == "working"
+	assert done.status == "completed" and done.text == "too late"
+	assert agents.callee_runs() == [("b", "done")]
+	assert agents.transport.stats()["cancelled"] == 0
 
 
 class SlowEnd(ScriptedTransport):
@@ -573,12 +578,13 @@ async def test_a_give_up_cancels_the_calls_latest_task():
 
 class Restarting:
 	"""A client whose call is accepted as ``e0.t1`` and, once ``restart`` is
-	set, resubmitted as ``e0.t2``; it never answers, and records the tasks
-	cancelled."""
+	set, resubmitted as ``e0.t2``; it never answers. It records the tasks
+	cancelled, and fails the cancel of those in ``failing``."""
 
-	def __init__(self):
+	def __init__(self, failing=()):
 		self.restart = asyncio.Event()
 		self.cancels = []
+		self.failing = set(failing)
 
 	async def call(self, *args, on_task, **kwargs):
 		on_task("e0.t1")
@@ -588,6 +594,16 @@ class Restarting:
 
 	async def cancel(self, task_id, **kwargs):
 		self.cancels.append(task_id)
+		if task_id in self.failing:
+			raise OSError(f"could not cancel {task_id}")
+
+
+async def stop(transport, key):
+	"""Stop a call that a fake client never answers."""
+	job = transport._out[key].job
+	job.cancel()
+	with contextlib.suppress(asyncio.CancelledError):
+		await job
 
 
 async def test_a_task_id_that_comes_after_a_give_up_is_cancelled_as_it_comes():
@@ -599,10 +615,139 @@ async def test_a_task_id_that_comes_after_a_give_up_is_cancelled_as_it_comes():
 	assert client.cancels == ["e0.t1"]
 	client.restart.set()
 	await until(lambda: client.cancels == ["e0.t1", "e0.t2"])
-	job = transport._out["a/c1"].job
-	job.cancel()
-	with contextlib.suppress(asyncio.CancelledError):
-		await job
+	await stop(transport, "a/c1")
+
+
+async def test_a_cancel_that_fails_for_one_task_still_cancels_the_other():
+	client = Restarting(failing={"e0.t2"})
+	transport = A2AAgents(client)
+	call = AgentCall("b", "hi", key="a/c1")
+	sent = await transport.send(call)
+	client.restart.set()
+	await until(lambda: transport._out["a/c1"].task_id == "e0.t2")
+	with pytest.raises(OSError, match="e0.t2"):
+		await transport.cancel(call, sent.task_id)
+	assert client.cancels == ["e0.t2", "e0.t1"]
+	await stop(transport, "a/c1")
+
+
+class Accepting:
+	"""A client whose call is accepted as ``e0.t1`` once ``accept`` is set,
+	and never answers; it records the tasks cancelled."""
+
+	def __init__(self):
+		self.accept = asyncio.Event()
+		self.calls = 0
+		self.cancels = []
+
+	async def call(self, *args, on_task, **kwargs):
+		self.calls += 1
+		await self.accept.wait()
+		on_task("e0.t1")
+		await asyncio.Event().wait()
+
+	async def cancel(self, task_id, **kwargs):
+		self.cancels.append(task_id)
+
+
+async def test_a_send_given_up_at_its_deadline_cancels_the_task_when_its_id_comes():
+	client = Accepting()
+	transport = A2AAgents(client)
+	with pytest.raises(TimeoutError):
+		async with asyncio.timeout(0.1):  # as the runtime gives a call up
+			await transport.send(AgentCall("b", "hi", key="a/c1", deadline_s=0.1))
+	client.accept.set()
+	await until(lambda: client.cancels == ["e0.t1"])
+	await stop(transport, "a/c1")
+
+
+async def test_a_send_given_up_with_its_run_cancels_the_task_when_its_id_comes():
+	client = Accepting()
+	transport = A2AAgents(client)
+	came = Incoming(caller="top:t1")
+	sending = asyncio.get_running_loop().create_task(
+		transport.send(AgentCall("b", "hi", key="a/c1")), context=came.context()
+	)
+	await until(lambda: client.calls == 1)
+	came.give_up()  # as for a CancelTask on the run that sends
+	sending.cancel()
+	await asyncio.wait({sending})
+	client.accept.set()
+	await until(lambda: client.cancels == ["e0.t1"])
+	await stop(transport, "a/c1")
+
+
+async def test_a_send_cancelled_from_outside_leaves_its_task_to_run_on():
+	"""Not given up: as when the event loop ends, or the run leaves its host.
+	The call sent again under its key, after the id came, attaches to it."""
+	client = Accepting()
+	transport = A2AAgents(client)
+	call = AgentCall("b", "hi", key="a/c1", deadline_s=30.0)
+	sending = asyncio.ensure_future(transport.send(call))
+	await until(lambda: client.calls == 1)
+	sending.cancel()
+	await asyncio.wait({sending})
+	client.accept.set()
+	await until(lambda: transport._out["a/c1"].task_id == "e0.t1")
+	await asyncio.sleep(0.05)
+	again = await transport.send(call)
+	assert (again.status, again.task_id) == ("working", "e0.t1")
+	assert client.cancels == [] and client.calls == 1
+	await stop(transport, "a/c1")
+
+
+async def test_a_send_given_up_then_sent_again_before_its_id_came_goes_on():
+	client = Accepting()
+	transport = A2AAgents(client)
+	with pytest.raises(TimeoutError):
+		async with asyncio.timeout(0.1):
+			await transport.send(AgentCall("b", "hi", key="a/c1", deadline_s=0.1))
+	again = asyncio.ensure_future(transport.send(AgentCall("b", "hi", key="a/c1")))
+	await asyncio.sleep(0.05)
+	client.accept.set()
+	assert (await again).task_id == "e0.t1"
+	await asyncio.sleep(0.05)
+	assert client.cancels == [] and client.calls == 1
+	await stop(transport, "a/c1")
+
+
+async def test_a_send_given_up_while_another_waits_leaves_the_task_to_it():
+	client = Accepting()
+	transport = A2AAgents(client)
+	other = asyncio.ensure_future(transport.send(AgentCall("b", "hi", key="a/c1")))
+	with pytest.raises(TimeoutError):
+		async with asyncio.timeout(0.1):
+			await transport.send(AgentCall("b", "hi", key="a/c1", deadline_s=0.1))
+	client.accept.set()
+	assert (await other).task_id == "e0.t1"
+	await asyncio.sleep(0.05)
+	assert client.cancels == [] and client.calls == 1
+	await stop(transport, "a/c1")
+
+
+async def test_a_send_given_up_as_its_id_comes_cancels_the_task_at_once():
+	class AcceptAndGiveUp:
+		def __init__(self):
+			self.cancels = []
+			self.sender = None
+
+		async def call(self, *args, on_task, **kwargs):
+			await asyncio.sleep(0)
+			on_task("e0.t1")
+			self.sender.cancel()  # in the same step: the send has the id
+			await asyncio.Event().wait()
+
+		async def cancel(self, task_id, **kwargs):
+			self.cancels.append(task_id)
+
+	client = AcceptAndGiveUp()
+	transport = A2AAgents(client)
+	call = AgentCall("b", "hi", key="a/c1", deadline_s=0.0)  # at its deadline
+	client.sender = asyncio.ensure_future(transport.send(call))
+	await asyncio.wait({client.sender})
+	assert client.sender.cancelled()
+	await until(lambda: client.cancels == ["e0.t1"])
+	await stop(transport, "a/c1")
 
 
 def sdk_error(name):

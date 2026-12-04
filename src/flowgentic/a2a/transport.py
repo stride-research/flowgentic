@@ -33,9 +33,12 @@ one ``AgentClient``, which the application starts and closes:
   or an event loop that ends leaves the callee's task running, for a caller
   that resumes to fetch. The runtime cancels the task when it gives the call
   up, with ``cancel``: the task the runtime names, the call's latest if a
-  resubmission gave it another, and any it gets after. A ``send`` cancelled
-  before the endpoint had the task, as at the call's deadline, cancels the
-  task once its id comes, unless the call is sent again meanwhile.
+  resubmission gave it another, and any it gets after. A ``send`` given up
+  before the endpoint had the task, at the call's deadline or with the run
+  that sent it, cancels the task once its id comes, unless the call is sent
+  again meanwhile. Any other cancel of a ``send``, as when the event loop
+  ends or the run leaves its host, leaves the task to run on, and the call
+  sent again under its key attaches to it.
 - **``fetch`` in another process**, as after the caller resumed elsewhere,
   asks the endpoint its task id names (``GetTask``): a task it no longer keeps
   is ``lost``, and is never sent again; an ended one gives its reply; one
@@ -68,7 +71,7 @@ from typing import Any
 from flowgentic._agents import ToolSetupError
 from flowgentic.a2a import _wire
 from flowgentic.a2a.adapter import _LEFT, BUSY, DEADLINE_PASSED
-from flowgentic.tools.agents import AgentCall, AgentReply
+from flowgentic.tools.agents import AgentCall, AgentReply, incoming
 
 __all__ = ["A2AAgents"]
 
@@ -77,6 +80,9 @@ log = logging.getLogger(__name__)
 # Task states, by name (``_wire.state``).
 _ENDED = {"COMPLETED", "FAILED", "CANCELED", "REJECTED"}
 _ASKING = {"INPUT_REQUIRED", "AUTH_REQUIRED"}
+
+# A send cancelled this close to its call's deadline was given up at it.
+_AT_DEADLINE_S = 0.05
 
 
 class _Out:
@@ -138,6 +144,8 @@ class A2AAgents:
 	# --- the protocol ---------------------------------------------------------
 
 	async def send(self, call: AgentCall) -> AgentReply:
+		loop = asyncio.get_running_loop()
+		end = None if call.deadline_s is None else loop.time() + call.deadline_s
 		out = self._out.get(call.key)
 		if out is not None:
 			self.repeats += 1
@@ -151,11 +159,14 @@ class A2AAgents:
 				{out.accepted, out.job}, return_when=asyncio.FIRST_COMPLETED
 			)
 		except asyncio.CancelledError:
-			# Given up, by every send of it, before this send returned the
-			# task's id: cancel the task, now or when its id comes, as the
-			# runtime has none to cancel.
+			# Given up before this send returned the task's id, by every send
+			# of it: cancel the task, now or when its id comes, as the runtime
+			# has none to cancel. Any other cancel, as when the event loop
+			# ends or the run leaves its host, leaves the task to run on: the
+			# runtime holds such a call never sent, and the call made again
+			# under its key attaches to the task.
 			out.senders -= 1
-			if out.senders == 0 and not out.job.done():
+			if out.senders == 0 and not out.job.done() and _given_up(end):
 				out.undo = True
 				if out.task_id is not None:
 					self._undo(out, out.task_id)
@@ -252,7 +263,9 @@ class A2AAgents:
 			if out.task_id is not None:  # after the endpoint had the task
 				return AgentReply("failed", said, out.task_id)
 			if _wire.sdk_error(exc, "A2AClientTimeoutError"):
-				return AgentReply("lost", said)  # no connection opened: nothing sent
+				# The endpoint did not answer in time; if it had the message,
+				# it never said so.
+				return AgentReply("lost", said)
 			# The endpoint refused the message, as for an agent it does not
 			# serve or a token it does not take: nothing ran.
 			return AgentReply("rejected", said)
@@ -365,6 +378,15 @@ class A2AAgents:
 			out = self._start(call)
 		await asyncio.wait({out.job})
 		return self._read(out.job)
+
+
+def _given_up(end: float | None) -> bool:
+	"""Whether a send cancelled now was given up: at its call's deadline
+	(``end``), or with the run that sent it (``Incoming.give_up``)."""
+	if end is not None and asyncio.get_running_loop().time() >= end - _AT_DEADLINE_S:
+		return True
+	came = incoming()
+	return came is not None and came.given_up
 
 
 def _reply(task: Any) -> AgentReply:

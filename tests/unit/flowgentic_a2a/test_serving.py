@@ -307,10 +307,31 @@ def test_a_host_that_freezes_the_collector_owns_it(collector, owns):
 # --- conversations ---------------------------------------------------------------------
 
 
+def test_a_question_that_is_not_text_is_asked_as_json():
+	from flowgentic.a2a.adapter import _question
+
+	asked = _question((Interrupt("which file?"), Interrupt({"pick": ["a", "é"]})))
+	assert asked == 'which file? | {"pick": ["a", "é"]}'
+
+
 def conversing(model, **kwargs):
 	host = host_of(model, **kwargs)
 	registry = Conversations(host.runner, idle_s=60.0, max_saved=10)
 	return FlowgenticAgents(host, conversations=registry), registry
+
+
+async def test_input_for_makes_the_input_of_a_conversations_turn():
+	def input_for(request):
+		said = "seen, made of " + message_text(request)
+		return {"messages": [{"role": "user", "content": said}]}
+
+	host = host_of(Echo())
+	registry = Conversations(host.runner, idle_s=60.0, max_saved=10)
+	agents = FlowgenticAgents(host, conversations=registry, input_for=input_for)
+	async with loopback(agents) as (_, client):
+		task = await client.call("agent-1", "hello")
+	await registry.aclose()
+	assert replies(task) == ["seen: seen, made of hello"]
 
 
 async def test_a_conversation_goes_on_from_message_to_message():

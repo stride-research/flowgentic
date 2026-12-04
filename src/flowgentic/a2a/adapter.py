@@ -121,7 +121,8 @@ def _question(interrupts: tuple) -> str:
 	if not values:
 		return "the agent needs input"
 	return " | ".join(
-		v if isinstance(v, str) else json.dumps(v, default=str) for v in values
+		v if isinstance(v, str) else json.dumps(v, default=str, ensure_ascii=False)
+		for v in values
 	)
 
 
