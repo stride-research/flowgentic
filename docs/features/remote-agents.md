@@ -126,10 +126,12 @@ Out of a campaign, a failed agent's state is deleted too.
 
 ## Restarts
 
-A turn whose session ended (`TurnResult.session_ended`, or an agent the
-backend reports DEAD) makes the runner stop the agent, start it again from its
-conversation, and send the turn again, up to `max_restarts` times in a run
-(3). The conversation is the spec's `initial_messages`, then each turn's
+A turn that failed as its session ended (`TurnResult.session_ended`, or an
+agent the backend reports DEAD) makes the runner stop the agent, start it
+again from its conversation, and send the turn again, up to `max_restarts`
+times in a run (3). A turn that ended DONE and ended its session is kept: the
+agent starts again before its next turn, if `then` gives one, and that counts
+as a restart too. The conversation is the spec's `initial_messages`, then each turn's
 input and `new_messages`. `rebuild(history)`, given, returns the conversation
 to start from instead, as a summary of it.
 
@@ -144,8 +146,8 @@ Each turn's usage (`task["usage"]`, as RHAPSODY's `USAGE_KEYS`) goes in its
 record and in `stats()`'s sums. Its `model_calls` are added to the host's
 count of the agent's model requests (`AgentResult.model_calls`), after the
 turn. A campaign's bound on them (`max_model_calls`) is checked before each
-turn, so one turn can go past it. A turn with no usage, or a partial one, is
-counted in `usage_partial`.
+turn, so one turn can go past it. A turn the engine ran with no usage, or a
+partial one, is counted in `usage_partial`.
 
 ## Cancel, leave and close
 

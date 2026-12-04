@@ -39,10 +39,13 @@ its id, its conversation, and its place in a campaign.
   host's count of the agent's model requests, after the turn. A campaign's
   bound on them (``max_model_calls``) is checked before each turn, so one
   turn can go past it.
-- **Restarts.** A turn whose session ended (``TurnResult.session_ended``, or
-  an agent the backend reports DEAD) makes the runner start the agent again
-  from its conversation, ``AgentSpec.initial_messages``, and send the turn
-  again, up to ``max_restarts`` times in a run. An engine that cannot start
+- **Restarts.** A turn that failed as its session ended
+  (``TurnResult.session_ended``, or an agent the backend reports DEAD) makes
+  the runner start the agent again from its conversation,
+  ``AgentSpec.initial_messages``, and send the turn again, up to
+  ``max_restarts`` times in a run. A turn that ended DONE and ended its
+  session is kept, and the agent starts again before its next turn, if
+  ``then`` gives one. An engine that cannot start
   from a history refuses it (the contract's D5), as Dragon's does until its
   ``AgentSpec`` takes one: the agent then fails with ``SessionEnded``. In a
   campaign, an agent whose state the runner holds resumes in a later process
@@ -189,8 +192,9 @@ class TurnEvent:
 	``TurnRecord``, for a DONE turn. ``usage`` is ``task["usage"]``.
 	``exception`` is the task's exception, for a FAILED turn. ``elapsed_s``
 	are the seconds from the send to its end, as the runner saw them.
-	``resend``: 0 for the turn's first send through the session, k for its
-	k-th send again.
+	``session_ended``: the agent's session ended with the send, whether it
+	ended DONE or FAILED. ``resend``: 0 for the turn's first send through the
+	session, k for its k-th send again.
 	"""
 
 	agent_id: str
@@ -294,6 +298,7 @@ class _Run:
 	restarts: int = 0  # over every process, as the state keeps them
 	restarted: int = 0  # in this run
 	stored: bool = False  # the store may hold its state
+	ended: bool = False  # its last turn, DONE, ended its session
 
 	def state(self) -> dict:
 		return {
@@ -685,6 +690,10 @@ class RemoteRunner:
 		self._check_turns(run)
 		n = len(run.turns)
 		key = f"{run.token}/{n}"
+		if run.ended:
+			# Its last turn ended DONE and ended its session: start it again
+			# before this turn's first send.
+			await self._start_again(run, key)
 		while True:
 			_agents.check_bound()
 			resend = self._sends.get(key, 0)
@@ -705,7 +714,22 @@ class RemoteRunner:
 				await self._save(run)
 				self._sends.pop(key, None)  # saved: no run sends it again
 				self.turns_done += 1
-				self._event(run, end, n, key, uid, resend, elapsed, record=record)
+				# A turn may end DONE and end the agent's session with it: the
+				# next turn, if ``then`` gives one, starts the agent again first.
+				run.ended = bool(getattr(result, "session_ended", False))
+				if run.ended:
+					self.sessions_ended += 1
+				self._event(
+					run,
+					end,
+					n,
+					key,
+					uid,
+					resend,
+					elapsed,
+					record=record,
+					ended=run.ended,
+				)
 				return record
 			self.turns_failed += 1
 			ended = self._session_ended(agent_id, result)
@@ -713,35 +737,54 @@ class RemoteRunner:
 			if not ended:
 				raise _turn_failed(TurnFailed, agent_id, key, uid, end)
 			self.sessions_ended += 1
-			if run.restarted >= self.max_restarts:
-				raise _turn_failed(
-					SessionEnded,
-					agent_id,
-					key,
-					uid,
-					end,
-					f"; no restarts left (max_restarts={self.max_restarts})",
-				)
-			# Its session has ended: the stop closes what the backend keeps of it,
-			# so that its id may start again, and keeps starts and stops paired.
-			stop = self._stop(agent_id, 0.0)
-			if stop is not None:
-				await asyncio.wait({stop})
-			try:
-				await self._start_agent(run)
-			except AgentNotStarted as exc:
-				raise SessionEnded(
-					f"agent {agent_id!r}'s session ended in turn {key} and it could "
-					f"not start again from its conversation: {exc.cause!r}",
-					agent_id=agent_id,
-					key=key,
-					uid=uid,
-					result=result,
-					cause=exc.cause,
-				) from exc
-			run.restarted += 1
-			run.restarts += 1
-			self.restarts += 1
+			await self._start_again(run, key, uid, end)
+
+	async def _start_again(
+		self,
+		run: _Run,
+		key: str,
+		uid: str | None = None,
+		end: _rhapsody.TurnEnd | None = None,
+	) -> None:
+		"""Start the agent again from its conversation, as its session ended:
+		in the turn ``key``, whose send ``uid`` ended as ``end``, or, with no
+		``end``, with its last turn, which ended DONE."""
+		agent_id = run.agent.id
+		where = (
+			f"in turn {key}"
+			if end is not None
+			else f"with its last turn, before turn {key}"
+		)
+		if run.restarted >= self.max_restarts:
+			more = f"; no restarts left (max_restarts={self.max_restarts})"
+			if end is not None:
+				raise _turn_failed(SessionEnded, agent_id, key, uid, end, more)
+			raise SessionEnded(
+				f"agent {agent_id!r}'s session ended {where}{more}",
+				agent_id=agent_id,
+				key=key,
+			)
+		# Its session has ended: the stop closes what the backend keeps of it,
+		# so that its id may start again, and keeps starts and stops paired.
+		stop = self._stop(agent_id, 0.0)
+		if stop is not None:
+			await asyncio.wait({stop})
+		try:
+			await self._start_agent(run)
+		except AgentNotStarted as exc:
+			raise SessionEnded(
+				f"agent {agent_id!r}'s session ended {where} and it could not start "
+				f"again from its conversation: {exc.cause!r}",
+				agent_id=agent_id,
+				key=key,
+				uid=uid,
+				result=None if end is None else end.result,
+				cause=exc.cause,
+			) from exc
+		run.ended = False
+		run.restarted += 1
+		run.restarts += 1
+		self.restarts += 1
 
 	def _check_turns(self, run: _Run) -> None:
 		n = len(run.turns)
@@ -782,19 +825,23 @@ class RemoteRunner:
 			finally:
 				self._in_turn.pop(agent_id, None)
 			usage = end.usage if isinstance(end.usage, Mapping) else None
-			self._count(usage)
+			ran = end.result is not None  # the engine ran the turn
+			self._count(usage, ran)
 			if usage is not None:
 				_usage_attributes(span, usage)
-			span.set_attribute(_telemetry.TURN_USAGE_PARTIAL, _partial(usage))
+			if ran:
+				span.set_attribute(_telemetry.TURN_USAGE_PARTIAL, _partial(usage))
 			if end.state != "DONE" or _suspended(end.result):
 				error = end.exception or RuntimeError("the turn suspended")
 				span.set_attribute(_telemetry.ERROR_TYPE, type(error).__qualname__)
 				span.set_status(Status(StatusCode.ERROR, f"{error}"[:200]))
 		return end, time.monotonic() - t
 
-	def _count(self, usage: Mapping[str, Any] | None) -> None:
+	def _count(self, usage: Mapping[str, Any] | None, ran: bool) -> None:
+		"""Sum the usage of a send; one the engine ran with no usage, or a
+		partial one, counts in ``usage_partial``."""
 		if usage is None:
-			self.usage_partial += 1
+			self.usage_partial += ran
 			return
 		for name in _SUMMED:
 			value = usage.get(name)
@@ -968,7 +1015,8 @@ class RemoteRunner:
 		"""What the runner did: agents started, not started, stopped and not
 		stopped (``unstopped``, by id, with why), turns sent, done and failed,
 		sessions that ended, restarts and sends again, the turns' usage summed,
-		turns whose usage was partial or missing, and the store's calls."""
+		turns the engine ran whose usage was partial or missing, and the
+		store's calls."""
 		return {
 			"agents_started": self.agents_started,
 			"start_failures": self.start_failures,

@@ -40,7 +40,8 @@ class Engine(echo_agent.EchoAgentBackend):
     - ``end[prompt] = k``: the next k turns with that prompt end their agent's
       session: the agent is DEAD, and the turn FAILED with ``session_ended``.
       ``quiet_end[prompt] = k`` does the same without ``session_ended``: only
-      the agent's state says so.
+      the agent's state says so. ``end_done[prompt] = k``: the turn ends DONE,
+      and ends the agent's session with it.
     - ``fail[prompt] = k``: the next k turns with that prompt fail, and the
       agent goes on.
     - ``no_usage``: prompts whose turn reports no usage; ``partial``: prompts
@@ -58,6 +59,7 @@ class Engine(echo_agent.EchoAgentBackend):
         self.history = history
         self.prompt_in_new = prompt_in_new
         self.quiet_end: dict[str, int] = {}
+        self.end_done: dict[str, int] = {}
         self.partial: set[str] = set()
         self.start_gate: asyncio.Event | None = None
         self.specs: list[AgentSpec] = []
@@ -135,6 +137,11 @@ class Engine(echo_agent.EchoAgentBackend):
                 task["usage"] = None
             if state == "DONE" and task.get("prompt") in self.partial:
                 task["usage"] = {**task["usage"], "partial": True}
+            prompt = task.get("prompt")
+            if state == "DONE" and self.end_done.get(prompt, 0) > 0:
+                self.end_done[prompt] -= 1
+                task["return_value"].session_ended = True
+                self._agents[task["agent_id"]].state = AgentState.DEAD
             if state == "DONE" and not self.prompt_in_new:
                 result = task["return_value"]
                 result.new_messages = result.new_messages[1:]

@@ -326,6 +326,48 @@ async def test_an_agent_whose_session_ends_starts_again_from_its_conversation(en
     assert (stats["agents_started"], stats["agents_stopped"], stats["turns_sent"]) == (2, 2, 4)
 
 
+async def test_a_turn_that_ends_done_and_ends_its_session_is_kept_and_the_agent_starts_again(engine, session):
+    events = []
+    engine.end_done["turn 1"] = 1
+    runner = RemoteRunner(session, spec_for(), then=turns_until(3), on_turn=events.append)
+    report, outputs = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"done": 1}
+    output = outputs["a"][1]
+    assert [t.input for t in output.turns] == ["go", "turn 1", "turn 2"]
+    assert [(e.n, e.state, e.session_ended, e.resend) for e in events] == [
+        (0, "DONE", False, 0),
+        (1, "DONE", True, 0),
+        (2, "DONE", False, 0),
+    ]
+    # Started again before turn 2, from the conversation with turn 1 in it:
+    # no send went to the ended agent.
+    assert engine.specs[1].initial_messages == output.messages[:4]
+    stats = runner.stats()
+    assert (stats["turns_sent"], stats["turns_failed"], stats["resends"]) == (3, 0, 0)
+    assert (stats["sessions_ended"], stats["restarts"], stats["agents_started"]) == (1, 1, 2)
+    assert stats["agents_stopped"] == 2
+
+
+async def test_a_turn_that_ends_done_and_ends_its_session_needs_no_restart_if_it_is_the_last(engine, session):
+    engine.end_done["go"] = 1
+    runner = RemoteRunner(session, spec_for(), max_restarts=0)
+    report, outputs = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"done": 1} and outputs["a"][1].answer == "a re: go"
+    stats = runner.stats()
+    assert (stats["sessions_ended"], stats["restarts"], stats["agents_started"]) == (1, 0, 1)
+
+
+async def test_with_no_restarts_left_a_session_ended_by_a_done_turn_ends_the_agent(engine, session):
+    engine.end_done["go"] = 1
+    runner = RemoteRunner(session, spec_for(), then=turns_until(2), max_restarts=0)
+    report, _ = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"failed": 1}
+    error = report.agents[0].error
+    assert error.startswith("SessionEnded: agent 'a''s session ended with its last turn, before turn ")
+    assert error.endswith("; no restarts left (max_restarts=0)")
+    assert runner.stats()["turns_sent"] == 1  # nothing sent to the ended agent
+
+
 async def test_restarts_are_bounded(engine, session):
     engine.end["go"] = 3
     runner = RemoteRunner(session, spec_for(), max_restarts=2)
@@ -419,6 +461,7 @@ async def test_a_closed_session_ends_the_turn_and_the_agent(engine, session):
     assert report.agents[0].error == "TaskCancelled: the RHAPSODY session is closed"
     stats = runner.stats()
     assert (stats["turns_done"], stats["turns_failed"], stats["restarts"]) == (1, 1, 0)
+    assert stats["usage_partial"] == 0  # the engine never ran the second send
 
 
 async def test_a_new_run_of_an_id_waits_for_its_earlier_stop(engine, session):
