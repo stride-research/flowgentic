@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use Flowgentic in your work, please cite it as below."
 type: software
 title: Flowgentic
-version: 0.7.1
-date-released: 2026-11-30
+version: 0.7.2
+date-released: 2026-12-04
 abstract: >-
   Flowgentic runs LLM agents on HPC resources with the RADICAL stack: as
   AsyncFlow workflow tasks, and as agents at scale whose tools run as
