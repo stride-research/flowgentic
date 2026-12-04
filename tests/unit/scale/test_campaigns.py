@@ -23,6 +23,7 @@ import pytest
 from pydantic import BaseModel
 from _basics import (
     FAST,
+    LONG,
     RUNS,
     ScriptedTransport,
     broken,
@@ -798,10 +799,10 @@ async def test_the_agents_of_a_run_can_leave(tmp_path):
     tool = task_tool(long_sim, suspend=True)
     store = FileStore(tmp_path, fsync=False)
     first = await allocation(
-        store, transport(("long_sim", {"x": 1.0})), [tool], max_live_agents=2
+        store, transport(("long_sim", {"x": 1.0})), [tool], max_live_agents=2, collector=None
     )
     run = asyncio.ensure_future(first.host.run(inputs(3)))
-    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2, LONG)
     with pytest.raises(RuntimeError, match="fixed set"):
         await first.host.stop()  # only a leave
     report = await first.host.stop(leave=True)
@@ -1058,9 +1059,11 @@ async def test_a_run_cancelled_from_outside_makes_a_campaigns_agents_leave(tmp_p
     """A signal handler that cancels the main task cancels ``run``: in a
     campaign, its agents keep their state and their last suspension."""
     SLOW["on"] = True
-    first = await allocation(FileStore(tmp_path, fsync=False), transport(("long_sim", {"x": 1.0})), [task_tool(long_sim, suspend=True)])
+    first = await allocation(
+        FileStore(tmp_path, fsync=False), transport(("long_sim", {"x": 1.0})), [task_tool(long_sim, suspend=True)], collector=None
+    )
     run = asyncio.ensure_future(first.host.run(inputs(2)))
-    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2)
+    await until(lambda: first.host.states.counts()[AgentState.TOOL_WAIT] == 2, LONG)
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run

@@ -12,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from _basics import LONG
 from _support import RUNS, Scripted, broken, calls_then_answer, count, react_graph, simulate, thread_session
 from langchain_core.messages import HumanMessage
 
@@ -446,11 +447,11 @@ async def test_the_tasks_of_a_host_run_inside_a_block_are_cancelled_with_the_blo
     )
 
     async def population():
-        return await AgentHost(GraphRunner(graph), stagger=FAST).run(inputs(3))
+        return await AgentHost(GraphRunner(graph), stagger=FAST, collector=None).run(inputs(3))
 
     try:
         block = _asyncflow.block(flow, population)()
-        await until(lambda: len(tasks_running(flow)) == 3)
+        await until(lambda: len(tasks_running(flow)) == 3, LONG)
         tasks = [flow.components[uid]["future"] for uid in tasks_running(flow)]
         block.cancel()
         await until(lambda: all(task.done() for task in tasks))
