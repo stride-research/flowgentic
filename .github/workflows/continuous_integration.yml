@@ -52,6 +52,7 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     strategy:
       matrix:
@@ -107,6 +108,7 @@ jobs:
   # tests and the example run; LangChain's and LangGraph's skip.
   tests_without_langgraph:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     steps:
       - name: Fetch code
@@ -237,6 +239,7 @@ jobs:
   # floors in pyproject.toml stay true. The changed lock is not kept.
   tests_lowest:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     steps:
       - name: Fetch code

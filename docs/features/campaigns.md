@@ -66,8 +66,10 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. An agent that left in the middle of a step goes
 on from the last step it finished. A thread whose run finished, or stopped
 on another interrupt, ends its agent as it did, without running: the
-process before ended it, but its record lost the end. One whose run failed
-runs its failed step again.
+process before ended it, but its record lost the end. But one stopped on
+questions (`interrupt()` in a tool or a node) that `answer` commands have
+decided goes on from that thread, its questions answered (see the commands
+below). One whose run failed runs its failed step again.
 
 LangGraph gives a task's resume values to its interrupts by their order. A
 `ToolNode` runs all of a reply's calls as one task: when one call suspends
@@ -231,9 +233,14 @@ after its last write are made again, and count again: they are real
 requests. `AgentResult.model_calls` carries the same count.
 
 `await campaign.open(limits={...})` before the host starts keeps the
-campaign's limits in its meta, such as a bound on each agent's model calls
-over all its runs, for what steers the campaign to check against the record.
-An `open` without `limits` keeps those the meta holds.
+campaign's limits in its meta. An `open` without `limits` keeps those the
+meta holds. With `max_model_calls`, the host stops an agent at its next model
+request once it has made that many over all its runs: the run fails with
+`ModelCallLimitExceeded`, before it waits for a fleet's admission, and not
+counted as the fleet's error. Its record counts the calls made, and nothing
+reopens it until the bound is raised. The limits are ceilings: a `limits`
+command (below) sets a value within one, kept in the meta's `settings`, and
+`campaign.limit(name)` gives the value in force.
 
 In a campaign an id names one agent, in every process: an agent submitted
 again after it ended, in the same process or a later one, gets its recorded
@@ -247,9 +254,14 @@ disk. A put writes a file of its own, flushes it, and renames it over the
 key's file, so a process killed during a put leaves the old value. Values are
 pickled: use a directory only you can write.
 
-A campaign's keys start with `campaign/<name>/`: `meta` (its uid, epoch, owner and limits),
-`agents/<id>` (one record per agent), `tasks/<task key>` (each ended task's
-outcome) and `state/`, where the runner keeps its agents' state.
+A campaign's keys start with `campaign/<name>/`: `meta` (its uid, epoch,
+owner, limits and settings), `agents/<id>` (one record per agent),
+`tasks/<task key>` (each ended task's outcome), `state/`, where the runner
+keeps its agents' state, and, for its holder (below), `events/<key>` (the
+commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
+messages not read for good yet) and `applied` (the command being closed);
+then `epochs/<number>` (one per process that opened it), `lease` (the
+holder's, below) and `watch` (the watcher's last job).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -305,14 +317,305 @@ running. The agents leave. Only an explicit cancel ends them:
 `cancelled`, and the campaign records them as ended, those still waiting for
 a slot too.
 
+## Commands, the log and the holder
+
+A campaign takes commands from any process that reaches its store, such as a
+front door that a harness drives, while its agents run elsewhere. The
+process that runs the agents holds the campaign with a `Holder`, which applies
+the commands, keeps the log and gives the agents their messages:
+
+```python
+from flowgentic.campaign import Campaign, Holder
+
+campaign = Campaign(FileStore("/project/campaigns"), "screen")
+host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campaign)
+async with Holder(campaign, host) as holder:  # leaves its agents at the end
+    await holder.resume_agents()  # those that have not ended
+    await holder.idle()  # until none is live, or each waits for a human
+```
+
+Elsewhere, `await Campaign(store, "screen").send(kind, actor=..., ...)` sends
+a command and returns its key. `actor` names who sends it, as the log will.
+The holder looks for commands every `every` seconds (2 by default), with one
+listing, or at once with `await holder.poll()`. It applies each command once,
+in the order sent, and logs its outcome under the command's key:
+
+| Command | Arguments | Outcome |
+|---|---|---|
+| `add` | `agents`: a list of `{"id", "input"}`, at most 1,000 | `agents_added`: the ids queued, and those the campaign knew. Within the `max_agents` ceiling, if one is set. The host gets the new agents. |
+| `message` | `agent`, `text` (at most 100,000 characters) | `message`: when it is delivered. A live or suspended agent reads it before its next model call, as a user message, through its `LoopRunner`'s inbox. One that finished goes on from its history with it; one that failed or was cancelled starts again from its input, or from its last decision. One interrupted reads it once its escalations are decided: at once if they are, as when they were answered at its bound, and from its input if its record kept none. A holder with no host keeps it for the next host. |
+| `answer` | `agent`, `call_id` (the tool call's id, or a graph's interrupt id), `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on. An agent loop's goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. A graph's resumes the thread its checkpointer kept: each question's `interrupt()` returns `{"decision": "approved" or "denied", "note": ...}`. |
+| `limits` | each limit's new value | `limits_changed`: the values, and those before. Any limit with a ceiling, from 1 up to it, such as `max_model_calls`, `max_agents` and `max_live_agents`. A `max_live_agents` ceiling in the meta replaces the host's cap, raising it too; with none, the host's cap when the holder starts is the ceiling. |
+| `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
+| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold, and an interrupted one whose escalations are all decided goes on from them, as after an `answer` (`reopened`). With no host, `woken` is empty and `waiting` names the agents that have not ended, for the next host: the watcher submits a job, even after jobs that were lost. |
+
+A command the holder cannot apply is logged as `refused`, with its kind and
+why. An agent that has made its `max_model_calls` cannot go on: a message or
+an answer leaves it as it is. A message, an answer or a wake that reopens an
+agent sets its record's `restart`: the host starts it from what it goes on
+from, and deletes its runner's saved state, if any (the runner's `discard`),
+rather than resume it. A cancelled agent's tasks are not run again.
+
+An escalation is a tool call that raised `Interrupt`, in an agent loop, or
+a graph's question: an interrupt raised by LangGraph's `interrupt()`, in a
+tool or a node, but not one a Flowgentic task tool raises to wait on its
+task. Its id is `<agent>:<model calls>:<call id>` (`escalation_id`), with the
+tool call's id or the interrupt's own, the same in every process. The log
+has an `escalation` entry for each, with its call id, its tool (empty for a
+graph's) and its request, and `AgentRecord.escalations()` lists those of an
+interrupted agent. Several asked at once wait until each is decided, in
+this process or a later one: the calls of one reply, when each runs as a
+task of its own (one `Send` per call, as `route_tool_calls` does), or
+parallel nodes. LangGraph's `ToolNode` runs a reply's calls in one task,
+so its questions stop the agent one at a time, each answered before the
+next is asked, and LangGraph gives the task's answers to its
+`interrupt()` calls in the order they come. `ToolNode` runs sync tools in
+threads, at once, so that order can change from one run to the next, and
+one tool's question can take another's answer: give tools that ask a task
+each (`route_tool_calls`). A tool that asks again once answered (a second
+`interrupt()`) stops the agent again, on an escalation with an id of its
+own; LangGraph gives each `interrupt()` of a task its own id from 1.2.20,
+which the `langgraph` extra requires. Other runners' interrupts are logged as
+`escalation` entries with no id: no command answers them.
+`AgentRecord.decisions` holds an agent's answers until it goes on; its next
+suspension or end writes a record without them, and the log keeps them all.
+
+An answered graph's agent resumes its kept thread with
+`Command(resume=...)`: its record is reopened `queued` with `answers`, the
+value each interrupt resumes with, by id, not `restart`. Its tasks that the
+same step started are found in the campaign, as on any resume. A
+checkpointer that lost the thread fails the agent, rather than start it
+again without its answers.
+
+**The log.** `await campaign.log(after, limit)` reads the entries after number
+`after`, oldest first, without listing: each a `LogEntry` with its number,
+time, epoch, kind, actor, agent and detail. Only the holder writes it,
+numbered from 1, a few entries at a time (the campaign's threads): reading
+stops at the first missing number, and a later read goes on from there.
+Besides the commands' outcomes, it notes `campaign_opened` and
+`campaign_left` (or `campaign_stopped`), and, for each agent,
+`agent_started`, `agent_resumed`, `message_read`, `agent_ended` (its outcome
+and model calls), `escalation`, `agent_reopened` and `agent_held` (one its
+host's queue had no room for yet). An entry whose put fails three times is
+lost, with a warning, and written as `lost` before the next entry, once the
+store takes it; the next holder writes as `lost` the numbers a killed one
+left empty. Each entry is a key of its own, and the log keeps them all: a
+holder lists them when it starts.
+
+**Once.** The holder writes a command's effect, then a marker that holds its
+outcome, then the log entry, then deletes the command. A holder killed in
+between leaves the command for the next, which logs the outcome if the log
+lacks it, or applies the command again, which changes nothing twice; its
+outcome may say it differently, as `already` for a cancel. The agents it added
+or reopened wait for `resume_agents()` or a `wake`. A command whose store
+calls fail is tried again at the next look, and refused at the third, its
+message, if any, taken out of the inbox; one whose outcome is logged and
+whose delete failed is only deleted.
+
+**Messages.** A message stays in the store until the agent's next suspension
+or end is recorded after it read it: a run that fails, is cancelled or leaves
+reads it again in its next run. An agent that finishes before it reads its
+messages, though its run read its inbox, goes on with them. A failed or
+cancelled one keeps them for the run the next `message` starts.
+
+So a message reaches an agent at least once, but joins its history once.
+A process killed after the agent's state, which holds a message, was saved,
+and before the record was, leaves the message in the store; so does one
+killed after its end was recorded, before the message's delete. The holder
+gives each message as an `InboxMessage` keyed by its command, and the agent
+loop takes each key once: the keys its history holds go with it, in its
+saved state, its `LoopOutput.read`, each `Interruption.read`, and the input
+it goes on from. A holder that starts takes out of the inbox the messages an
+agent's record says its history holds; a resumed agent leaves out those its
+state holds. The log may then note `message_read` for a message twice, once
+in each process.
+
+`stop(leave=True)`, the default and what `async with` does, makes the host's
+agents leave; `stop(leave=False)` lets them end first, and waits for the log.
+A holder takes a host whose `LoopRunner` has no inbox of its own, started
+with `start()` or not running: not one running `run` or `run_indexed`.
+Another runner's agents are sent no messages: a `message` to one is refused.
+A holder with a host keeps in the meta whether its runner reads messages,
+and its cap on live agents. A holder with no host keeps messages for the
+next host, but refuses them when the last host's runner read none, and
+takes the last host's cap as the ceiling of `max_live_agents`, if the
+campaign's author set none.
+
+## Holding a campaign, one process at a time
+
+Each `open` claims the campaign's next epoch, once: the store creates
+`epochs/<number>` only if it is absent, so two processes that open at once
+get two epochs. A holder also keeps a lease, `{epoch, owner, expires, ttl}`,
+renewed every third of its `ttl` (`Holder(..., ttl=60.0)`, `open(ttl=...)`).
+While a process's lease is live, `open` refuses another with `CampaignHeld`,
+which says who holds it and for how long. `stop()` ends the lease, so the
+next job opens the campaign at once; a process killed leaves its lease to
+lapse, `ttl` seconds at most. To take over a campaign whose holder hangs, or
+runs in a job that will not end:
+
+```python
+await Holder(campaign, host).start(take_over=True)
+```
+
+The process taken over is stale: a newer epoch holds the campaign. It writes
+nothing more: its writes raise `StaleEpoch`, and it notes nothing in the
+log. Its holder stops, and its agents leave as they are, for the new holder
+to resume. When it finds out depends on the store:
+
+- `MemoryStore` and the service store (below) fence writes. Each write of
+  the stale process is refused at once, its check and its write made as one,
+  so nothing it writes lands after the newer epoch's claim.
+- `FileStore` does not. The stale process finds out when it next renews its
+  lease, within a third of its `ttl`, and refuses its own writes from then
+  on. Until then its writes land: take over a hung process, or one whose
+  writes can wait, not one at work.
+
+Two processes that open at once, neither told to take over, both claim an
+epoch, and the later claim wins: as with `take_over`, the older is stale. It
+mostly finds out before it writes anything: `open`, `hold` or
+`Holder.start()` raises `CampaignHeld`. If the newer claim lands only after
+the older took its lease, the older finds out at its next write (a store
+that fences) or renewal (a `FileStore`), and its holder stops.
+
+A process that renews no lease for its `ttl`, its store failing, is stale
+too: another may have opened the campaign meanwhile. One that opens its
+campaign again while it holds it keeps its lease, for its new epoch. A stale
+process still sends commands (`send`): a command is input for whichever
+process holds the campaign, not a write of its own epoch.
+
+Expiry is by each machine's clock: hosts that share a campaign keep their
+clocks in step. A host with no holder opens its campaign with no lease, as
+before, and `open` still refuses while a holder's lease is live.
+
+### A store on a service
+
+`FileStore` needs a filesystem every job sees. Where jobs run on machines that
+share none, or a campaign needs writes fenced, one process serves a
+`FileStore` and the jobs reach it:
+
+```bash
+python -m flowgentic.store.service --root ~/campaigns --listen 127.0.0.1:7461
+```
+
+It prints its address, and writes a token to `<root>/.token` (mode 0600)
+unless given `--token-file`. `--listen` takes `host:port`, or the path of a
+socket file. A job opens the store with the token:
+
+```python
+from flowgentic.store.service import ServiceStore
+
+store = ServiceStore("127.0.0.1:7461", token_file="~/campaigns/.token")
+campaign = Campaign(store, "screen")
+```
+
+`ServiceStore` is a `KeyValueStore`: it lists keys and creates a key only if
+absent, as `FileStore` does, and fences a campaign's writes. Each thread
+keeps one connection; a call whose connection broke is made once more on a
+new one. Values travel pickled, and the service stores them as they are,
+never unpickling them; only clients with the token connect. Nothing is
+encrypted: the service listens on a loopback address or a socket file, and
+other machines reach it through an SSH tunnel, such as
+`ssh -L 7461:127.0.0.1:7461 <the service's machine>`. It refuses any other
+address unless given `--allow-network` (`allow_network=True`), for a network
+you trust, and then logs a warning: whoever reads the token on the network
+can put values that every job unpickles. The token comes only from its
+file, and the service and `ServiceStore` warn of a file others can read.
+The service fences only the writes it serves: a `FileStore` on the same
+directory may take turns with it, not write at the same time.
+
+A client has 10 s to send the token, in a frame of 4 KiB at most, and the
+service keeps 1,024 connections at most; it asks TCP to find out the
+connections of jobs that died. A socket file is the user's alone (mode
+0600), and the service removes it when it stops; it never replaces a file
+that is not a socket. Stopping the service closes its clients' connections:
+a client's next call connects again. `ServiceStore.close()` closes every
+connection of the client, and a process forked from one that used it makes
+its own. A value too large for a frame, about 750 MiB, is a `ValueError`.
+
+## The watcher: resume jobs
+
+Between jobs nothing runs a campaign. The watcher submits the next job when
+its agents need one: when commands wait, or agents have not ended, and no
+process holds the campaign and no job of it is queued. Run one per
+campaign, where it may stay, such as on a login node, or once a minute with
+`--once` from `scrontab` or cron. The job's batch script comes last, but for
+sbatch's options, which follow it:
+
+```bash
+python -m flowgentic.campaign.watch --root ~/campaigns --campaign screen \
+    job.sbatch --partition=PARTITION --time=02:00:00
+```
+
+`--service ADDR --token-file FILE` watches a campaign on the store service
+instead. At each look the watcher reads the lease and its own record, then
+runs one `squeue`. If none stops it, it holds the campaign for a moment,
+with a `Holder` that has no host, which applies the commands waiting to the
+records, keeps messages for the next host, and reopens agents a message or
+an answer calls for. Holding, it reads its record again: a job another
+watcher submitted meanwhile ends the look. Then it logs `resume_job`, with
+the job's name and the agents that have not ended, notes in its record
+that it submits a job (a second watcher's look then finds the job on its
+way), releases the campaign, and submits the job with `sbatch`, named
+`flowgentic-<campaign>-e<epoch>` after the epoch it expects the job to take:
+another process may take that epoch first. It submits nothing if a process
+took the campaign over meanwhile.
+
+The job inherits the watcher's environment, with `FLOWGENTIC_CAMPAIGN`,
+`FLOWGENTIC_EPOCH` and `FLOWGENTIC_JOB_DIR`, the batch script's directory,
+added, and without the Slurm variables of a job the watcher runs in, as
+under `scrontab`. sbatch's options may not set the job's name, its
+environment or its cluster: the watcher sets the first two, and its
+`squeue` sees one cluster. The watcher runs `squeue` without the user's
+`SQUEUE_*` variables, and takes no campaign whose name has a comma, a `|` or
+a control character.
+
+The job is the author's: a program that holds the campaign with its host,
+resumes the agents, and leaves when they are idle or its time is nearly up,
+as `examples/campaign-watch/job.py` does. Its `job.sbatch` asks Slurm for a
+TERM a minute before the time limit (`#SBATCH --signal=B:TERM@60`), and
+`exec`s Python, which gets it:
+
+```python
+campaign = Campaign(FileStore("/project/campaigns"), os.environ["FLOWGENTIC_CAMPAIGN"])
+host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campaign)
+async with Holder(campaign, host) as holder:  # leaves at the end
+    await holder.resume_agents()
+    idle = asyncio.ensure_future(holder.idle())
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, idle.cancel)
+    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        await asyncio.wait_for(idle, timeout=3_000)  # before the job's limit
+```
+
+With no process holding the campaign, nothing runs its agents' tasks: the
+job runs again those whose outcomes are not kept. A job killed before it
+leaves holds its lease until it lapses (`ttl`, 60 seconds by default); the
+watcher then submits the next.
+
+A job is lost when no agent's record was written under its epoch, or a
+later one: its script failed, or it was killed each time before any agent
+suspended, ended or left. The next look logs it as `resume_job_lost`. After
+three in a row (`--max-failures`) the watcher logs `resume_jobs_stopped`,
+with the failures, and submits no more until a `wake` command comes; an
+agent's record written meanwhile, by a job `squeue` could not see, ends that
+too. A job pending for a reason that may never let it run, such as a hold,
+is warned about at each look.
+
+What a look costs: a read of the lease and of the watcher's record, and an
+`squeue`, while a process holds the campaign or its job waits. With no job
+queued, a listing of the commands and of the agents, and a read of the
+meta; the agents' records are read only when they may have changed since a
+look found them all ended, or to check a job's progress. A look that
+submits a job also takes an epoch, reads the watcher's record again, and
+logs `campaign_opened`, `resume_job` and `campaign_left`, after the outcomes
+of the commands it applied.
+
 ## Limits
 
-- One host process holds a campaign at a time. Each `open` (the host opens
-  its campaign as it starts) takes the next epoch, and the records carry it,
-  but nothing yet stops an older process still running. A second process
-  resumes the agents the first still runs, runs their pending tasks again, and
-  deletes states the first reads: an agent the first finished can end `failed`
-  in the second, and the record keeps whichever end lands last.
+- Hosts with no holder keep no lease: nothing stops a second such process
+  while the first runs. It resumes the agents the first still runs, runs
+  their pending tasks again, and deletes states the first reads: an agent the
+  first finished can end `failed` in the second, and the record keeps
+  whichever end lands last. Hold the campaign with a `Holder` to stop it.
 - An agent that never suspended restarts from its input in the next
   allocation, and its model calls are made again: their tasks are found only
   if the model asks for the same tools with the same arguments in the same
@@ -328,10 +631,20 @@ a slot too.
   agent calls' replies yet.
 - A `GraphRunner` whose checkpointer does not outlive the process, as
   LangGraph's `InMemorySaver`, starts its agents again in the next one.
+- On a `FileStore`, a process taken over writes on until it next renews
+  its lease, within a third of its `ttl`: its writes and the new holder's can
+  cross meanwhile. The service store fences them at once.
+- A job that starts right after a holder was killed gets `CampaignHeld`
+  until the dead holder's lease lapses, `ttl` seconds at most: it waits, or
+  takes over.
+- The store service makes every write, of every campaign it serves, one at a
+  time, each with its fence's check; on a `FileStore` that syncs, each is two
+  syncs. Many busy campaigns on one service wait on each other.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
-  its campaign in memory.
+  its campaign in memory, and its events differ from the log's in places.
 - An `interrupted` agent has ended: its record keeps its interruptions, and
   submitting its id again returns the recorded result rather than run it.
+  An `answer` that decides its last escalation reopens it.
 - Each suspension waits for its record's write, and each task's end for its
   outcome's, through the campaign's threads (4 by default), while the agent
   holds its slot. On a parallel filesystem, large fleets may wait on them.

@@ -69,11 +69,11 @@ doing without being passed the agent.
 | `flowgentic.tools` | `task_tool`, `mcp_tool`, `ToolRuntime`, `TaskOrder`: where each tool runs; see [Tool placement](features/tools.md) |
 | `flowgentic.tools.service` | `serve`, `ToolServiceClient`, `ToolService`: one process that calls MCP tools for many agent processes; see [Tool service](features/tool-service.md) |
 | `flowgentic.tools.mcp` | `SupervisedMcpPool`: MCP clients whose failures stay their own |
-| `flowgentic.store` | `KeyValueStore`, `RadexStore`, `MemoryStore`: stores in the allocation's memory; `FileStore`: a store that outlives it; see [Checkpointer](features/checkpointer.md) and [Campaigns](features/campaigns.md) |
+| `flowgentic.store` | `KeyValueStore`, `RadexStore`, `MemoryStore`: stores in the allocation's memory; `FileStore`: a store that outlives it; `ServiceStore`, `StoreService` (`flowgentic.store.service`): a `FileStore` served to the jobs of many machines; see [Checkpointer](features/checkpointer.md) and [Campaigns](features/campaigns.md) |
 | `flowgentic.campaign` | `Campaign`, `AgentRecord`: a durable record of a campaign's agents and tasks, so that they resume in the next allocation; see [Campaigns](features/campaigns.md) |
 | `flowgentic.fleet` | `Fleet`, admission, routing, `Recovery`, `Transport`, `Reply`, `HTTPTransport`, `OpenAITransport`: model calls to replicas; see [Fleet](features/fleet.md) |
 | `flowgentic.langgraph` | `GraphRunner`, `route_tool_calls`, `bind_tools`, `KeyValueSaver`: LangGraph's runner, tool adapter and checkpointer |
-| `flowgentic.loop` | `LoopRunner`, `LoopOutput`, `Interrupt`: Flowgentic's own agent loop, on OpenAI-format messages, with no extra; see [Agent loop](features/agent-loop.md) |
+| `flowgentic.loop` | `LoopRunner`, `LoopOutput`, `Interrupt`, `InboxMessage`: Flowgentic's own agent loop, on OpenAI-format messages, with no extra; see [Agent loop](features/agent-loop.md) |
 | `flowgentic.langchain` | `ChatModelTransport`, `FleetChatModel`, `to_ai_message`, `inline_tool`: LangChain as an adapter to the fleet and the loop; the `langgraph` extra |
 | `flowgentic._agents` | Private: the current agent, its state, and the futures of the tasks it waits on |
 | `flowgentic._rhapsody` | Private: the one module that calls RHAPSODY. It submits task tools' tasks to the caller's session, in the caller's trace context. It never creates a backend |

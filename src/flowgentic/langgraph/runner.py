@@ -38,8 +38,12 @@ ended before the run stopped are not made again: LangGraph saved their
 results with the checkpoint. A run that left its process mid-way, as by
 ``stop(leave=True)``, goes on from the last step it finished. A thread
 whose run finished, or stopped on another interrupt, ends the agent as it
-did, without running: the host's record of the end was lost. One whose run
-failed runs its failed step again. The model calls since the last
+did, without running: the host's record of the end was lost. But one
+stopped on questions (``interrupt()`` in a tool or a node) that a
+campaign's ``answer`` commands have decided goes on: the host resumes it
+with the answers (``AgentRecord.answers``), and each ``interrupt()``
+returns its decision, ``{"decision": "approved" | "denied", "note": ...}``.
+One whose run failed runs its failed step again. The model calls since the last
 checkpoint are made again, and so are the tasks of the steps after it: a
 step made again from an earlier checkpoint gives its tasks new ids. With
 ``durability="exit"``, the default, a run saves its thread only when it
@@ -391,6 +395,26 @@ class GraphRunner:
 		if saver is not None:
 			await saver.adelete_thread(thread)
 
+	async def discard(self, agent_id: str) -> None:
+		"""Delete the agent's thread from the graph's checkpointer, if it keeps
+		one, so that it starts from its input on a new thread: a host with a
+		campaign does so for an agent reopened to start again
+		(``AgentRecord.restart``). A checkpointer that cannot delete threads
+		fails the agent rather than start it on its old thread."""
+		_READ.set(None)
+		saver = self._saver()
+		if saver is None:
+			return
+		try:
+			await saver.adelete_thread(agent_id)
+		except NotImplementedError as exc:
+			raise RuntimeError(
+				f"agent {agent_id!r} starts again from its input, and the "
+				f"checkpointer ({type(saver).__name__}) cannot delete its thread: "
+				"delete the thread, or use a checkpointer that can, as "
+				"KeyValueSaver on the campaign's store"
+			) from exc
+
 	async def saved(self, agent_id: str) -> bool:
 		"""Whether the graph's checkpointer keeps the agent's thread, as from a
 		suspension in an earlier process; for a host with a campaign
@@ -500,7 +524,7 @@ class GraphRunner:
 		config = self._config(agent)
 		kept = self._take_read(agent.id)
 		if kept is not None:
-			return await self._resume_kept(agent, config, kept)
+			return await self._resume_kept(agent, config, kept, done)
 		limit = self._limit(config)
 		count = self._count(agent.id)
 		count[0] += 1
@@ -520,15 +544,22 @@ class GraphRunner:
 		return await self._run(Command(resume=done), agent, config, resumed)
 
 	async def _resume_kept(
-		self, agent: Agent, config: dict, state: StateSnapshot
+		self, agent: Agent, config: dict, state: StateSnapshot, answers: dict
 	) -> Step:
 		"""Run on the thread ``saved`` read, which an earlier run, maybe of
-		another process, left. A run that finished, or stopped on an interrupt
-		not a task tool's, ends the agent as it did, without running."""
+		another process, left. A run that finished ends the agent as it did,
+		without running, and so does one that stopped on interrupts not a task
+		tool's, unless ``answers`` has a value for each, by interrupt id: the
+		run goes on with them (``Command(resume=...)``), as a campaign's
+		``answer`` has it."""
 		self._resumes.pop(agent.id, None)
-		if any(_foreign(i) for i in state.interrupts):
-			return Interrupted(tuple(state.interrupts))
-		if not state.next and not state.interrupts:
+		asking = [i for i in state.interrupts if _foreign(i)]
+		value = None
+		if asking:
+			if any(i.id not in answers for i in asking):
+				return Interrupted(tuple(state.interrupts))
+			value = Command(resume={i.id: answers[i.id] for i in asking})
+		elif not state.next and not state.interrupts:
 			step = Finished(state.values)
 			await self._ended(agent, step)
 			return step
@@ -546,9 +577,9 @@ class GraphRunner:
 		)
 		count = self._count(agent.id)
 		count[0] += 1
-		# No resume value: each interrupt of the thread's tasks takes the value
-		# the thread kept for it, if any, or raises again.
-		return await self._run(None, agent, config, resumed)
+		# No resume value for them: each interrupt of the thread's tasks takes
+		# the value the thread kept for it, if any, or raises again.
+		return await self._run(value, agent, config, resumed)
 
 	def _count(self, agent_id: str) -> list[int]:
 		count = self._resumes.get(agent_id)
