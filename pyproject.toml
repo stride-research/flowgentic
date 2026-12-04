@@ -68,6 +68,10 @@ mcp = [
 agents = [
     "flowgentic[rhapsody,mcp]",
 ]
+# flowgentic.a2a needs a2a-hpc, which is not on PyPI yet. PyPI refuses a
+# package that names a direct reference, so its extra comes once a2a-hpc is
+# there: a2a = ["flowgentic[agents]", "a2a-hpc>=0.1.0.dev0,<0.2"]. Until then,
+# requirements-a2a.txt installs it at the commit Flowgentic is tested with.
 # Stream a process's telemetry to an OpenTelemetry collector over OTLP/HTTP
 # (`flowgentic.otlp`), for a live dashboard such as examples/live-dashboard.
 otlp = [

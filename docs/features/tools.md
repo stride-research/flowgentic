@@ -451,6 +451,10 @@ async with serving:                       # serves calls while the batch runs
     report = await AgentHost(runner).run(agents)
 ```
 
+`InProcessAgents` calls agents of the same process. Across processes and
+nodes, `A2AAgents` makes the same calls over A2A, and `FlowgenticAgents` serves
+them: see [Agents over A2A](a2a.md).
+
 - **Keyed.** A call is keyed as a task call is, and the key is the message's
   id. A resume or a retry finds the call by its key and sends nothing: LangGraph
   runs a suspending tool again when it resumes an agent, and the message goes

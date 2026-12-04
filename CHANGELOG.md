@@ -333,6 +333,21 @@ agent sooner than 0.7.1 did.
   agent's state, so a process killed between the two leaves the end.
 - `Door` refuses a host with a campaign: a door keeps its campaign in memory
   for now.
+- **Agents over A2A** (`flowgentic.a2a`), through a2a-hpc's stable API
+  (`a2a_hpc.api`) alone. `A2AAgents(client)` is the transport of agent tools
+  over a2a-hpc's `AgentClient`: a call's key is the A2A message's id, its
+  conversation the context id, and its caller, hop count and trace go in
+  a2a-hpc's `CallMeta`, its deadline as the seconds it has left. `send`
+  returns once the endpoint has the task; a dropped wait never cancels the
+  callee; a fetch in another process asks the endpoint, and attaches to a
+  task still running. A reply names its conversation only with
+  `conversations=True`, for callees that keep them. `FlowgenticAgents(host)` serves an `AgentHost`'s
+  agents at an a2a-hpc endpoint, moved here from a2a-hpc: each message runs
+  in an `Incoming` made from its call, in a group of the host's slots if it
+  names one, with conversations if given a registry, and is refused as busy
+  when the host is full. a2a-hpc is not on PyPI yet, so there is no `a2a`
+  extra yet: `requirements-a2a.txt` installs it at the commit Flowgentic is
+  tested with, and a CI job runs the package's tests against it.
 
 ### Changed
 

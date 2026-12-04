@@ -1,0 +1,13 @@
+# a2a-hpc, for flowgentic.a2a (Flowgentic agents over A2A), at the commit
+# Flowgentic is tested with.
+#
+# a2a-hpc is not on PyPI yet, and PyPI refuses a package whose metadata names
+# a direct reference such as this one. So Flowgentic declares no `a2a` extra
+# yet, and its wheel never names a2a-hpc: install it beside Flowgentic,
+#   pip install "flowgentic[agents]" -r requirements-a2a.txt
+# The repository needs read access. CI installs it with the repository's
+# deploy key (the tests_a2a job in .github/workflows/continuous_integration.yml).
+#
+# Once a2a-hpc is on PyPI, this file goes, and pyproject.toml gets the extra:
+#   a2a = ["flowgentic[agents]", "a2a-hpc>=0.1.0.dev0,<0.2"]
+a2a-hpc @ git+https://github.com/radical-collaboration/a2a-hpc@36183dc2f63623aa8c16959386336e2599c1c791
