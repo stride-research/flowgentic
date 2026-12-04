@@ -24,7 +24,6 @@ from _basics import (
     ScriptedTransport,
     broken,
     collect,
-    count,
     dict_calls_then_answer,
     inputs,
     reply,
@@ -54,6 +53,47 @@ from flowgentic.tools import ToolRuntime, ToolSetupError, mcp_tool, task_tool
 @pytest.fixture(autouse=True)
 def clear_runs():
     RUNS.clear()
+
+
+# The limit of a wait for what a test holds with its gate: one only a hang
+# reaches, however loaded the machine.
+LONG = 120.0
+
+
+@pytest.fixture
+def gate():
+    """An event that held tasks and store calls wait for, set when the test ends
+    too: a test that fails before it lets them go leaves no thread waiting."""
+    event = threading.Event()
+    yield event
+    event.set()
+
+
+def held(gate: threading.Event):
+    """A task's function that runs until the test sets ``gate``: its agent waits
+    for it, suspended, until then."""
+
+    def held_simulate(x: float) -> dict:
+        """A simulation that runs until the test lets it end."""
+        gate.wait(LONG)
+        return {"y": 2 * x}
+
+    return held_simulate
+
+
+def note_settling(runner) -> list[bool]:
+    """From now on, note each time a run of an agent begins to wait for what an
+    earlier run of its id left on its way to the store, and whether it found
+    any: the list the notes go in."""
+    found = []
+    settled = runner._settled
+
+    async def settling(agent_id):
+        found.append(bool(runner._in_flight.get(agent_id)))
+        await settled(agent_id)
+
+    runner._settled = settling
+    return found
 
 
 class CountingStore(MemoryStore):
@@ -118,12 +158,6 @@ def fragile(x: int) -> str:
 def ask_a_human(question: str) -> str:
     """Ask a human."""
     raise Interrupt({"question": question})
-
-
-def slow_simulate(x: float) -> dict:
-    """A simulation that takes a while."""
-    time.sleep(0.5)
-    return {"y": 2 * x}
 
 
 class FakeService:
@@ -202,18 +236,22 @@ async def test_an_agent_that_never_suspends_never_touches_the_store():
 class SlowStore(CountingStore):
     """A store whose calls for one key (every key if ``slow_key`` is None), or
     only some of them (``slow``), wait in the caller's thread, as a store's
-    calls wait for a manager on a slow node; it notes the threads that call it."""
+    calls wait for a manager on a slow node: ``seconds``, or, given ``gate``,
+    until the test sets it. It notes the threads that call it, and the calls
+    that ended, in order."""
 
     def __init__(
         self,
         slow_key: str | None = "",
         seconds: float = 1.0,
         slow: tuple[str, ...] = ("get", "put", "delete"),
+        gate: threading.Event | None = None,
     ) -> None:
         super().__init__()
-        self.slow_key, self.seconds, self.slow = slow_key, seconds, slow
+        self.slow_key, self.seconds, self.slow, self.gate = slow_key, seconds, slow, gate
         self.threads: set[str] = set()
         self.started: Counter[str] = Counter()
+        self.ended: list[str] = []
 
     def _is_slow(self, what, key):
         return what in self.slow and self.slow_key in (None, key)
@@ -222,7 +260,10 @@ class SlowStore(CountingStore):
         self.threads.add(threading.current_thread().name)
         self.started[what] += 1
         if self._is_slow(what, key):
-            time.sleep(self.seconds)
+            if self.gate is not None:
+                self.gate.wait(LONG)
+            else:
+                time.sleep(self.seconds)
 
     def get(self, key, *default):
         self._wait("get", key)
@@ -231,10 +272,12 @@ class SlowStore(CountingStore):
     def put(self, key, value):
         self._wait("put", key)
         super().put(key, value)
+        self.ended.append("put")
 
     def delete(self, key):
         self._wait("delete", key)
         super().delete(key)
+        self.ended.append("delete")
 
 
 async def test_a_slow_store_holds_only_the_agents_that_wait_for_it():
@@ -419,110 +462,96 @@ async def test_a_delete_still_queued_when_its_agent_is_cancelled_goes_all_the_sa
     runner.close()
 
 
-def sim_long(x: float) -> dict:
-    """A simulation that takes 1.5 s."""
-    time.sleep(1.5)
-    return {"y": 2 * x}
+async def cancel_then_run_again(runner, store, gate, ready):
+    """Run one agent until ``ready()``, with its store call held by ``gate``,
+    and cancel it there; then run the same id again, and let the held call go
+    once the new run waits for it. The new run's report, and whether it found
+    the old run's call on its way when it began.
+
+    The hosts leave the collector alone (``collector=None``): a full collection
+    as a host starts, on a large heap and a loaded machine, can outlast any
+    wait for the first run to reach the store."""
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST, collector=None).run(inputs(1)))
+    await until(ready, LONG)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    # The cancel came while the call was held on its store thread: the runner
+    # tracks it, for the next run of the id to wait for.
+    assert runner._in_flight.get("agent-0")
+    found = note_settling(runner)
+    again = asyncio.create_task(AgentHost(runner, stagger=FAST, collector=None).run(inputs(1)))
+    await until(lambda: found, LONG)  # the new run waits, or went on
+    gate.set()
+    return await again, found[0]
 
 
-def sim_first_short(x: float) -> dict:
-    """A simulation that is short the first time, and takes 1.5 s after."""
-    count("sim_first")
-    time.sleep(0.05 if RUNS["sim_first"] == 1 else 1.5)
-    return {"y": x}
-
-
-def sim_later_long(x: float) -> dict:
-    """A simulation that is short the first two times, and takes 1.5 s after."""
-    count("sim")
-    time.sleep(0.1 if RUNS["sim"] <= 2 else 1.5)
-    return {"y": x}
-
-
-async def test_a_new_run_of_an_agent_id_does_not_lose_its_state_to_the_old_runs_delete():
+async def test_a_new_run_of_an_agent_id_does_not_lose_its_state_to_the_old_runs_delete(gate):
     """The agent ended by itself, and was cancelled while its delete was on a
     store thread. The host frees the id when its task ends: the new run's state,
     saved meanwhile, would go with the old delete, and the new run fail at its
     resume."""
-    RUNS.clear()
     session = await thread_session(workers=4)
-    store = SlowStore("loop/agent-0", seconds=0.5, slow=("delete",))
+    store = SlowStore("loop/agent-0", slow=("delete",), gate=gate)
     runner = LoopRunner(
-        transport(("sim_first_short", {"x": 1.0})), [task_tool(sim_first_short, suspend=True)], runtime=ToolRuntime(session), store=store
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
     )
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
-    await until(lambda: store.started["delete"])  # the agent has answered
-    run.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await run
-    report = await AgentHost(runner, stagger=FAST).run(inputs(1))  # the same id, at once
-    await session.close()
-    assert report.finished == 1 and report.errors == {}
-    assert store.keys() == [] and store.calls["delete"] == 2 and not runner._in_flight
-
-
-async def test_a_new_run_of_an_agent_id_does_not_lose_its_state_to_the_old_runs_put():
-    """The old run was cancelled while its put waited on the store: the put lands
-    after the new run's, and is deleted with the state it put."""
-
-    class SlowFirstPut(CountingStore):
-        def put(self, key, value):
-            if self.calls["put"]:  # the later puts go in at once
-                return super().put(key, value)
-            self.calls["put"] += 1
-            time.sleep(0.5)  # the first waits for the store, then lands
-            MemoryStore.put(self, key, value)
-
-    session = await thread_session(workers=4)
-    store = SlowFirstPut()
-    runner = LoopRunner(
-        transport(("sim_long", {"x": 1.0})), [task_tool(sim_long, suspend=True)], runtime=ToolRuntime(session), store=store
+    report, waited = await cancel_then_run_again(
+        runner, store, gate, lambda: store.started["delete"]  # the agent has answered
     )
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
-    await until(lambda: store.calls["put"])
-    run.cancel()  # its put is on a store thread
-    with pytest.raises(asyncio.CancelledError):
-        await run
-    report = await AgentHost(runner, stagger=FAST).run(inputs(1))
     await session.close()
-    assert report.finished == 1 and report.errors == {}
+    assert waited and report.finished == 1 and report.errors == {}
+    assert store.ended == ["put", "delete", "put", "delete"]  # the old delete, then the new run
     assert store.keys() == [] and not runner._in_flight
 
 
-async def test_a_second_put_cancelled_in_flight_is_not_forgotten_when_the_first_states_delete_ends():
+async def test_a_new_run_of_an_agent_id_does_not_lose_its_state_to_the_old_runs_put(gate):
+    """The old run was cancelled while its put waited on the store: the new run
+    waits for it to land, and for the delete that follows, before it saves its
+    own state."""
+
+    class HeldFirstPut(SlowStore):
+        def _is_slow(self, what, key):
+            return what == "put" and self.started["put"] == 1  # the later puts go in at once
+
+    session = await thread_session(workers=4)
+    store = HeldFirstPut(gate=gate)
+    runner = LoopRunner(
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+    )
+    report, waited = await cancel_then_run_again(runner, store, gate, lambda: store.started["put"])
+    await session.close()
+    assert waited and report.finished == 1 and report.errors == {}
+    assert store.ended == ["put", "delete", "put", "delete"]  # the old put and its delete first
+    assert store.keys() == [] and not runner._in_flight
+
+
+async def test_a_second_put_cancelled_in_flight_is_not_forgotten_when_the_first_states_delete_ends(gate):
     """The agent suspends twice and is cancelled during its second put, with its
     first state in the store. Deleting that state must not make the next run of
-    the id forget the put still on its store thread: it lands over the new run's
-    state, and its own delete follows."""
-    RUNS.clear()
+    the id forget the put still on its store thread: it would land over the new
+    run's state, and its own delete follow."""
 
     def script(messages):
         n = len(tool_results(messages))
-        return reply(calls=[(f"call-{n}", "sim_later_long", {"x": 1.0})]) if n < 2 else reply("done")
+        return reply(calls=[(f"call-{n}", "simulate", {"x": 1.0})]) if n < 2 else reply("done")
 
-    class SlowSecondPut(CountingStore):
-        def put(self, key, value):
-            n = self.calls["put"] + 1
-            if n != 2:
-                return super().put(key, value)
-            self.calls["put"] += 1
-            time.sleep(0.6)  # the second waits for the store, then lands
-            MemoryStore.put(self, key, value)
+    class HeldSecondPut(SlowStore):
+        def _is_slow(self, what, key):
+            return what == "put" and self.started["put"] == 2
 
     session = await thread_session(workers=4)
-    store = SlowSecondPut()
+    store = HeldSecondPut(gate=gate)
     runner = LoopRunner(
-        ScriptedTransport(script), [task_tool(sim_later_long, suspend=True)], runtime=ToolRuntime(session), store=store, store_threads=4
+        ScriptedTransport(script), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store, store_threads=4
     )
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
-    await until(lambda: store.calls["put"] == 2)  # the second put is on its thread
-    run.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await run
-    report = await AgentHost(runner, stagger=FAST).run(inputs(1))
+    report, waited = await cancel_then_run_again(runner, store, gate, lambda: store.started["put"] == 2)
     await runner.aclose()
     await session.close()
-    assert report.finished == 1 and report.errors == {}
+    assert waited and report.finished == 1 and report.errors == {}
+    # The first state went with the cancel; the second put landed, and its delete
+    # ended, before the new run saved its first state.
+    assert store.ended == ["put", "delete", "put", "delete", "put", "put", "delete"]
     assert store.keys() == []
 
 
@@ -543,23 +572,24 @@ def cancel_store(request, monkeypatch):
 
 
 @pytest.mark.parametrize("how", ["run", "stop"])
-async def test_a_cancelled_agent_has_its_state_deleted_before_its_host_returns(monkeypatch, cancel_store, how):
+async def test_a_cancelled_agent_has_its_state_deleted_before_its_host_returns(monkeypatch, cancel_store, how, gate):
     """As in 0.7.0, with no ``aclose`` and no waiting for a background delete:
-    the agents wait for their tasks when the host is cancelled, or stopped."""
+    the agents wait for their tasks when the host is cancelled, or stopped. The
+    tasks run until the host has returned."""
     session = await thread_session(workers=4)
     forgotten = []
     monkeypatch.setattr(Fleet, "agent_done", lambda self, agent: forgotten.append(agent))
-    fleet = Fleet([transport(("slow_simulate", {"x": 1.0}))])
+    fleet = Fleet([transport(("held_simulate", {"x": 1.0}))])
     store = cancel_store
-    runner = LoopRunner(fleet, [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=store)
-    host = AgentHost(runner, stagger=FAST)
+    runner = LoopRunner(fleet, [task_tool(held(gate), suspend=True)], runtime=ToolRuntime(session), store=store)
+    host = AgentHost(runner, stagger=FAST, collector=None)
     if how == "run":
         run = asyncio.create_task(host.run(inputs(4)))
     else:
         await host.start()
         for agent in inputs(4):
             host.submit(agent)
-    await until(lambda: runner.stats()["suspensions"] == 4)  # all wait for their tasks
+    await until(lambda: runner.stats()["suspensions"] == 4, LONG)  # all wait for their tasks
     assert sorted(store.left()) == [f"loop/agent-{i}" for i in range(4)]
     if how == "run":
         run.cancel()
@@ -569,13 +599,14 @@ async def test_a_cancelled_agent_has_its_state_deleted_before_its_host_returns(m
         report = await host.stop(drain=False)
         assert report.outcomes == {"cancelled": 4}
     assert store.left() == []  # the moment the host returned
+    gate.set()  # the tasks end, and the session can close
     await session.close()
     assert sorted(forgotten) == [f"agent-{i}" for i in range(4)]
     stats = runner.stats()
     assert (stats["store_deletes"], stats["delete_failures"], stats["deletes_left"]) == (4, 0, 0)
 
 
-async def test_a_silent_manager_holds_the_loop_for_one_timeout_at_most_when_an_agent_is_cancelled(monkeypatch):
+async def test_a_silent_manager_holds_the_loop_for_one_timeout_at_most_when_an_agent_is_cancelled(monkeypatch, gate):
     """The state's delete is made on the loop, as in 0.7.0, and ``RadexStore``
     tries a sync call on a loop once: it waits for RaDEX's timeout, here 0.3 s,
     not for the store's deadline, here 5 s, and the agent still ends."""
@@ -585,10 +616,10 @@ async def test_a_silent_manager_holds_the_loop_for_one_timeout_at_most_when_an_a
     store = RadexStore("d", timeout=1, deadline=5, clients=2)
     session = await thread_session(workers=4)
     runner = LoopRunner(
-        transport(("slow_simulate", {"x": 1.0})), [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+        transport(("held_simulate", {"x": 1.0})), [task_tool(held(gate), suspend=True)], runtime=ToolRuntime(session), store=store
     )
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(1)))
-    await until(lambda: runner.stats()["suspensions"] == 1)
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST, collector=None).run(inputs(1)))
+    await until(lambda: runner.stats()["suspensions"] == 1, LONG)
     fake.silent.add(0)  # the manager stops answering
     gaps = []
 
@@ -608,6 +639,7 @@ async def test_a_silent_manager_holds_the_loop_for_one_timeout_at_most_when_an_a
     await asyncio.sleep(0.1)
     heart.cancel()
     fake.release(0)
+    gate.set()
     await session.close()
     # One call's timeout on the loop: the call waited for it, once. Retried on
     # the loop until the deadline, it would hold the loop for 5 s.
@@ -618,9 +650,11 @@ async def test_a_silent_manager_holds_the_loop_for_one_timeout_at_most_when_an_a
 
 
 async def cancelled_in_their_puts(runner, session, store, agents: int = 4):
-    """Cancel the host while each agent's put is on a store thread."""
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(agents)))
-    await until(lambda: store.started["put"] == agents)
+    """Cancel the host while each agent's put waits on a store thread, held
+    by the store's gate. The host leaves the collector alone, as in
+    ``cancel_then_run_again``."""
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST, collector=None).run(inputs(agents)))
+    await until(lambda: store.started["put"] == agents, LONG)
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run
@@ -629,48 +663,54 @@ async def cancelled_in_their_puts(runner, session, store, agents: int = 4):
 
 def put_runner(store, session):
     return LoopRunner(
-        transport(("slow_simulate", {"x": 1.0})), [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=store
+        transport(("simulate", {"x": 1.0})), [task_tool(simulate, suspend=True)], runtime=ToolRuntime(session), store=store
     )
 
 
-async def test_aclose_waits_for_the_puts_that_cancelled_agents_left_and_their_deletes():
+async def test_aclose_waits_for_the_puts_that_cancelled_agents_left_and_their_deletes(gate):
     session = await thread_session(workers=4)
-    store = SlowStore(None, seconds=2.0, slow=("put",))
+    store = SlowStore(None, slow=("put",), gate=gate)
     runner = put_runner(store, session)
     await cancelled_in_their_puts(runner, session, store)
-    assert runner._in_flight  # the host returned; the puts are still on their threads
-    await runner.aclose()
-    assert store.keys() == []  # the puts landed, and their deletes
+    # The host returned with the puts held on their threads.
+    assert sorted(runner._in_flight) == [f"agent-{i}" for i in range(4)] and store.ended == []
+    closing = asyncio.create_task(runner.aclose())
+    await asyncio.sleep(0)
+    assert not closing.done()  # it waits for them
+    gate.set()
+    await closing
+    assert store.ended.count("put") == 4 and store.keys() == []  # the puts landed, and their deletes
     stats = runner.stats()
     assert (stats["store_deletes"], stats["delete_failures"], stats["deletes_left"]) == (4, 0, 0)
 
 
-async def test_aclose_gives_up_after_its_timeout_and_counts_what_is_left(caplog):
+async def test_aclose_gives_up_after_its_timeout_and_counts_what_is_left(caplog, gate):
     session = await thread_session(workers=4)
-    store = SlowStore(None, seconds=3.0, slow=("put",))
+    store = SlowStore(None, slow=("put",), gate=gate)
     runner = put_runner(store, session)
     await cancelled_in_their_puts(runner, session, store)
     t0 = time.monotonic()
-    await runner.aclose(timeout=0.2)
-    assert time.monotonic() - t0 < 1.5  # not the seconds the puts take
+    await runner.aclose(timeout=0.2)  # the puts wait until the gate opens
+    assert time.monotonic() - t0 < 10.0  # its timeout, not its default's 30 s
     stats = runner.stats()
     assert (stats["delete_failures"], stats["deletes_left"]) == (0, 4)  # left, not failed
     assert [r.levelname for r in caplog.records].count("WARNING") == 1  # once
-    await until(lambda: runner.stats()["store_deletes"] == 4)  # they went on
+    gate.set()
+    await until(lambda: runner.stats()["store_deletes"] == 4, LONG)  # they went on
     assert runner.stats()["deletes_left"] == 4 and store.keys() == []
 
 
 def test_a_loop_that_ends_before_the_puts_counts_them_as_left_not_failed():
     """``asyncio.run`` cancels what is left when its main task returns: here the
-    puts of a store with async calls."""
-    store = AsyncSlowStore(None, seconds=5.0, slow=("put",))
+    puts of a store with async calls, which would take an hour."""
+    store = AsyncSlowStore(None, seconds=3600.0, slow=("put",))
     box = {}
 
     async def main():
         session = await thread_session(workers=4)
         box["runner"] = put_runner(store, session)
-        run = asyncio.create_task(AgentHost(box["runner"], stagger=FAST).run(inputs(4)))
-        await until(lambda: store.awaited["put"] == 4)
+        run = asyncio.create_task(AgentHost(box["runner"], stagger=FAST, collector=None).run(inputs(4)))
+        await until(lambda: store.awaited["put"] == 4, LONG)
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run
@@ -681,8 +721,8 @@ def test_a_loop_that_ends_before_the_puts_counts_them_as_left_not_failed():
     assert (stats["delete_failures"], stats["deletes_left"]) == (0, 4)
 
 
-def test_a_new_loop_does_not_wait_for_a_put_that_an_old_loop_began():
-    store = SlowStore(None, seconds=1.0, slow=("put",))
+def test_a_new_loop_does_not_wait_for_a_put_that_an_old_loop_began(gate):
+    store = SlowStore(None, slow=("put",), gate=gate)
     box = {}
 
     async def first():
@@ -697,7 +737,11 @@ def test_a_new_loop_does_not_wait_for_a_put_that_an_old_loop_began():
 
     asyncio.run(first())
     assert asyncio.run(second()) == 1
-    time.sleep(1.0)  # the old put ends on its thread
+    gate.set()  # the old put lands on its thread
+    end = time.monotonic() + LONG
+    while store.ended != ["put"]:
+        assert time.monotonic() < end, "gave up waiting"
+        time.sleep(0.01)
 
 
 async def test_a_store_whose_delete_raises_at_once_does_not_stop_an_agent_from_ending():
@@ -715,7 +759,7 @@ async def test_a_store_whose_delete_raises_at_once_does_not_stop_an_agent_from_e
     assert runner.stats()["delete_failures"] == 4
 
 
-async def test_a_store_whose_delete_raises_does_not_stop_a_cancelled_agent_from_ending(monkeypatch):
+async def test_a_store_whose_delete_raises_does_not_stop_a_cancelled_agent_from_ending(monkeypatch, gate):
     class RaisesDelete(CountingStore):
         def delete(self, key):
             raise RuntimeError("store gone")
@@ -723,13 +767,14 @@ async def test_a_store_whose_delete_raises_does_not_stop_a_cancelled_agent_from_
     session = await thread_session(workers=4)
     forgotten = []
     monkeypatch.setattr(Fleet, "agent_done", lambda self, agent: forgotten.append(agent))
-    fleet = Fleet([transport(("slow_simulate", {"x": 1.0}))])
-    runner = LoopRunner(fleet, [task_tool(slow_simulate, suspend=True)], runtime=ToolRuntime(session), store=RaisesDelete())
-    run = asyncio.create_task(AgentHost(runner, stagger=FAST).run(inputs(4)))
-    await until(lambda: runner.stats()["suspensions"] == 4)
+    fleet = Fleet([transport(("held_simulate", {"x": 1.0}))])
+    runner = LoopRunner(fleet, [task_tool(held(gate), suspend=True)], runtime=ToolRuntime(session), store=RaisesDelete())
+    run = asyncio.create_task(AgentHost(runner, stagger=FAST, collector=None).run(inputs(4)))
+    await until(lambda: runner.stats()["suspensions"] == 4, LONG)  # their tasks run until the gate opens
     run.cancel()
     with pytest.raises(asyncio.CancelledError):  # the cancel reached the host
         await run
+    gate.set()
     await session.close()
     assert sorted(forgotten) == [f"agent-{i}" for i in range(4)]
     assert runner.stats()["delete_failures"] == 4
