@@ -18,15 +18,31 @@ SRC = Path(flowgentic.__file__).resolve().parent
 PACKAGE = SRC / "a2a"
 
 
-def imports(path: Path) -> list[str]:
-	"""The modules a source file imports, by full name."""
+def imports(path: Path, *, strict: bool = True) -> list[str]:
+	"""The modules a source file imports, by full name: in import statements,
+	and by name in calls of ``import_module`` or ``__import__``. ``strict``: a
+	name computed at run time fails the test; else it is left out."""
 	names = []
 	for node in ast.walk(ast.parse(path.read_text(), str(path))):
 		if isinstance(node, ast.Import):
 			names += [a.name for a in node.names]
 		elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
 			names += [f"{node.module}.{a.name}" for a in node.names]
+		elif isinstance(node, ast.Call):
+			func = node.func
+			called = getattr(func, "attr", None) or getattr(func, "id", None)
+			if called in ("import_module", "__import__"):
+				first = node.args[0] if node.args else None
+				if isinstance(first, ast.Constant):
+					names.append(first.value)
+				else:
+					assert not strict, f"{path.name}: a computed import"
 	return names
+
+
+def stable(name: str) -> bool:
+	"""Whether ``name`` is ``a2a_hpc.api`` or a name in it."""
+	return name == "a2a_hpc.api" or name.startswith("a2a_hpc.api.")
 
 
 def test_the_package_imports_a2a_hpcs_stable_api_alone():
@@ -36,14 +52,30 @@ def test_the_package_imports_a2a_hpcs_stable_api_alone():
 			root = name.split(".", 1)[0]
 			assert root != "a2a", f"{path.name} imports the a2a-sdk: {name}"
 			if root == "a2a_hpc":
-				assert name.startswith("a2a_hpc.api"), f"{path.name} imports {name}"
+				assert stable(name), f"{path.name} imports {name}"
+
+
+def test_the_guard_catches_what_it_should(tmp_path):
+	bad = tmp_path / "bad.py"
+	for code in (
+		"from a2a_hpc.api_x import y",
+		"import a2a_hpc.client",
+		"from a2a.types import Task",
+		"importlib.import_module('a2a_hpc.agent')",
+		"__import__('a2a.types')",
+	):
+		bad.write_text(code)
+		[name] = imports(bad)
+		assert name.split(".", 1)[0] == "a2a" or not stable(name), code
+	bad.write_text("from a2a_hpc import api")
+	assert stable(imports(bad)[0])
 
 
 def test_no_other_part_of_flowgentic_imports_a2a_hpc():
 	for path in SRC.rglob("*.py"):
 		if PACKAGE in path.parents:
 			continue
-		roots = {name.split(".", 1)[0] for name in imports(path)}
+		roots = {name.split(".", 1)[0] for name in imports(path, strict=False)}
 		assert not roots & {"a2a", "a2a_hpc"}, f"{path.relative_to(SRC)} imports them"
 
 

@@ -14,7 +14,7 @@ from _loopback import Later, a2a_api, loopback
 
 api = a2a_api()  # skips the module without a2a-hpc
 
-from flowgentic.a2a import A2AAgents, FlowgenticAgents  # noqa: E402
+from flowgentic.a2a import DEADLINE_PASSED, A2AAgents, FlowgenticAgents  # noqa: E402
 from flowgentic.host import Agent, AgentHost, Stagger, Suspended  # noqa: E402
 from flowgentic.loop import LoopRunner  # noqa: E402
 from flowgentic.store import MemoryStore  # noqa: E402
@@ -66,10 +66,10 @@ class Agents:
 
 	def __init__(
 		self, *, suspend=False, deadline_s=None, max_hops=8, script=chain, model=None,
-		latency_s=0.0, client=None, **serving,
+		latency_s=0.0, client=None, conversations=False, adapter=None, **serving,
 	):
 		self.client = client or Later()
-		self.transport = A2AAgents(self.client)
+		self.transport = A2AAgents(self.client, conversations=conversations)
 		self.tool = agent_tool(suspend=suspend, deadline_s=deadline_s)
 		self.model = model or ScriptedTransport(script, latency_s=latency_s)
 		self.store = Recording()
@@ -87,7 +87,7 @@ class Agents:
 			on_done=lambda r, out: self.called.__setitem__(r.id, (r, out)),
 			**serving,
 		)
-		self.agents = FlowgenticAgents(self.serving)
+		self.agents = FlowgenticAgents(self.serving, **(adapter or {}))
 		self.outputs = {}
 
 	@contextlib.asynccontextmanager
@@ -173,7 +173,8 @@ async def test_send_returns_once_the_endpoint_has_the_task():
 	assert first.status == again.status == "working"
 	assert again.task_id == first.task_id and first.task_id.startswith("e0.")
 	assert done.status == "completed" and done.text == "end"
-	assert done.task_id == first.task_id and done.conversation is not None
+	assert done.task_id == first.task_id
+	assert done.conversation is None  # the transport was not told callees keep them
 	assert after == done
 	assert agents.transport.stats() == {
 		"sent": 1,
@@ -240,7 +241,7 @@ async def test_a_call_carries_its_caller_hops_trace_and_deadline():
 		seen[messages[0]["content"]] = incoming()
 		return reply("end")
 
-	agents = Agents(script=script)
+	agents = Agents(script=script, conversations=True)
 	trace = {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}
 	call = AgentCall(
 		"b", "hi", key="top/c1", caller="top:t1", hops=2, deadline_s=20.0, trace=trace,
@@ -512,3 +513,235 @@ async def test_a_suspended_caller_resumes_in_a_runner_of_its_own():
 	[record] = records
 	assert record.outcome == "completed" and record.t_send is None  # fetched, not sent
 	assert transport.stats()["sent"] == 0 and agents.transport.stats()["sent"] == 1
+
+
+# --- fixes from review: give-ups, resubmissions, errors after acceptance --------------
+
+
+class Spy(Later):
+	"""A client that keeps the keywords of each call."""
+
+	def __init__(self):
+		super().__init__()
+		self.calls = []
+
+	async def call(self, *args, **kwargs):
+		self.calls.append(kwargs)
+		return await self.client.call(*args, **kwargs)
+
+
+async def test_no_call_cancels_its_callee_when_its_wait_is_dropped():
+	"""Every call, a fetch's re-send included, goes with cancel_on_give_up off,
+	whatever the client's setting."""
+	agents = Agents(latency_s=0.3, client=Spy())
+	call = AgentCall("b", "chain:", key="a/c1")
+	async with agents.serve():
+		sent = await agents.transport.send(call)
+		await A2AAgents(agents.client).fetch(call, sent.task_id)  # attaches: a re-send
+		await agents.transport.fetch(call, sent.task_id)
+	assert len(agents.client.calls) == 2
+	assert all(kw["cancel_on_give_up"] is False for kw in agents.client.calls)
+	assert all(kw["message_id"] == "a/c1" for kw in agents.client.calls)
+
+
+class Resubmitted(Later):
+	"""A call that an endpoint accepted as ``e0.000...`` before it restarted:
+	``on_task`` fires with that id, then with the live task's."""
+
+	async def call(self, *args, on_task, **kwargs):
+		on_task("e0." + "0" * 32)
+		return await self.client.call(*args, on_task=on_task, **kwargs)
+
+
+async def test_a_give_up_cancels_the_calls_latest_task():
+	"""The runtime knows the first task id; the transport, the latest. A
+	cancel by the first cancels the live task too."""
+	agents = Agents(client=Resubmitted())
+	slow_callees(agents, 30.0)
+	call = AgentCall("b", "hi", key="a/c1")
+	async with agents.serve():
+		first = await agents.transport.send(call)
+		await until(lambda: agents.agents.in_flight == 1)
+		await until(lambda: agents.transport._out["a/c1"].task_id != first.task_id)
+		await agents.transport.cancel(call, first.task_id)
+		done = await agents.transport.fetch(call, first.task_id)
+	assert first.task_id == "e0." + "0" * 32
+	assert done.status == "canceled" and done.task_id != first.task_id
+	assert agents.callee_runs() == [("b", "cancelled")]
+	assert agents.transport.stats()["cancelled"] == 1  # the old one was not found
+
+
+class Restarting:
+	"""A client whose call is accepted as ``e0.t1`` and, once ``restart`` is
+	set, resubmitted as ``e0.t2``; it never answers, and records the tasks
+	cancelled."""
+
+	def __init__(self):
+		self.restart = asyncio.Event()
+		self.cancels = []
+
+	async def call(self, *args, on_task, **kwargs):
+		on_task("e0.t1")
+		await self.restart.wait()
+		on_task("e0.t2")
+		await asyncio.Event().wait()
+
+	async def cancel(self, task_id, **kwargs):
+		self.cancels.append(task_id)
+
+
+async def test_a_task_id_that_comes_after_a_give_up_is_cancelled_as_it_comes():
+	client = Restarting()
+	transport = A2AAgents(client)
+	call = AgentCall("b", "hi", key="a/c1")
+	sent = await transport.send(call)
+	await transport.cancel(call, sent.task_id)
+	assert client.cancels == ["e0.t1"]
+	client.restart.set()
+	await until(lambda: client.cancels == ["e0.t1", "e0.t2"])
+	job = transport._out["a/c1"].job
+	job.cancel()
+	with contextlib.suppress(asyncio.CancelledError):
+		await job
+
+
+def sdk_error(name):
+	"""An exception class named as the a2a-sdk's, in its module, as the
+	transport knows them; the SDK itself is not imported."""
+	base = type("A2AError", (Exception,), {"__module__": "a2a.utils.errors"})
+	return type(name, (base,), {"__module__": "a2a.client.errors"})
+
+
+async def test_an_error_after_the_endpoint_had_the_task_fails_the_call():
+	class LateError(Later):
+		async def call(self, *args, **kwargs):
+			await self.client.call(*args, **kwargs)
+			raise sdk_error("InternalError")("the final GetTask failed")
+
+	agents = Agents(client=LateError())
+	call = AgentCall("b", "chain:", key="a/c1")
+	async with agents.serve():
+		sent = await agents.transport.send(call)
+		done = await agents.transport.fetch(call, sent.task_id)
+	assert done.status == "failed" and "InternalError" in done.text
+	assert done.task_id is not None and done.task_id == agents.transport._out["a/c1"].task_id
+
+
+@pytest.mark.parametrize(
+	("exc", "status"),
+	[
+		(sdk_error("A2AClientTimeoutError")("no connection"), "lost"),
+		(sdk_error("InvalidParamsError")("not served here"), "rejected"),
+		(RuntimeError("endpoint e0 answered without a task"), "failed"),
+	],
+)
+async def test_errors_before_the_endpoint_had_the_task(exc, status):
+	out = await A2AAgents(Raising(exc)).send(AgentCall("b", "hi", key="k"))
+	assert (out.status, out.task_id) == (status, None)
+
+
+async def test_a_send_cancelled_early_and_sent_again_goes_on():
+	"""A send cancelled before the endpoint had the task, as the runtime may
+	then send the call afresh under its key: the call goes on, and its task is
+	not cancelled."""
+
+	class SlowAccept(Later):
+		async def call(self, *args, on_task, **kwargs):
+			loop = asyncio.get_running_loop()
+			late = lambda task_id: loop.call_later(0.3, on_task, task_id)  # noqa: E731
+			return await self.client.call(*args, on_task=late, **kwargs)
+
+	agents = Agents(client=SlowAccept())
+	slow_callees(agents, 0.5)
+	call = AgentCall("b", "hi", key="a/c1")
+	async with agents.serve():
+		first = asyncio.ensure_future(agents.transport.send(call))
+		await until(lambda: agents.agents.in_flight == 1)
+		first.cancel()
+		await asyncio.wait({first})
+		again = await agents.transport.send(call)
+		done = await agents.transport.fetch(call, again.task_id)
+	assert again.status == "working"
+	assert done.status == "completed" and done.text == "too late"
+	assert agents.transport.stats()["cancelled"] == 0
+
+
+async def test_a_reply_names_a_conversation_only_when_callees_keep_them():
+	agents = Agents(conversations=True)
+	call = AgentCall("b", "chain:", key="a/c1", conversation="conv-1")
+	async with agents.serve():
+		sent = await agents.transport.send(call)
+		named = await agents.transport.fetch(call, sent.task_id)
+		other = A2AAgents(agents.a2a)  # not told: as from a callee that keeps none
+		unnamed = await other.fetch(call, sent.task_id)
+	assert named.conversation == "conv-1"
+	assert unnamed.status == "completed" and unnamed.conversation is None
+
+
+async def test_a_callee_that_gives_up_at_the_deadline_reads_as_timeout():
+	"""A run still waiting for a slot near its caller's deadline is dropped,
+	never started, and the callee says so before the deadline: the caller reads
+	``timeout``, with the callee's words."""
+	agents = Agents(max_live_agents=1, adapter={"start_margin_s": 0.3})
+	slow_callees(agents, 1.0)
+	async with agents.serve():
+		first = await agents.transport.send(AgentCall("b", "hi", key="a/c1"))
+		await until(lambda: agents.agents.in_flight == 1)
+		call = AgentCall("c", "hi", key="a/c2", deadline_s=0.8)
+		sent = await agents.transport.send(call)
+		late = await agents.transport.fetch(call, sent.task_id)
+		await agents.transport.fetch(AgentCall("b", "hi", key="a/c1"), first.task_id)
+		await asyncio.sleep(0.2)
+	assert late.status == "timeout" and late.text == DEADLINE_PASSED
+	assert agents.callee_runs() == [("b", "done")]  # c never started
+
+
+class SlowGet(Later):
+	"""A client whose first ``slow`` GetTasks time out."""
+
+	def __init__(self, slow):
+		super().__init__()
+		self.slow = slow
+		self.asked = 0
+
+	async def get_task(self, *args, **kwargs):
+		self.asked += 1
+		if self.asked <= self.slow:
+			raise TimeoutError("slow")
+		return await self.client.get_task(*args, **kwargs)
+
+
+async def test_a_fetch_elsewhere_asks_a_slow_endpoint_again_until_the_deadline():
+	agents = Agents()
+	call = AgentCall("b", "chain:", key="a/c1")
+	async with agents.serve():
+		sent = await agents.transport.send(call)
+		done = await agents.transport.fetch(call, sent.task_id)
+		slow = SlowGet(2)
+		slow.client = agents.a2a
+		again = await A2AAgents(slow, poll_s=0.05).fetch(call, sent.task_id)
+		never = SlowGet(10**6)
+		never.client = agents.a2a
+		bounded = AgentCall("b", "chain:", key="a/c1", deadline_s=0.3)
+		t = asyncio.get_running_loop().time()
+		# Bounded here too, so a fetch that ignores the deadline fails at once.
+		fetching = A2AAgents(never, poll_s=0.05).fetch(bounded, sent.task_id)
+		timeout = await asyncio.wait_for(fetching, 5.0)
+		took = asyncio.get_running_loop().time() - t
+	assert (again.status, again.text, slow.asked) == ("completed", done.text, 3)
+	assert timeout.status == "timeout" and took < 2.0
+
+
+async def test_a_run_that_left_its_host_reads_as_lost():
+	"""As in one process: the run went to resume elsewhere, and this caller
+	will not get its reply."""
+	agents = Agents(adapter={"owns_host": False})
+	slow_callees(agents, 30.0)
+	call = AgentCall("b", "hi", key="a/c1")
+	async with agents.serve():
+		await agents.serving.start()
+		sent = await agents.transport.send(call)
+		await until(lambda: agents.agents.in_flight == 1)
+		await agents.serving.stop(leave=True)
+		left = await agents.transport.fetch(call, sent.task_id)
+	assert left.status == "lost" and "left its host" in left.text

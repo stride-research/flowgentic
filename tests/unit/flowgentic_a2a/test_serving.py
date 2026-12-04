@@ -389,3 +389,142 @@ def test_a_messages_text_parts_reach_the_agent_one_per_line():
 	}
 	assert run_id(request) == "agent-1:e0.1:m1"
 	assert run_id(_Request([], message_id="")) == "agent-1:e0.1"
+
+
+# --- from the review: paths the tests above left open ---------------------------------
+
+
+async def test_the_hosts_cap_holds_while_every_call_is_answered():
+	model = Echo()
+	async with loopback(serving(model, max_live_agents=2)) as (_, client):
+		tasks = await asyncio.gather(
+			*(client.call(f"agent-{i}", "sleep:0.1") for i in range(6))
+		)
+	assert [_wire.state(t) for t in tasks] == ["COMPLETED"] * 6
+	assert model.most == 2
+
+
+async def test_a_run_given_up_at_its_deadline_gives_its_own_calls_up():
+	model = Echo()
+	async with loopback(serving(model)) as (_, client):
+		with pytest.raises(TimeoutError):
+			await client.call(
+				"agent-1", "sleep:30", deadline_s=0.3, cancel_on_give_up=False
+			)
+		[came] = model.came.values()
+		await until(lambda: came.given_up)
+
+
+class _Updater:
+	"""What a2a-hpc's handler gives: here, a record of how the task ended."""
+
+	def __init__(self):
+		self.ended = []
+
+	def new_agent_message(self, parts):
+		return type("M", (), {"parts": _Parts()})()
+
+	async def failed(self, message):
+		self.ended.append(("failed", message.parts.texts))
+
+
+class _Parts(list):
+	@property
+	def texts(self):
+		return [p.text for p in self]
+
+	def add(self, text):
+		self.append(_Part(text))
+
+
+async def test_a_message_whose_deadline_passed_on_the_way_never_runs():
+	model = Echo()
+	agents = serving(model)
+	request = _Request([_Part("hello")])
+	request.deadline = asyncio.get_running_loop().time() - 1.0
+	updater = _Updater()
+	await agents.handle(request, updater)
+	assert updater.ended == [("failed", [DEADLINE_PASSED])]
+	assert agents.expired == 1 and model.starts == []
+
+
+class _Host:
+	"""A host whose slots a test sets."""
+
+	def __init__(self, **slots):
+		from flowgentic.host import Slots
+
+		self.runner = None
+		self.collector = None
+		self.set(**slots)
+		self._slots = Slots
+
+	def set(self, cap=2, live=0, suspended=0, resuming=0, waiting=0):
+		from flowgentic.host import Slots
+
+		self.now = Slots(cap, live, suspended, resuming, waiting)
+
+	def slots(self, group=None):
+		return self.now
+
+
+@pytest.mark.parametrize(
+	("slots", "pressure"),
+	[
+		({"live": 1, "waiting": 5}, 0.0),  # a slot is free
+		({"live": 2, "waiting": 0}, 0.0),  # all taken, none waiting
+		({"live": 2, "waiting": 2}, 1.0),  # all taken, max_waiting waiting
+		({"live": 2, "resuming": 2}, 1.0),  # resuming runs wait for slots too
+		({"live": 2, "waiting": 1, "resuming": 1}, 1.0),
+		({"live": 2, "suspended": 9, "waiting": 1}, 0.0),  # suspended hold none
+	],
+)
+def test_pressure_reads_the_groups_slots(slots, pressure):
+	host = _Host()
+	agents = FlowgenticAgents(host, max_waiting=2)
+	host.set(cap=2, **slots)
+	assert agents.pressure() == pressure
+
+
+async def test_a_full_host_releases_the_conversation_it_refused():
+	model = Echo()
+	agents, registry = conversing(model, max_live_agents=1, max_queued=0)
+	async with loopback(agents) as (_, client):
+		job = asyncio.ensure_future(client.call("agent-1", "sleep:0.5", context_id="a"))
+		await until(lambda: model.live == 1)
+		refused = await client.call("agent-1", "seen 1", context_id="b")
+		assert _wire.state(await job) == "COMPLETED"
+		after = await client.call("agent-1", "seen 2", context_id="b")
+	await registry.aclose()
+	assert _wire.state(refused) == "REJECTED" and _wire.status_text(refused) == BUSY
+	assert replies(after) == ["seen: seen 2"]  # not locked: a new conversation
+
+
+async def test_a_conversation_that_expires_as_a_message_comes_starts_afresh():
+	"""Kept when the message comes, expired when its turn begins: the
+	conversation starts afresh under the same id."""
+	model = Echo()
+	agents, registry = conversing(model)
+	begin = registry.begin
+	lost = []
+
+	async def expiring(agent, conv, *, new=False):
+		if not new and not lost:  # it expires now, before its sweep
+			registry.idle_s = 0.0
+			try:
+				return await begin(agent, conv, new=new)
+			except Exception as exc:
+				lost.append((conv, getattr(exc, "status", None)))
+				raise
+			finally:
+				registry.idle_s = 60.0
+		return await begin(agent, conv, new=new)
+
+	async with loopback(agents) as (_, client):
+		first = await client.call("agent-1", "seen 1")
+		registry.begin = expiring
+		again = await client.call("agent-1", "seen 2", context_id=first.context_id)
+	await registry.aclose()
+	assert lost == [(first.context_id, "lost")]
+	assert replies(again) == ["seen: seen 2"]  # afresh, under the same id
+	assert again.context_id == first.context_id

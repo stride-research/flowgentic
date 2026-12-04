@@ -250,7 +250,8 @@ agent sooner than 0.7.1 did.
   a2a-hpc's `CallMeta`, its deadline as the seconds it has left. `send`
   returns once the endpoint has the task; a dropped wait never cancels the
   callee; a fetch in another process asks the endpoint, and attaches to a
-  task still running. `FlowgenticAgents(host)` serves an `AgentHost`'s
+  task still running. A reply names its conversation only with
+  `conversations=True`, for callees that keep them. `FlowgenticAgents(host)` serves an `AgentHost`'s
   agents at an a2a-hpc endpoint, moved here from a2a-hpc: each message runs
   in an `Incoming` made from its call, in a group of the host's slots if it
   names one, with conversations if given a registry, and is refused as busy

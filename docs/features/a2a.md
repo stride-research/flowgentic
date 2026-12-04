@@ -56,8 +56,14 @@ async with AgentClient(table, settings.client, security) as client:
   never runs twice. A call given up, or refused as busy, is never sent again
   under its key: a retry is a new call.
 - **The conversation is the context id.** A call sends the conversation it
-  names as the message's context id, and a reply names its task's context
-  id, which the caller sends with its next message to go on.
+  names as the message's context id. A2A gives every task a context id,
+  whether or not the agent keeps a conversation under it, so a reply names
+  its task's context id only with `A2AAgents(client, conversations=True)`:
+  set it when the agents called keep conversations, as `FlowgenticAgents`
+  with a registry does. The caller sends that id with its next message to go
+  on. Without it, a reply names no conversation, as from a callee that keeps
+  none, and an agent tool tells its model that a conversation it named was
+  not kept.
 - **What a call carries.** Its caller's run id, hop count and trace context go
   in `CallMeta`; its deadline, as the seconds it has left. A call with no
   deadline gets the client's `timeout_s`: a2a-hpc gives every call one.
@@ -68,9 +74,11 @@ async with AgentClient(table, settings.client, security) as client:
 - **A dropped wait never cancels the callee.** Calls are sent with
   `cancel_on_give_up=False`: a caller that suspends, a host that stops, or an
   event loop that ends leaves the callee's task running, for a resume to
-  fetch. The runtime cancels the task when it gives the call up. A send
-  cancelled before the endpoint had the task, as at the call's deadline,
-  cancels the task once its id comes.
+  fetch. The runtime cancels the task when it gives the call up: the
+  transport cancels the call's latest task too, if a resubmission gave it a
+  new one, and any it gets after. A send cancelled before the endpoint had
+  the task, as at the call's deadline, cancels the task once its id comes,
+  unless the call is sent again under its key meanwhile.
 - **A fetch in another process** asks the endpoint its task id names. A task
   the endpoint no longer keeps is `lost`, and is not sent again. An ended task
   gives its reply. A running one is sent again under its key, which attaches
@@ -82,14 +90,15 @@ How a reply reads:
 |---|---|
 | completed | `completed`, with its artifacts' text |
 | input-required, auth-required | `input_required`, with what it asks |
-| failed | `failed`, or `timeout` when the callee gave up at the caller's deadline |
+| failed | `failed`; `timeout` when the callee gave up at the caller's deadline; `lost` when the run left its host to resume elsewhere |
 | canceled | `canceled` |
 | rejected | `busy` when the callee was full, else `rejected` |
 | `EndpointBusy`: refused until the deadline | `busy`: nothing ran |
 | `EndpointLost`: not reachable | `lost` |
 | no reply before the deadline | `timeout` |
-| an agent the table cannot place, or the endpoint does not serve | `rejected` |
-| a client not started | `ToolSetupError`: the agent fails |
+| an agent the table cannot place, or the endpoint does not serve | `rejected`: nothing ran |
+| an error after the endpoint had the task, or an endpoint that answered without one | `failed`, with the task's id if any |
+| a client not started | `ToolSetupError`: the calling agent fails |
 
 ## Being called: `FlowgenticAgents`
 
@@ -130,9 +139,11 @@ its error; cancelled, canceled.
   with the host's runner, a message is a turn of its conversation, the
   context id. An answer to a question the agent asked resumes the step that
   asked. A2A gives every message a context id, so one this side does not keep
-  starts a new conversation under that id. A message to a conversation whose
-  turn runs is rejected as busy. The application closes the registry after the
-  endpoint and the host have stopped.
+  starts a new conversation under that id: a caller is not told that a
+  conversation it went on with had expired, as it is in one process
+  (`lost`). A message to a conversation whose turn runs is rejected as busy.
+  The application closes the registry after the endpoint and the host have
+  stopped.
 - **The host.** The endpoint starts the host before it serves and drains it
   when it stops, unless `owns_host=False`: the application then starts and
   stops it. A host that tunes and freezes the garbage collector, as with

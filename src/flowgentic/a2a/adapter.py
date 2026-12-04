@@ -49,6 +49,7 @@ endpoint, and stops it after, and keeps its full report.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Iterable
 from functools import partial
@@ -78,6 +79,9 @@ log = logging.getLogger(__name__)
 # ``DEADLINE_PASSED`` as ``timeout``.
 BUSY = "busy, retry later"
 DEADLINE_PASSED = "the caller's deadline passed before the agent finished"
+# What a run that left its host says: ``A2AAgents`` reads it as ``lost``, as a
+# caller in one process does.
+_LEFT = "the agent left its host, to resume elsewhere"
 
 # The key of a Flowgentic task's interrupt value in a LangGraph run
 # (``flowgentic.langgraph.PENDING_KEY``): a task's, not a question.
@@ -108,14 +112,17 @@ def run_id(request: AgentRequest) -> str:
 
 
 def _question(interrupts: tuple) -> str:
-	"""What an interrupted run asks: its interrupts' values, as text. A
-	LangGraph run that asks while its tasks run stops on both: the tasks'
-	interrupts are Flowgentic's, not questions."""
+	"""What an interrupted run asks: its interrupts' values, as text, a value
+	that is not a string as JSON, and several joined by `` | ``. A LangGraph
+	run that asks while its tasks run stops on both: the tasks' interrupts are
+	Flowgentic's, not questions."""
 	values = [getattr(i, "value", i) for i in interrupts]
 	values = [v for v in values if not (isinstance(v, dict) and _PENDING in v)]
 	if not values:
 		return "the agent needs input"
-	return " | ".join(v if isinstance(v, str) else repr(v) for v in values)
+	return " | ".join(
+		v if isinstance(v, str) else json.dumps(v, default=str) for v in values
+	)
 
 
 class FlowgenticAgents:
@@ -182,8 +189,7 @@ class FlowgenticAgents:
 		self.host = host
 		self.group = group
 		self._accepts = accepts or (lambda _agent_id: True)
-		self._input_for = input_for
-		self.input_for = input_for or message_input
+		self.input_for = input_for  # None: message_input, or no Turn input
 		self.reply_for = reply_for or output_text
 		self.max_waiting = cap if max_waiting is None else max_waiting
 		self.start_margin_s = max(0.0, start_margin_s)
@@ -274,14 +280,12 @@ class FlowgenticAgents:
 			conversation = (request.agent_id, named)
 		try:
 			if conversation is not None:
-				turn_input = (
-					None if self._input_for is None else self._input_for(request)
-				)
+				turn_input = None if self.input_for is None else self.input_for(request)
 				agent_input = self.conversations.turn(
 					*conversation, message_text(request), turn_input
 				)
 			else:
-				agent_input = self.input_for(request)
+				agent_input = (self.input_for or message_input)(request)
 			kwargs = {} if self.group is None else {"group": self.group}
 			future = came.context().run(
 				self.host.submit, self._agent(rid, agent_input), **kwargs
@@ -360,9 +364,7 @@ class FlowgenticAgents:
 		elif status == "cancelled":
 			await updater.cancel()
 		elif status == "left":
-			await updater.failed(
-				_wire.say(updater, "the agent left its host, to resume elsewhere")
-			)
+			await updater.failed(_wire.say(updater, _LEFT))
 		else:
 			error = result.error or result.callback_error or "the agent failed"
 			await updater.failed(_wire.say(updater, error))

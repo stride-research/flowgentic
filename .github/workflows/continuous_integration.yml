@@ -231,7 +231,7 @@ jobs:
           FLOWGENTIC_A2A_REQUIRED: '1'
         run: |
           a2a/bin/python -c "import a2a_hpc.api, importlib.metadata as m; print('a2a-hpc', m.version('a2a-hpc'))"
-          a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc
+          a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/flowgentic_a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc
 
   # The suite on the lowest versions the dependency ranges allow, so the
   # floors in pyproject.toml stay true. The changed lock is not kept.
