@@ -35,7 +35,8 @@ only its owner can write.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import collections
+import itertools
 import logging
 import math
 import os
@@ -346,12 +347,15 @@ class RadexStore:
 	(``DragonClient.manager_of``), each manager has a lane: one async call at a
 	time per manager and event loop, which waits for its lane on the event
 	loop. A call on two managers (a tensor's value and its metadata) takes both
-	lanes at once, and waits for a busy one holding neither. A manager that
-	does not answer then holds one thread, the calls for its own keys and at
-	most one other lane, that of the call in flight; the others go on. Between
-	attempts, a call holds its lanes and no thread. A cancelled call keeps its
-	lanes until its thread's call ends, so a later call for the manager does
-	not overtake it. ``lanes``: whether the async calls have them.
+	lanes at once, and waits for a busy one holding neither. A freed lane goes
+	to one waiting call, the first to come of those whose lanes are then all
+	free: a call on two managers goes when both are free at once, so while
+	both have calls waiting, the later calls go first. A manager that does not
+	answer then holds one thread, the calls for its own keys and at most one
+	other lane, that of the call in flight; the others go on. Between attempts,
+	a call holds its lanes and no thread. A cancelled call keeps its lanes
+	until its thread's call ends, so a later call for the manager does not
+	overtake it. ``lanes``: whether the async calls have them.
 	"""
 
 	_clients: dict[str, RadexStore] = {}
@@ -649,52 +653,99 @@ class _Lanes:
 	"""The managers the async calls of one event loop are using: one call at a
 	time per manager. A call takes the lanes of all its managers at once, and
 	waits for a busy one holding none: a call that waits for a manager that
-	does not answer holds no other manager's lane."""
+	does not answer holds no other manager's lane.
+
+	A freed lane goes to one waiter, the first to come of those whose lanes are
+	then all free, which takes them all at once; the others go on waiting. The
+	waiters for the same managers wait in one queue, in the order they came:
+	a lane is handed on by looking at the first waiter of each queue on it, so
+	N waiters cost N hand-offs, not N wake-ups each. A lane never waits idle for
+	a call on two lanes: that call goes when both are free at once, and while
+	both have calls waiting, the later calls on each go first."""
 
 	def __init__(self) -> None:
 		self._busy: set[int] = set()
-		self._waiting: dict[int, list[asyncio.Future[None]]] = {}
+		# The waiters for each set of managers, in the order they came: the future
+		# each waits on, and when it came. A queue goes when it empties.
+		self._waiting: dict[
+			frozenset[int], collections.OrderedDict[asyncio.Future[None], int]
+		] = {}
+		self._queues_of: dict[int, set[frozenset[int]]] = {}  # by manager
+		self._came = itertools.count()
 
 	async def take(self, managers: frozenset[int], until: float) -> None:
 		"""Take the lanes of ``managers``, waiting for a busy one until the
 		monotonic time ``until``; ``_NoLane`` then. Free lanes are taken at once,
-		whatever the time."""
-		loop = asyncio.get_running_loop()
-		while True:
-			busy = next((m for m in managers if m in self._busy), None)
-			if busy is None:
-				self._busy.update(managers)
-				return
-			left = until - time.monotonic()
-			if left <= 0:
-				raise _NoLane
-			freed = loop.create_future()
-			waiting = self._waiting.setdefault(busy, [])
-			waiting.append(freed)
-			try:
-				# Not ``wait_for``: on Python 3.11 it returns normally, and swallows
-				# the cancel, when its waiter is cancelled just after ``give`` freed
-				# the lane, and the call would run that was cancelled.
-				await asyncio.wait({freed}, timeout=None if left == math.inf else left)
-				woken = freed.done()
-			finally:
-				# A call that stops waiting, timed out or cancelled, leaves the list.
-				freed.cancel()
-				with contextlib.suppress(ValueError):
-					waiting.remove(freed)
-				if not waiting and self._waiting.get(busy) is waiting:
-					del self._waiting[busy]
-			if not woken:
-				raise _NoLane
+		whatever the time: no waiter can use them, as a queue waits only while
+		one of its lanes is busy."""
+		if managers.isdisjoint(self._busy):
+			self._busy.update(managers)
+			return
+		left = until - time.monotonic()
+		if left <= 0:
+			raise _NoLane
+		freed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+		queue = self._waiting.get(managers)
+		if queue is None:
+			queue = self._waiting[managers] = collections.OrderedDict()
+			for m in managers:
+				self._queues_of.setdefault(m, set()).add(managers)
+		queue[freed] = next(self._came)
+		try:
+			# Not ``wait_for``: on Python 3.11 it returns normally, and swallows
+			# the cancel, when its waiter is cancelled just after ``give`` handed
+			# it the lanes, and the call would run that was cancelled.
+			await asyncio.wait({freed}, timeout=None if left == math.inf else left)
+		except BaseException:
+			if not freed.get_loop().is_closed():  # its calls are gone with it
+				self._leave(managers, freed)
+			raise
+		if not freed.done():  # out of time, not handed the lanes
+			self._leave(managers, freed)
+			raise _NoLane
+
+	def _leave(self, managers: frozenset[int], freed: asyncio.Future[None]) -> None:
+		"""A waiter that stops waiting, cancelled or out of time: it leaves its
+		queue, or, if it was handed its lanes as it stopped, hands them on."""
+		if freed.done():
+			self.give(managers)
+		else:
+			self._dequeue(managers, freed)
+
+	def _dequeue(self, managers: frozenset[int], freed: asyncio.Future[None]) -> None:
+		queue = self._waiting[managers]
+		del queue[freed]
+		if not queue:
+			del self._waiting[managers]
+			for m in managers:
+				queues = self._queues_of[m]
+				queues.discard(managers)
+				if not queues:
+					del self._queues_of[m]
 
 	def give(self, managers: frozenset[int]) -> None:
-		# Every call that waits for a freed lane looks again: the first to run
-		# takes it, if its other lanes are free; the others wait again.
-		for m in managers:
-			self._busy.discard(m)
-			for freed in self._waiting.pop(m, ()):
-				if not freed.done():
-					freed.set_result(None)
+		"""Free the lanes of ``managers``, and hand them on: each time, to the
+		first to come of the waiters whose lanes are all free, which then holds
+		them. The queues that can take a lane are those on a freed one: the
+		others wait for a lane that is still busy."""
+		self._busy.difference_update(managers)
+		while True:
+			first: tuple[int, frozenset[int], asyncio.Future[None]] | None = None
+			for m in managers:
+				if m in self._busy:
+					continue  # already handed on
+				for queue_of in self._queues_of.get(m, ()):
+					if not queue_of.isdisjoint(self._busy):
+						continue
+					freed, came = next(iter(self._waiting[queue_of].items()))
+					if first is None or came < first[0]:
+						first = (came, queue_of, freed)
+			if first is None:
+				return
+			_, queue_of, freed = first
+			self._dequeue(queue_of, freed)
+			self._busy.update(queue_of)
+			freed.set_result(None)
 
 	def give_from_thread(
 		self, loop: asyncio.AbstractEventLoop, managers: frozenset[int]
