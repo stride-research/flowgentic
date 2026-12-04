@@ -7,9 +7,11 @@ the application, every span and event here is a no-op. The GenAI names follow
 these constants. Flowgentic's own attributes live under ``flowgentic.``.
 
 Events are log records, emitted through the Logs API while the span they
-belong to is current, because OpenTelemetry is deprecating span events. The
-Python Logs API lives in ``opentelemetry._logs``, which OpenTelemetry's own
-GenAI utilities also import.
+belong to is current, because OpenTelemetry is deprecating span events. From
+opentelemetry-api 1.46 the Python Logs API is public as ``opentelemetry.logs``,
+and 1.46.0 takes ``get_logger``'s version by keyword only; before 1.46 it lives
+in ``opentelemetry._logs``, now deprecated, where that parameter has another
+name. Flowgentic takes ``get_logger`` from the first module that imports.
 """
 
 import os
@@ -17,7 +19,16 @@ import sys
 from collections.abc import Callable, Mapping
 from importlib.metadata import version
 
-from opentelemetry import _logs, context, metrics, propagate, trace
+from opentelemetry import context, metrics, propagate, trace
+
+try:  # opentelemetry-api 1.46 and later
+	from opentelemetry.logs import get_logger as _get_logger
+
+	_LOGGER_VERSION_BY_KEYWORD = True
+except ImportError:  # 1.43 to 1.45
+	from opentelemetry._logs import get_logger as _get_logger
+
+	_LOGGER_VERSION_BY_KEYWORD = False
 
 # GenAI semantic conventions (development status)
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
@@ -67,7 +78,11 @@ ACCEPT_ATTEMPT_NUMBER = "flowgentic.accept.attempt"
 ACCEPT_VALUE = "flowgentic.accept.value"
 
 tracer = trace.get_tracer("flowgentic", version("flowgentic"))
-logger = _logs.get_logger("flowgentic", version("flowgentic"))
+logger = (
+	_get_logger("flowgentic", version=version("flowgentic"))
+	if _LOGGER_VERSION_BY_KEYWORD
+	else _get_logger("flowgentic", version("flowgentic"))
+)
 meter = metrics.get_meter("flowgentic", version("flowgentic"))
 
 # Bucket boundaries, in seconds, that each histogram advises the SDK to use. The
