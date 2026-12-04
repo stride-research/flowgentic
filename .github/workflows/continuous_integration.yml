@@ -237,9 +237,10 @@ jobs:
           a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/flowgentic_a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc
 
   # flowgentic.remote against RHAPSODY's agent contract, as a user installs
-  # them: the wheel with the rhapsody extra, and RHAPSODY at the commit
-  # requirements-rhapsody-agents.txt pins, which no release has yet. The tests
-  # run on RHAPSODY's echo engine; the wheel never names the commit.
+  # them: the wheel, and RHAPSODY at the commit requirements-rhapsody-agents.txt
+  # pins, which no release has yet. flowgentic.remote's tests run on RHAPSODY's
+  # echo engine; the whole suite runs too, to catch what RHAPSODY's branch
+  # changes. The wheel never names the commit.
   tests_rhapsody_agents:
     runs-on: ubuntu-latest
     needs: lint_and_format
@@ -268,14 +269,13 @@ jobs:
           "import glob, sys, zipfile; w = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); m = next(n for n in w.namelist() if n.endswith('.dist-info/METADATA')); bad = [l for l in w.read(m).decode().splitlines() if l.startswith('Requires-Dist:') and ' @ ' in l]; print('direct references:', bad); sys.exit(bool(bad))"
 
       # The lock's versions as constraints, but for RHAPSODY's, which the pin replaces.
-      - name: Install the wheel with the rhapsody extra, and RHAPSODY's agent contract
+      - name: Install the wheel with the dev extra, and RHAPSODY's agent contract
         run: |
           uv export --frozen --extra dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/lock.txt"
           grep -vE '^rhapsody-py==' "$RUNNER_TEMP/lock.txt" > constraints.txt
           uv venv --python 3.12 remote
           uv pip install --python remote/bin/python -c constraints.txt \
-            "$(ls dist/*.whl)[rhapsody]" pytest pytest-asyncio opentelemetry-sdk \
-            -r requirements-rhapsody-agents.txt
+            "$(ls dist/*.whl)[dev]" -r requirements-rhapsody-agents.txt
 
       # With the contract required, a test that would skip for want of it fails.
       - name: Run flowgentic.remote's tests
@@ -284,6 +284,15 @@ jobs:
         run: |
           remote/bin/python -c "import rhapsody.backends.agents, importlib.metadata as m; print('rhapsody-py', m.version('rhapsody-py'))"
           remote/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/remote tests/unit/test_rhapsody_seam.py
+
+      # The three deselected tests read a RHAPSODY Session's internals, which
+      # RHAPSODY's branch changed: it keeps ended tasks by uid
+      # (retained_tasks) and no longer has Session._tasks.
+      - name: Run the whole suite
+        run: >-
+          remote/bin/python -m pytest -q -p no:cacheprovider tests/
+          --deselect tests/unit/scale/test_langgraph_tools.py::test_repeat_safety_and_retention
+          --deselect tests/unit/scale/test_langgraph_tools.py::test_a_task_description_keeps_no_payload_once_read
 
   # The suite on the lowest versions the dependency ranges allow, so the
   # floors in pyproject.toml stay true. The changed lock is not kept.

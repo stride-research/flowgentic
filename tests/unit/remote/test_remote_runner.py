@@ -402,7 +402,7 @@ async def test_aclose_stops_what_is_live_and_reports_what_did_not_stop(engine, s
     run.cancel()
     await asyncio.gather(run, return_exceptions=True)
     await runner.aclose(timeout=0.2)
-    assert runner.stats()["unstopped"] == {"a": "still on its way after 0.2 s"}
+    assert runner.stats()["unstopped"] == {"a": "its stop was still on its way after 0.2 s"}
     engine.stop_gate.set()
     await until(lambda: runner.stats()["agents_stopped"] == 1)
     assert runner.stats()["unstopped"] == {} and not held.is_set()
@@ -646,3 +646,274 @@ def test_records_outputs_and_errors_pickle():
     assert isinstance(pickle.loads(pickle.dumps(SessionEnded("s", agent_id="a"))), SessionEnded)
     assert pickle.loads(pickle.dumps(AgentNotStarted("n", agent_id="a"))).agent_id == "a"
     assert isinstance(TurnLimitExceeded("x"), RuntimeError)
+
+
+# --- edges: leaves, stops and the store's calls ------------------------------------------
+
+
+async def test_an_agent_that_leaves_while_its_last_stop_waits_keeps_its_state(tmp_path):
+    """It had finished, but its host records it as left: the next process
+    finds its state, and ends it with no turn sent."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    campaign, engine, session, runner = await allocation(store, tmp_path, then=turns_until(2))
+    engine.stop_gate = asyncio.Event()
+    host = AgentHost(runner, stagger=FAST, campaign=campaign)
+    await host.start()
+    host.submit(Agent("a", "go"))
+    await until(lambda: engine.stops)  # finished: its stop waits
+    report = await host.stop(leave=True)
+    engine.stop_gate.set()
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"left": 1}
+    assert campaign.store.keys() == ["remote/a"]
+
+    campaign, engine, session, runner = await allocation(store, tmp_path, then=turns_until(2))
+    outputs = {}
+    report = await AgentHost(runner, stagger=FAST, campaign=campaign, on_done=kept(outputs)).run([Agent("a", "go")])
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"done": 1}
+    assert [t.input for t in outputs["a"][1].turns] == ["go", "turn 1"]
+    assert engine.specs == [] and runner.stats()["turns_sent"] == 0
+    assert campaign.store.keys() == []
+
+
+@pytest.mark.parametrize("keep_failed", [True, False])
+async def test_a_put_that_fails_in_a_campaign_keeps_the_last_state_saved(tmp_path, keep_failed):
+    """The host makes the agent leave, whatever ``keep_failed``: the next
+    process goes on from the last turn saved, and sends the next again."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    campaign, engine, session, runner = await allocation(
+        store, tmp_path, then=turns_until(3), keep_failed=keep_failed
+    )
+    puts = []
+    put = campaign.store.put
+
+    def failing_put(key, value):
+        puts.append(len(value["turns"]))
+        if len(puts) == 2:
+            raise OSError("the disk is full")
+        put(key, value)
+
+    campaign.store.put = failing_put
+    report = await AgentHost(runner, stagger=FAST, campaign=campaign).run([Agent("a", "go")])
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"left": 1}
+    assert [t["input"] for t in campaign.store.get("remote/a")["turns"]] == ["go"]
+
+    campaign, engine, session, runner = await allocation(store, tmp_path, then=turns_until(3))
+    outputs = {}
+    report = await AgentHost(runner, stagger=FAST, campaign=campaign, on_done=kept(outputs)).run([Agent("a", "go")])
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"done": 1}
+    assert [t.input for t in outputs["a"][1].turns] == ["go", "turn 1", "turn 2"]
+    assert engine.specs[0].initial_messages == [user("go"), assistant("a re: go")]
+
+
+async def test_in_a_campaign_the_state_goes_once_the_end_is_recorded(tmp_path):
+    store = FileStore(tmp_path / "store", fsync=False)
+    campaign, engine, session, runner = await allocation(store, tmp_path)
+    seen = []
+
+    def done(result, output):
+        seen.append(campaign.store.keys())
+
+    report = await AgentHost(runner, stagger=FAST, campaign=campaign, on_done=done).run([Agent("a", "go")])
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"done": 1}
+    assert seen == [["remote/a"]]  # on_done comes before the record, the delete after
+    assert campaign.store.keys() == []
+
+
+async def test_a_finished_agent_holds_its_slot_until_the_engine_has_stopped_it(engine, session):
+    engine.stop_gate = asyncio.Event()
+    runner = RemoteRunner(session, spec_for())
+    host = AgentHost(runner, stagger=FAST, max_live_agents=1)
+    await host.start()
+    for i in range(2):
+        host.submit(Agent(f"agent-{i}", "go"))
+    await until(lambda: engine.stops)
+    await settle()
+    assert [s.agent_id for s in engine.specs] == ["agent-0"]  # the second waits for the slot
+    engine.stop_gate.set()
+    report = await host.stop()
+    await runner.aclose()
+    assert report.outcomes == {"done": 2} and engine.max_alive == 1
+
+
+async def test_a_cancelled_agent_has_its_state_deleted(engine, session):
+    engine.hold("turn 1")
+    runner = RemoteRunner(session, spec_for(), then=turns_until(2))
+    run = asyncio.ensure_future(runner.start(Agent("a", "go")))
+    await until(lambda: ("a", "turn 1") in engine.started)
+    assert runner.store.keys() == ["remote/a"]
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+    await runner.aclose()
+    assert runner.store.keys() == [] and runner.stats()["store_deletes"] == 1
+
+
+async def test_a_start_cancelled_on_its_way_is_stopped_once_it_has_started(engine, session):
+    engine.start_gate = asyncio.Event()
+    runner = RemoteRunner(session, spec_for())
+    run = asyncio.ensure_future(runner.start(Agent("a", "go")))
+    await until(lambda: engine.specs)
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+    engine.start_gate.set()
+    await runner.aclose()
+    stats = runner.stats()  # counted by the time aclose returns
+    assert (stats["agents_started"], stats["agents_stopped"], stats["turns_sent"]) == (1, 1, 0)
+    assert engine.agents == {"a": AgentState.STOPPED}
+
+
+async def test_aclose_stops_an_agent_whose_turn_runs(engine, session):
+    engine.hold("go")
+    runner = RemoteRunner(session, spec_for())
+    run = asyncio.ensure_future(runner.start(Agent("a", "go")))
+    await until(lambda: ("a", "go") in engine.started)
+    await runner.aclose()
+    assert engine.stops == [(["a"], 0.0)]
+    with pytest.raises(TurnFailed, match="agent stopped"):
+        await run
+
+
+async def test_an_agent_the_backend_reports_dead_starts_again(engine, session):
+    engine.quiet_end["turn 1"] = 1
+    runner = RemoteRunner(session, spec_for(), then=turns_until(2))
+    report, outputs = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"done": 1}
+    assert [t.uid.endswith("_r1") for t in outputs["a"][1].turns] == [False, True]
+    assert runner.stats()["sessions_ended"] == 1 and len(engine.specs) == 2
+
+
+async def test_partial_usage_is_counted(engine, session):
+    engine.partial.add("go")
+    runner = RemoteRunner(session, spec_for())
+    await run_agents(runner, [Agent("a", "go")])
+    stats = runner.stats()
+    assert stats["usage_partial"] == 1 and stats["model_calls"] == 1
+
+
+async def test_new_messages_that_start_after_the_prompt_are_kept_whole(tmp_path):
+    engine = Engine(prompt_in_new=False)
+    session = session_on(engine, tmp_path)
+    engine.end["turn 1"] = 1
+    runner = RemoteRunner(session, spec_for(), then=turns_until(2))
+    report, outputs = await run_agents(runner, [Agent("a", "go")])
+    await session.close()
+    output = outputs["a"][1]
+    assert output.turns[0].new_messages == (assistant("a re: go"),)
+    assert engine.specs[1].initial_messages == [user("go"), assistant("a re: go")]
+    assert engine.conversation("a") == output.messages
+
+
+async def test_the_store_is_called_off_the_event_loop_unless_told(engine, session):
+    import threading
+
+    threads = []
+
+    class Store(MemoryStore):
+        def put(self, key, value):
+            threads.append(threading.current_thread())
+            super().put(key, value)
+
+    for store_threads in (8, 0):
+        runner = RemoteRunner(session, spec_for(), store=Store(), store_threads=store_threads)
+        await run_agents(runner, [Agent(f"a{store_threads}", "go")])
+        await runner.aclose()
+    assert threads[0] is not threading.main_thread() and threads[1] is threading.main_thread()
+
+
+async def test_a_cancel_during_a_put_lets_the_put_end_then_deletes(engine, session):
+    import threading
+
+    gate, calls = threading.Event(), []
+
+    class Store(MemoryStore):
+        def put(self, key, value):
+            calls.append("put on its way")
+            gate.wait(10)
+            super().put(key, value)
+            calls.append("put")
+
+        def delete(self, key):
+            super().delete(key)
+            calls.append("delete")
+
+    runner = RemoteRunner(session, spec_for(), store=Store())
+    run = asyncio.ensure_future(runner.start(Agent("a", "go")))
+    await until(lambda: calls)
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+    gate.set()
+    await runner.aclose()
+    assert calls == ["put on its way", "put", "delete"] and runner.store.keys() == []
+
+
+@pytest.mark.parametrize("where", ["on_turn", "then"])
+async def test_a_listener_or_then_that_raises_fails_the_agent_and_stops_it(engine, session, where):
+    def broken(*args):
+        raise LookupError("broken")
+
+    runner = RemoteRunner(session, spec_for(), **{where: broken})
+    report, _ = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"failed": 1} and report.agents[0].error == "LookupError: broken"
+    assert engine.agents == {"a": AgentState.STOPPED} and runner.store.keys() == []
+
+
+async def test_runners_that_share_a_store_keep_their_states_under_their_prefixes(engine, session):
+    store = MemoryStore()
+    first = RemoteRunner(session, spec_for(), store=store, key_prefix="one/", then=turns_until(2))
+    second = RemoteRunner(session, spec_for(), store=store, key_prefix="two/", then=turns_until(2))
+    held = [engine.hold("turn 1")]
+    runs = [asyncio.ensure_future(r.start(Agent(i, "go"))) for r, i in ((first, "a"), (second, "b"))]
+    await until(lambda: {("a", "turn 1"), ("b", "turn 1")} <= engine.started)
+    assert store.keys() == ["one/a", "two/b"]
+    held[0].set()
+    await asyncio.gather(*runs)
+    assert store.keys() == []
+
+
+async def test_a_resumed_agent_at_its_turn_limit_fails_before_any_start(tmp_path):
+    store = FileStore(tmp_path / "store", fsync=False)
+    campaign, engine, session, runner = await allocation(store, tmp_path, then=turns_until(3))
+    engine.hold("turn 2")
+    host = AgentHost(runner, stagger=FAST, campaign=campaign)
+    await host.start()
+    host.submit(Agent("a", "go"))
+    await until(lambda: ("a", "turn 2") in engine.started)
+    await host.stop(leave=True)
+    await runner.aclose()
+    await session.close()
+
+    campaign, engine, session, runner = await allocation(
+        store, tmp_path, then=turns_until(3), max_turns=2, keep_failed=False
+    )
+    report = await AgentHost(runner, stagger=FAST, campaign=campaign).run([Agent("a", "go")])
+    await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"failed": 1}
+    assert report.agents[0].error.startswith("TurnLimitExceeded: agent 'a' asked for turn 3")
+    assert engine.specs == [] and campaign.store.keys() == []
+
+
+async def test_a_dragon_like_engine_in_a_campaign_keeps_or_deletes_by_keep_failed(tmp_path):
+    for keep_failed in (True, False):
+        store = FileStore(tmp_path / f"store-{keep_failed}", fsync=False)
+        campaign = Campaign(store, "c")
+        engine = Engine(history=False)
+        session = session_on(engine, tmp_path)
+        engine.end["turn 1"] = 1
+        runner = RemoteRunner(
+            session, spec_for(), store=campaign.store, then=turns_until(2), keep_failed=keep_failed
+        )
+        report = await AgentHost(runner, stagger=FAST, campaign=campaign).run([Agent("a", "go")])
+        await runner.aclose()
+        await session.close()
+        assert report.agents[0].error.startswith("SessionEnded:")
+        assert campaign.store.keys() == (["remote/a"] if keep_failed else [])

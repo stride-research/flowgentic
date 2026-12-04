@@ -27,6 +27,7 @@ LangChain instrumentation; see the end of this section.
 | `invoke_agent`, one per agent an agent host runs, with a `flowgentic.agent.suspend` event per suspension; see [the agent host's spans](#the-agent-hosts-spans) | Flowgentic |
 | `execute_tool <tool>`, one per call of a task or MCP tool from `flowgentic.tools`, and of an inline tool on the [agent loop](agent-loop.md); see [Tool placement](tools.md#what-it-reports) | Flowgentic |
 | `chat <model>`, one per model call through the fleet, its wait for admission, tries and outages included, or through the agent loop's transport, with the usage the server reported; see [Fleet](fleet.md#what-it-reports). With LangChain replicas and the LangChain instrumentation on, the instrumentation's `chat` span takes its place | Flowgentic |
+| `flowgentic.turn`, one per send of a turn of an agent that runs in an engine behind RHAPSODY's agent contract, with the turn's key, the send's uid and the turn's usage; see [Remote agents](remote-agents.md#what-it-reports) | Flowgentic |
 | `accept <name>`, one per call of `accept`, with an `accept.attempt <name>` span per attempt and a `gen_ai.evaluation.result` event per check that ran; see [Acceptance](acceptance.md) | Flowgentic |
 | `chat <model>`, `execute_tool <tool>`, `invoke_workflow <graph>` | OpenTelemetry's GenAI instrumentation for LangChain, with its OpenAI instrumentation |
 | `session`, `workflow`, `block`, `task` | RHAPSODY, once the application calls `flow.start_telemetry()` |

@@ -71,7 +71,7 @@ await session.close()
 - **`then(agent_id, record)`** gives the next turn's prompt after the turn
   `record`, or `None` to end the agent. It may be a coroutine function.
   Without it, each agent runs one turn. `max_turns` (20) bounds an agent's
-  turns.
+  turns over every process.
 - **`spec(agent)`** returns the agent's `AgentSpec`, whose `agent_id` is
   `agent.id`. It may be a coroutine function, and is called at each start of
   the agent. Settings only one engine has, such as `DragonAgentOptions` in
@@ -109,13 +109,18 @@ default. In a campaign, give the runner the campaign's store
 (`store=campaign.store`), so that an agent's state outlives its process:
 
 - An agent that leaves its process (`host.stop(leave=True)`) keeps its
-  state. The next process starts it from its conversation, and sends the turn
-  that was in flight again, with its key.
+  state, even if it had ended while its stop waited. The next process starts
+  it from its conversation, and sends the turn that was in flight again, with
+  its key; or, if `then` gives `None` after its last turn, ends it with no
+  turn sent.
 - An agent that finishes or is cancelled has its state deleted, once the
   host has recorded its end.
 - An agent that fails keeps its state, to debug or retry it, unless
   `keep_failed=False`.
-- A put that fails makes the agent leave, to resume from its last turn.
+- A put that fails makes the agent leave, whatever `keep_failed`, to resume
+  from the last turn saved.
+- A saved state of a version this runner does not read fails its agent, and
+  stays in the store.
 
 Out of a campaign, a failed agent's state is deleted too.
 
@@ -147,9 +152,11 @@ counted in `usage_partial`.
 A cancelled agent, or one that leaves, is stopped at once
 (`stop_agents(..., timeout=0)`): an engine may not cancel a turn that runs
 (the contract's D6), so the runner does not wait for it. An agent that ends by
-itself is stopped with `stop_timeout` (30 s). `await runner.aclose()` waits
-for the stops on their way and stops any agent still live. A new start of an
-agent id waits for its earlier stop.
+itself is stopped with `stop_timeout` (30 s), and holds its slot until the
+engine has stopped it. `await runner.aclose()` waits for the stops on their
+way, and stops any agent still live; a stop still on its way after its
+`timeout` is in `stats()`'s `unstopped`. A new start of an agent id waits for
+its earlier stop.
 
 ## What it reports
 

@@ -32,7 +32,8 @@ its id, its conversation, and its place in a campaign.
   A campaign's store (``Campaign.store``) keeps it across processes. The state
   is deleted when the agent finishes or is cancelled, kept when it leaves its
   process, and, in a campaign, kept when it fails, unless ``keep_failed`` is
-  False. The store's calls run off the event loop, as ``LoopRunner``'s do.
+  False. In a campaign, a put that fails makes the agent leave, from the last
+  state saved. The store's calls run off the event loop, as ``LoopRunner``'s do.
 - **Usage.** Each turn's ``task["usage"]`` (RHAPSODY's ``USAGE_KEYS``) goes in
   its record, and in ``stats()``'s sums. Its ``model_calls`` are added to the
   host's count of the agent's model requests, after the turn. A campaign's
@@ -226,6 +227,14 @@ class AgentNotStarted(RuntimeError):  # noqa: N818  # what happened, as StateNot
 		self.agent_id = agent_id
 		self.cause = cause
 
+	def __reduce__(self) -> tuple:
+		# The cause may hold the engine's objects: a pickled error keeps its text.
+		state = {
+			**self.__dict__,
+			"cause": None if self.cause is None else repr(self.cause),
+		}
+		return (type(self), self.args, state)
+
 
 class TurnFailed(RuntimeError):  # noqa: N818  # what happened
 	"""A turn ended FAILED: in the engine, with the agent's session going on,
@@ -372,6 +381,8 @@ class RemoteRunner:
 		self._pending: dict[str, set[asyncio.Future]] = {}
 		# The key of each agent's turn in flight.
 		self._in_turn: dict[str, str] = {}
+		# The stops on their way, by agent id.
+		self._stopping: dict[str, asyncio.Future] = {}
 		self._store_threads = store_threads
 		self._store_executor: ThreadPoolExecutor | None = None
 		self._store_finalizer: weakref.finalize | None = None
@@ -426,15 +437,7 @@ class RemoteRunner:
 		if state is None:
 			return await self.start(agent)
 		run = _run_of(agent, state)
-		if run.turns:
-			prompt = await self._next(agent.id, run.turns[-1])
-			if prompt is None:
-				# It had ended, but its end was not recorded before its process did.
-				await self._dispose(run, "finished")
-				return Finished(_output(run))
-		else:
-			prompt = _first_prompt(agent.input)
-		return await self._run(run, prompt)
+		return await self._run(run, None if run.turns else _first_prompt(agent.input))
 
 	async def saved(self, agent_id: str) -> bool:
 		"""Whether the store holds the agent's state. It reads the state, and
@@ -476,10 +479,19 @@ class RemoteRunner:
 
 	# --- a run --------------------------------------------------------------------
 
-	async def _run(self, run: _Run, prompt: str) -> Step:
+	async def _run(self, run: _Run, prompt: str | None) -> Step:
+		"""Run the agent's turns from ``prompt``; None goes on from its last
+		turn, with the prompt ``then`` gives after it."""
 		agent_id = run.agent.id
 		outcome = "failed"
 		try:
+			if prompt is None:
+				prompt = await self._next(agent_id, run.turns[-1])
+				if prompt is None:
+					# It had ended, but its end was not recorded before its process did.
+					outcome = "finished"
+					return Finished(_output(run))
+			self._check_turns(run)
 			await self._start_agent(run)
 			while True:
 				record = await self._turn(run, prompt)
@@ -490,6 +502,10 @@ class RemoteRunner:
 			return Finished(_output(run))
 		except asyncio.CancelledError:
 			outcome = "left" if _agents.leaving() else "cancelled"
+			raise
+		except StateNotSaved:
+			# Its host makes it leave: the state its last put saved stands.
+			outcome = "left"
 			raise
 		finally:
 			await self._end(run, outcome)
@@ -509,6 +525,12 @@ class RemoteRunner:
 		try:
 			if stop is not None:
 				await asyncio.wait({stop})  # its outcome is counted in ``_stopped``
+		except asyncio.CancelledError:
+			if _agents.leaving():
+				# Its host records it as left, not ended: its state stands, and
+				# the next process finds it ended (``then`` gives None) or goes on.
+				outcome = "left"
+			raise
 		finally:
 			await self._dispose(run, outcome)
 
@@ -517,9 +539,14 @@ class RemoteRunner:
 		state to delete goes once the host has recorded the end, so a process
 		killed in between finds the state or the end."""
 		agent_id = run.agent.id
-		if not run.stored or outcome == "left":
+		keep = outcome == "left" or (
+			outcome == "failed" and self.keep_failed and _agents.durable()
+		)
+		if keep:
 			return
-		if outcome == "failed" and self.keep_failed and _agents.durable():
+		# No run sends its turn in flight again: a new run takes a new token.
+		self._sends.pop(f"{run.token}/{len(run.turns)}", None)
+		if not run.stored:
 			return
 		if _agents.durable() and _agents.at_agent_end(
 			agent_id, partial(self._delete_later, agent_id)
@@ -628,10 +655,13 @@ class RemoteRunner:
 			self._agents.stop_agents([agent_id], timeout=timeout)
 		)
 		self._track(agent_id, stop)
+		self._stopping[agent_id] = stop
 		stop.add_done_callback(partial(self._stopped, agent_id))
 		return stop
 
 	def _stopped(self, agent_id: str, stop: asyncio.Future) -> None:
+		if self._stopping.get(agent_id) is stop:
+			del self._stopping[agent_id]
 		if stop.cancelled():
 			why = "its stop was cancelled"
 		elif (exc := stop.exception()) is not None:
@@ -652,12 +682,8 @@ class RemoteRunner:
 		"""Send the agent's next turn until it ends DONE, starting the agent
 		again after a session that ended, while restarts are left."""
 		agent_id = run.agent.id
+		self._check_turns(run)
 		n = len(run.turns)
-		if n >= self.max_turns:
-			raise TurnLimitExceeded(
-				f"agent {agent_id!r} asked for turn {n + 1}, past max_turns="
-				f"{self.max_turns}"
-			)
 		key = f"{run.token}/{n}"
 		while True:
 			_agents.check_bound()
@@ -716,6 +742,14 @@ class RemoteRunner:
 			run.restarted += 1
 			run.restarts += 1
 			self.restarts += 1
+
+	def _check_turns(self, run: _Run) -> None:
+		n = len(run.turns)
+		if n >= self.max_turns:
+			raise TurnLimitExceeded(
+				f"agent {run.agent.id!r} asked for turn {n + 1}, past max_turns="
+				f"{self.max_turns}"
+			)
 
 	async def _send(
 		self, agent_id: str, prompt: str, key: str, uid: str
@@ -965,24 +999,32 @@ class RemoteRunner:
 		loop = asyncio.get_running_loop()
 
 		async def drain() -> None:
+			# Until every call has ended and its callbacks have run: a call
+			# that ends untracks itself, then is counted (``_stopped``).
 			while (left := end - time.monotonic()) > 0:
-				calls = {
+				calls = [
 					c
 					for calls in self._pending.values()
 					for c in calls
-					if c.get_loop() is loop and not c.done()
-				}
+					if c.get_loop() is loop
+				]
 				if not calls:
 					return
-				await asyncio.wait(calls, timeout=left)
+				waiting = {c for c in calls if not c.done()}
+				if waiting:
+					await asyncio.wait(waiting, timeout=left)
+				else:
+					await asyncio.sleep(0)
 
 		await drain()
 		for agent_id in sorted(self._live):
 			self._stop(agent_id, 0.0)
 		await drain()
-		for agent_id, calls in self._pending.items():
-			if any(not c.done() for c in calls) and agent_id not in self.unstopped:
-				self.unstopped[agent_id] = f"still on its way after {timeout} s"
+		for agent_id, stop in self._stopping.items():
+			if stop.get_loop() is loop and not stop.done():
+				self.unstopped[agent_id] = (
+					f"its stop was still on its way after {timeout} s"
+				)
 		self.close()
 
 	def close(self) -> None:

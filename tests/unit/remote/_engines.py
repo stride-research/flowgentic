@@ -39,17 +39,27 @@ class Engine(echo_agent.EchoAgentBackend):
       engine does until its ``AgentSpec`` takes one (D5).
     - ``end[prompt] = k``: the next k turns with that prompt end their agent's
       session: the agent is DEAD, and the turn FAILED with ``session_ended``.
+      ``quiet_end[prompt] = k`` does the same without ``session_ended``: only
+      the agent's state says so.
     - ``fail[prompt] = k``: the next k turns with that prompt fail, and the
       agent goes on.
-    - ``no_usage``: prompts whose turn reports no usage.
+    - ``no_usage``: prompts whose turn reports no usage; ``partial``: prompts
+      whose turn reports partial usage.
+    - ``prompt_in_new=False``: ``new_messages`` start after the prompt, as the
+      contract asks since radical-cybertools/rhapsody#195.
+    - ``start_gate``, set, holds every start until it is set.
     - ``refuse_stop``: ids whose stop reports a failure; ``stop_gate``, set,
       holds every stop until it is set.
     - ``max_alive``: the most agents alive at once, after a start.
     """
 
-    def __init__(self, name: str = "agents", *, history: bool = True) -> None:
+    def __init__(self, name: str = "agents", *, history: bool = True, prompt_in_new: bool = True) -> None:
         super().__init__(name)
         self.history = history
+        self.prompt_in_new = prompt_in_new
+        self.quiet_end: dict[str, int] = {}
+        self.partial: set[str] = set()
+        self.start_gate: asyncio.Event | None = None
         self.specs: list[AgentSpec] = []
         self.stops: list[tuple[list[str], float | None]] = []
         self.end: dict[str, int] = {}
@@ -70,6 +80,8 @@ class Engine(echo_agent.EchoAgentBackend):
     async def start_agents(self, specs):
         specs = self._check_specs(specs)
         self.specs.extend(specs)
+        if self.start_gate is not None:
+            await self.start_gate.wait()
         refused = {}
         if not self.history:
             refused = {
@@ -100,6 +112,10 @@ class Engine(echo_agent.EchoAgentBackend):
             self.end[prompt] -= 1
             self._end_session(agent, task)
             return
+        if self.quiet_end.get(prompt, 0) > 0:
+            self.quiet_end[prompt] -= 1
+            self._end_session(agent, task, flag=False)
+            return
         if self.fail.get(prompt, 0) > 0:
             self.fail[prompt] -= 1
             try:
@@ -117,6 +133,11 @@ class Engine(echo_agent.EchoAgentBackend):
         def callback(task, state):
             if state == "DONE" and task.get("prompt") in self.no_usage:
                 task["usage"] = None
+            if state == "DONE" and task.get("prompt") in self.partial:
+                task["usage"] = {**task["usage"], "partial": True}
+            if state == "DONE" and not self.prompt_in_new:
+                result = task["return_value"]
+                result.new_messages = result.new_messages[1:]
             func(task, state)
 
         super().register_callback(callback)
@@ -125,11 +146,11 @@ class Engine(echo_agent.EchoAgentBackend):
         if self.stop_gate is not None:
             await self.stop_gate.wait()
 
-    def _end_session(self, agent, task) -> None:
+    def _end_session(self, agent, task, flag: bool = True) -> None:
         agent_id = agent.spec.agent_id
         agent.state = AgentState.DEAD
         task["return_value"] = TurnResult(
-            agent_id, agent.turns, None, "the session ended", session_ended=True
+            agent_id, agent.turns, None, "the session ended", session_ended=flag
         )
         task["exception"] = TaskExecutionError(task["uid"], "the agent's session ended")
         self._callback_func(task, "FAILED")
