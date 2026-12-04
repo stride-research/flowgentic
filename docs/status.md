@@ -46,6 +46,11 @@ installs beside RHAPSODY 0.8 and AsyncFlow 0.8. An application on 0.7.0 needs
 no change, unless it gives the loop a store of its own that is not
 thread-safe; the [changelog](changelog.md) says why.
 
+0.7.2 fixes one bug: Flowgentic imports with opentelemetry-api 1.46.0, which
+takes the Logs API's `get_logger` version by keyword only, and no longer imports
+the deprecated module `opentelemetry._logs`. An application on 0.7.1 needs no
+change.
+
 [Agents at scale](guides/agents-at-scale.md) shows the parts together, in an
 example that runs on a laptop, with or without LangGraph. Their interfaces
 may still change before 1.0, as the changelog will say.
@@ -94,7 +99,7 @@ run, and a graph that should change between runs is built anew as a
 Tested environment, from `uv.lock`: httpx 0.29.0, openai 3.60.0, LangGraph
 1.2.24, langgraph-checkpoint 4.3.2, langchain-core 1.8.5, langchain 1.5.2,
 rhapsody-py 0.8.0, mcp 2.3.0, radical-asyncflow 0.8.0, academy-py 1.0.0, and
-the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.45.2. CI runs the
+the OpenTelemetry API, SDK and OTLP/HTTP exporter 1.46.1. CI runs the
 test suite on Python 3.11, 3.12 and 3.13, and on Python 3.11 with the lowest
 versions the dependency ranges allow; it also installs the wheel with the
 `agents` extra alone, without LangGraph, LangChain or the `openai` SDK, and
@@ -288,9 +293,9 @@ The AsyncFlow path:
       from the caller's.
     - No cost that a provider reports is recorded.
     - Acceptance's evaluation events are log records, emitted through Python's
-      OpenTelemetry Logs API, which still lives in the module
-      `opentelemetry._logs`. An application sees them only once it configures
-      a logger provider.
+      OpenTelemetry Logs API, public as `opentelemetry.logs` from
+      opentelemetry-api 1.46 (`opentelemetry._logs` before). An application
+      sees them only once it configures a logger provider.
     - RHAPSODY's Dragon-vLLM endpoint reports word counts as token counts.
 - Live runs of the design-pattern examples need a model provider and
   credentials. CI runs three of them with a scripted chat model in place of the

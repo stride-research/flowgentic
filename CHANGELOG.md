@@ -387,6 +387,26 @@ agent sooner than 0.7.1 did.
   history of the checkpoint it copies: a kept one with the same parent and
   the same channel versions.
 
+## [0.7.2] - 2026-12-04
+
+Flowgentic imports with every opentelemetry-api its range allows, 1.46.0
+included, and no longer imports the Logs API's deprecated module.
+
+### Fixed
+
+- **Flowgentic imports with opentelemetry-api 1.46.** opentelemetry-api 1.46.0
+  (4 Dec 2026) made the version argument of the Logs API's `get_logger`
+  keyword-only, so importing `flowgentic.loop`, `flowgentic.tools`,
+  `flowgentic.host` or `flowgentic.acceptance` raised `TypeError: get_logger()
+  takes 1 positional argument but 2 were given`. 1.46.1, released the same day,
+  takes the version positionally again, but deprecates the module
+  `opentelemetry._logs`, which 0.7.1 imports: it warns, fails under
+  `-W error`, and breaks once OpenTelemetry removes the module. Flowgentic now
+  takes `get_logger` from the public `opentelemetry.logs` when it exists, with
+  the version by keyword, and from `opentelemetry._logs` before 1.46. A test
+  checks the keyword-only call; the suite passes on opentelemetry-api 1.43.0
+  (the lowest versions) and 1.46.1 (the lock, which moves to 1.46.1).
+
 ## [0.7.1] - 2026-11-30
 
 Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra
@@ -1796,7 +1816,8 @@ on `main`.
   - Each test matrix job runs its own Python with the dev extra.
   - The bandit job runs again.
 
-[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/stride-research/flowgentic/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/stride-research/flowgentic/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/stride-research/flowgentic/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/stride-research/flowgentic/compare/v0.5.1...v0.6.0
