@@ -65,7 +65,9 @@ predate this changelog, so their changes are not listed here.
   stops and its agents leave. Of two processes that open at once, the later
   claim wins, and the other mostly gets `CampaignHeld` before it writes. A
   process that renews no lease for its `ttl` is stale too. `stop()` ends the
-  lease, even when the host fails to stop. Documented in "Holding a
+  lease, even when the host fails to stop, and leaves the campaign to its
+  caller, who closes it (`Campaign.close()`, the last step of an
+  allocation's end) to end its threads. Documented in "Holding a
   campaign, one process at a time" on the Campaigns page.
 - **A store on a service** (`flowgentic.store.service`).
   `python -m flowgentic.store.service --root DIR` serves a `FileStore` to the
@@ -94,7 +96,8 @@ predate this changelog, so their changes are not listed here.
   host keeps in the meta whether its runner reads messages and its cap on
   live agents: a holder with no host refuses a message the last host's
   runner would not read, and takes that cap as the ceiling of
-  `max_live_agents`.
+  `max_live_agents`. Each look closes the campaign objects it makes, so their
+  threads end with it.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
   `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),

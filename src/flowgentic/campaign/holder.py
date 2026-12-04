@@ -273,7 +273,10 @@ class Holder:
 	async def stop(self, *, leave: bool = True) -> HostReport | None:
 		"""Stop applying commands, and stop the host, if it runs: its agents
 		leave, to go on under the next holder, or, with ``leave=False``, run
-		to their ends first. The host's report; ``None`` without a host."""
+		to their ends first. The host's report; ``None`` without a host.
+
+		The lease goes; the campaign stays its caller's, to flush and read,
+		and to close (``Campaign.close``) once the process is done with it."""
 		if self._ending is None:
 			if not self._open:
 				raise RuntimeError("this holder does not hold its campaign")

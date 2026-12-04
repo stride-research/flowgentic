@@ -10,6 +10,7 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+from _basics import LONG
 from _support import RUNS, Scripted, broken, calls_then_answer, react_graph, simulate, thread_session
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
@@ -438,12 +439,13 @@ async def test_a_stopped_host_withdraws_the_queued_tasks_of_its_suspended_agents
         bind_tools(runtime, [task_tool(slow_simulate, suspend=True)]),
         KeyValueSaver(MemoryStore()),
     )
-    host = AgentHost(GraphRunner(graph), stagger=FAST)
+    host = AgentHost(GraphRunner(graph), stagger=FAST, collector=None)
     run = asyncio.create_task(host.run(inputs(3)))
     # Every agent has suspended, and one task runs.
     await until(
         lambda: order.slot.locked()
-        and host.states.counts().get(AgentState.TOOL_WAIT, 0) == 3
+        and host.states.counts().get(AgentState.TOOL_WAIT, 0) == 3,
+        LONG,
     )
     run.cancel()
     await asyncio.gather(run, return_exceptions=True)

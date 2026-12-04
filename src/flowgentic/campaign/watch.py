@@ -261,7 +261,13 @@ class Watcher:
 		every agent has ended), ``failing`` (``max_failures`` jobs in a row
 		were lost), ``submitted`` (a job), or ``unknown`` (the queue could
 		not be read)."""
-		reader = Campaign(self.store, self.name)
+		with contextlib.ExitStack() as made:
+			# The campaign objects it makes end their threads with it: a
+			# watcher looks for as long as the campaign lasts.
+			return await self._look(made)
+
+	async def _look(self, made: contextlib.ExitStack) -> str:
+		reader = made.enter_context(contextlib.closing(Campaign(self.store, self.name)))
 		if await reader.lease() is not None:
 			return "held"
 		watch = await reader._call("get", reader.prefix + "watch", None) or {}
@@ -328,7 +334,9 @@ class Watcher:
 				failures,
 			)
 			return "failing"
-		campaign = Campaign(self.store, self.name)
+		campaign = made.enter_context(
+			contextlib.closing(Campaign(self.store, self.name))
+		)
 		holder = Holder(campaign, None, every=3600.0, ttl=self.ttl)
 		try:
 			await holder.start()  # applies the commands waiting
@@ -394,29 +402,29 @@ class Watcher:
 		"""Hold the campaign a moment to log the last job lost and that the
 		watcher submits no more; the epoch it held, or ``None`` if a process
 		holds it."""
-		campaign = Campaign(self.store, self.name)
-		holder = Holder(campaign, None, every=3600.0, ttl=self.ttl)
-		try:
-			await holder.start()
-		except CampaignHeld:
-			return None
-		try:
-			self._note_lost(campaign, watch)
-			campaign.note(
-				"resume_jobs_stopped",
-				actor="watcher",
-				failures=failures,
-				reason=f"{failures} resume jobs in a row were lost: send a wake "
-				"command to submit another",
-			)
-		finally:
-			await holder.stop()
-		return campaign.epoch
+		with contextlib.closing(Campaign(self.store, self.name)) as campaign:
+			holder = Holder(campaign, None, every=3600.0, ttl=self.ttl)
+			try:
+				await holder.start()
+			except CampaignHeld:
+				return None
+			try:
+				self._note_lost(campaign, watch)
+				campaign.note(
+					"resume_jobs_stopped",
+					actor="watcher",
+					failures=failures,
+					reason=f"{failures} resume jobs in a row were lost: send a wake "
+					"command to submit another",
+				)
+			finally:
+				await holder.stop()
+			return campaign.epoch
 
 	async def _keep_watch(self, watch: Mapping) -> None:
 		# Not the holder's to write: the watcher's own, at any epoch.
-		writer = Campaign(self.store, self.name)
-		await writer._call("put", writer.prefix + "watch", dict(watch))
+		with contextlib.closing(Campaign(self.store, self.name)) as writer:
+			await writer._call("put", writer.prefix + "watch", dict(watch))
 
 
 def _store(args: argparse.Namespace) -> KeyValueStore:
