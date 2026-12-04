@@ -334,6 +334,7 @@ host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campai
 async with Holder(campaign, host) as holder:  # leaves its agents at the end
     await holder.resume_agents()  # those that have not ended
     await holder.idle()  # until none is live, or each waits for a human
+campaign.close()  # its threads: the holder releases its lease, not the campaign
 ```
 
 Elsewhere, `await Campaign(store, "screen").send(kind, actor=..., ...)` sends
