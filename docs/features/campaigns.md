@@ -260,8 +260,8 @@ owner, limits and settings), `agents/<id>` (one record per agent),
 keeps its agents' state, and, for its holder (below), `events/<key>` (the
 commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
 messages not read for good yet) and `applied` (the command being closed);
-then `epochs/<number>` (one per process that opened it) and `lease` (the
-holder's, below).
+then `epochs/<number>` (one per process that opened it), `lease` (the
+holder's, below) and `watch` (the watcher's last job).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -347,7 +347,7 @@ in the order sent, and logs its outcome under the command's key:
 | `answer` | `agent`, `call_id` (the tool call's id, or a graph's interrupt id), `decision` (`approved` or `denied`), `note`, and, to check it, `escalation` | `decision`. Once each escalation of the agent is decided, it goes on. An agent loop's goes on from its history: each call's result is `Approved by the user.` or `Denied by the user.`, then the note. A graph's resumes the thread its checkpointer kept: each question's `interrupt()` returns `{"decision": "approved" or "denied", "note": ...}`. |
 | `limits` | each limit's new value | `limits_changed`: the values, and those before. Any limit with a ceiling, from 1 up to it, such as `max_model_calls`, `max_agents` and `max_live_agents`. A `max_live_agents` ceiling in the meta replaces the host's cap, raising it too; with none, the host's cap when the holder starts is the ceiling. |
 | `cancel` | `agent` | `cancel`: a live or waiting agent ends as `cancelled`; a recorded one is recorded `cancelled`. |
-| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold, and an interrupted one whose escalations are all decided goes on from them, as after an `answer` (`reopened`). With no host, `woken` is empty and `waiting` names the agents that have not ended, for the next host. |
+| `wake` | `agent`, or none for all | `wake`: the host gets those that have not ended and that it does not hold, and an interrupted one whose escalations are all decided goes on from them, as after an `answer` (`reopened`). With no host, `woken` is empty and `waiting` names the agents that have not ended, for the next host: the watcher submits a job, even after jobs that were lost. |
 
 A command the holder cannot apply is logged as `refused`, with its kind and
 why. An agent that has made its `max_model_calls` cannot go on: a message or
@@ -435,6 +435,11 @@ agents leave; `stop(leave=False)` lets them end first, and waits for the log.
 A holder takes a host whose `LoopRunner` has no inbox of its own, started
 with `start()` or not running: not one running `run` or `run_indexed`.
 Another runner's agents are sent no messages: a `message` to one is refused.
+A holder with a host keeps in the meta whether its runner reads messages,
+and its cap on live agents. A holder with no host keeps messages for the
+next host, but refuses them when the last host's runner read none, and
+takes the last host's cap as the ceiling of `max_live_agents`, if the
+campaign's author set none.
 
 ## Holding a campaign, one process at a time
 
@@ -526,6 +531,83 @@ that is not a socket. Stopping the service closes its clients' connections:
 a client's next call connects again. `ServiceStore.close()` closes every
 connection of the client, and a process forked from one that used it makes
 its own. A value too large for a frame, about 750 MiB, is a `ValueError`.
+
+## The watcher: resume jobs
+
+Between jobs nothing runs a campaign. The watcher submits the next job when
+its agents need one: when commands wait, or agents have not ended, and no
+process holds the campaign and no job of it is queued. Run one per
+campaign, where it may stay, such as on a login node, or once a minute with
+`--once` from `scrontab` or cron. The job's batch script comes last, but for
+sbatch's options, which follow it:
+
+```bash
+python -m flowgentic.campaign.watch --root ~/campaigns --campaign screen \
+    job.sbatch --partition=PARTITION --time=02:00:00
+```
+
+`--service ADDR --token-file FILE` watches a campaign on the store service
+instead. At each look the watcher reads the lease and its own record, then
+runs one `squeue`. If none stops it, it holds the campaign for a moment,
+with a `Holder` that has no host, which applies the commands waiting to the
+records, keeps messages for the next host, and reopens agents a message or
+an answer calls for. Holding, it reads its record again: a job another
+watcher submitted meanwhile ends the look. Then it logs `resume_job`, with
+the job's name and the agents that have not ended, notes in its record
+that it submits a job (a second watcher's look then finds the job on its
+way), releases the campaign, and submits the job with `sbatch`, named
+`flowgentic-<campaign>-e<epoch>` after the epoch it expects the job to take:
+another process may take that epoch first. It submits nothing if a process
+took the campaign over meanwhile.
+
+The job inherits the watcher's environment, with `FLOWGENTIC_CAMPAIGN`,
+`FLOWGENTIC_EPOCH` and `FLOWGENTIC_JOB_DIR`, the batch script's directory,
+added, and without the Slurm variables of a job the watcher runs in, as
+under `scrontab`. sbatch's options may not set the job's name, its
+environment or its cluster: the watcher sets the first two, and its
+`squeue` sees one cluster. The watcher runs `squeue` without the user's
+`SQUEUE_*` variables, and takes no campaign whose name has a comma, a `|` or
+a control character.
+
+The job is the author's: a program that holds the campaign with its host,
+resumes the agents, and leaves when they are idle or its time is nearly up,
+as `examples/campaign-watch/job.py` does. Its `job.sbatch` asks Slurm for a
+TERM a minute before the time limit (`#SBATCH --signal=B:TERM@60`), and
+`exec`s Python, which gets it:
+
+```python
+campaign = Campaign(FileStore("/project/campaigns"), os.environ["FLOWGENTIC_CAMPAIGN"])
+host = AgentHost(LoopRunner(model, tools, store=campaign.store), campaign=campaign)
+async with Holder(campaign, host) as holder:  # leaves at the end
+    await holder.resume_agents()
+    idle = asyncio.ensure_future(holder.idle())
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, idle.cancel)
+    with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        await asyncio.wait_for(idle, timeout=3_000)  # before the job's limit
+```
+
+With no process holding the campaign, nothing runs its agents' tasks: the
+job runs again those whose outcomes are not kept. A job killed before it
+leaves holds its lease until it lapses (`ttl`, 60 seconds by default); the
+watcher then submits the next.
+
+A job is lost when no agent's record was written under its epoch, or a
+later one: its script failed, or it was killed each time before any agent
+suspended, ended or left. The next look logs it as `resume_job_lost`. After
+three in a row (`--max-failures`) the watcher logs `resume_jobs_stopped`,
+with the failures, and submits no more until a `wake` command comes; an
+agent's record written meanwhile, by a job `squeue` could not see, ends that
+too. A job pending for a reason that may never let it run, such as a hold,
+is warned about at each look.
+
+What a look costs: a read of the lease and of the watcher's record, and an
+`squeue`, while a process holds the campaign or its job waits. With no job
+queued, a listing of the commands and of the agents, and a read of the
+meta; the agents' records are read only when they may have changed since a
+look found them all ended, or to check a job's progress. A look that
+submits a job also takes an epoch, reads the watcher's record again, and
+logs `campaign_opened`, `resume_job` and `campaign_left`, after the outcomes
+of the commands it applied.
 
 ## Limits
 

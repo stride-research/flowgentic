@@ -59,7 +59,8 @@ Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
 ``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
 ``tasks/<task key>``, ``state/``, the runner's, and the holder's:
 ``events/<command key>``, ``log/<number>``, ``inbox/<id>/<command key>`` and
-``applied``. A record is a dict of
+``applied``; ``epochs/<number>`` and ``lease``; and the watcher's ``watch``
+(``flowgentic.campaign.watch``). A record is a dict of
 plain values, so that a later version reads its fields; its input, output,
 interruptions and task values are pickled as they are, and reading them needs
 their classes, Flowgentic's ``LoopOutput`` and ``Interruption`` among them.
@@ -324,6 +325,8 @@ class Campaign:
 		self.uid: str | None = None
 		self.limits: dict[str, Any] = {}
 		self.settings: dict[str, Any] = {}
+		# What a holder with a host kept of it, for a holder with none.
+		self.last_host: dict[str, Any] = {}
 		# The holder that keeps the log and hears of each record written.
 		self._listener: Any = None
 		self._loop: asyncio.AbstractEventLoop | None = None  # where it opened
@@ -431,6 +434,7 @@ class Campaign:
 		self.uid = meta["uid"]
 		self.limits = dict(meta.get("limits") or {})
 		self.settings = dict(meta.get("settings") or {})
+		self.last_host = dict(meta.get("host") or {})
 		if ttl is None:
 			ttl = self.ttl  # the lease it holds, for its new epoch now
 		if ttl is not None:
@@ -630,6 +634,16 @@ class Campaign:
 		await self._call("put", self.prefix + "meta", meta)
 		self.settings = dict(meta["settings"])
 		return was
+
+	async def keep_host(self, facts: Mapping[str, Any]) -> None:
+		"""Keep ``facts`` of the host that runs the campaign's agents in the
+		meta, for a holder with no host (``last_host``): whether its runner
+		reads messages (``reads_messages``), and its cap on live agents
+		(``max_live_agents``). For the campaign's holder."""
+		meta = await self.meta() or {"name": self.name, "created": time.time()}
+		meta["host"] = dict(facts)
+		await self._call("put", self.prefix + "meta", meta)
+		self.last_host = dict(facts)
 
 	def token(self, agent_id: str) -> str | None:
 		"""The token a runner keys the agent's calls by, the same in every

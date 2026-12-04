@@ -28,7 +28,8 @@ applies each once, in the order sent:
 - ``cancel``: ends an agent as ``cancelled``.
 - ``wake``: gives the host an agent, or all, that has not ended, and reopens
   an interrupted one whose escalations are all decided, as when it is
-  answered.
+  answered; with no host, names them, for the job a watcher submits
+  (``flowgentic.campaign.watch``).
 
 An agent reopened by a message, an answer or a wake starts again from what
 it goes on from (``AgentRecord.restart``): the host deletes its runner's
@@ -215,6 +216,17 @@ class Holder:
 			if host is not None:
 				self.ceilings.setdefault("max_live_agents", host.max_live_agents)
 				host.max_live_agents = self._limit("max_live_agents")
+				await c.keep_host(
+					{
+						"reads_messages": self._reads,
+						"max_live_agents": self.ceilings["max_live_agents"],
+					}
+				)
+			elif c.last_host.get("max_live_agents") is not None:
+				# The next host's, as the last one had it.
+				self.ceilings.setdefault(
+					"max_live_agents", c.last_host["max_live_agents"]
+				)
 			await self._recover()
 			for agent_id, key, data in await c.messages():
 				self._pending.setdefault(agent_id, []).append((key, data))
@@ -563,6 +575,11 @@ class Holder:
 		if not self._reads and self.host is not None:
 			raise _Refused("the host's runner reads no messages: it has no inbox")
 		c = self.campaign
+		if self.host is None and c.last_host.get("reads_messages") is False:
+			raise _Refused(
+				"the runner of the campaign's last host read no messages: it has no "
+				"inbox"
+			)
 		data = await c._call("get", c.agent_key(agent_id), None)
 		if not isinstance(data, dict):
 			if self.host is None or not self.host.holds(agent_id):

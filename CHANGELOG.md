@@ -79,6 +79,22 @@ predate this changelog, so their changes are not listed here.
   10 s to send the token, and the service keeps 1,024 connections at most.
 - `FileStore.create` on a filesystem with no hard links makes the key's file
   only if absent, and takes it away if its write fails.
+- **The watcher** (`flowgentic.campaign.watch`).
+  `python -m flowgentic.campaign.watch --root DIR --campaign NAME job.sbatch
+  [sbatch's options]` submits a campaign's resume job with `sbatch` when
+  commands wait or agents have not ended, no process holds the campaign and
+  no job of it is queued or on its way; `--once` looks once, for `scrontab`
+  or cron. It applies the commands waiting first, with a `Holder` that has
+  no host, and logs `resume_job`. A job under whose epoch no agent's record
+  is written is lost (`resume_job_lost`); after three in a row the watcher
+  logs `resume_jobs_stopped` and submits no more until a `wake` command. The
+  job gets `FLOWGENTIC_CAMPAIGN`, `FLOWGENTIC_EPOCH` and `FLOWGENTIC_JOB_DIR`
+  in its environment. `examples/campaign-watch` has a resume job that leaves
+  before its time limit, and a script that sends commands. A holder with a
+  host keeps in the meta whether its runner reads messages and its cap on
+  live agents: a holder with no host refuses a message the last host's
+  runner would not read, and takes that cap as the ceiling of
+  `max_live_agents`.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
   `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),
