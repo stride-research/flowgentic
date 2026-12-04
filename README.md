@@ -108,7 +108,7 @@ LangGraph execution adapter (`LangGraphIntegration`) is frozen. New
 applications can bind agents with `bind_agent`, or run LangGraph on AsyncFlow
 directly.
 
-0.7.1 requires Python 3.11 or later, and installs each path's dependencies as
+0.7.2 requires Python 3.11 or later, and installs each path's dependencies as
 an extra.
 
 | Path | Agent framework | Runs tasks on | Python |
@@ -255,7 +255,7 @@ holds the metadata, and GitHub's "Cite this repository" menu turns it into APA
 or BibTeX:
 
 > Alsaadi, A., Amirghofran, Y., Barbero, C., Cordovez, D., Dominguez, J.,
-> Oliveros, D., & Turilli, M. (2026). *Flowgentic* (Version 0.7.1) [Computer
+> Oliveros, D., & Turilli, M. (2026). *Flowgentic* (Version 0.7.2) [Computer
 > software]. https://github.com/stride-research/flowgentic
 
 ## License
