@@ -33,12 +33,12 @@ one ``AgentClient``, which the application starts and closes:
   or an event loop that ends leaves the callee's task running, for a caller
   that resumes to fetch. The runtime cancels the task when it gives the call
   up, with ``cancel``: the task the runtime names, the call's latest if a
-  resubmission gave it another, and any it gets after. A ``send`` given up
-  before the endpoint had the task, at the call's deadline or with the run
-  that sent it, cancels the task once its id comes, unless the call is sent
-  again meanwhile. Any other cancel of a ``send``, as when the event loop
-  ends or the run leaves its host, leaves the task to run on, and the call
-  sent again under its key attaches to it.
+  resubmission gave it another, and any it gets after. A ``send`` cut off at
+  its call's deadline, before the endpoint had the task, cancels the task
+  once its id comes, unless the call is sent again meanwhile. Any other
+  cancel of a ``send``, as when the event loop ends or the run leaves its
+  host, leaves the task to run on, and the call sent again under its key
+  attaches to it.
 - **``fetch`` in another process**, as after the caller resumed elsewhere,
   asks the endpoint its task id names (``GetTask``): a task it no longer keeps
   is ``lost``, and is never sent again; an ended one gives its reply; one
@@ -71,7 +71,7 @@ from typing import Any
 from flowgentic._agents import ToolSetupError
 from flowgentic.a2a import _wire
 from flowgentic.a2a.adapter import _LEFT, BUSY, DEADLINE_PASSED
-from flowgentic.tools.agents import AgentCall, AgentReply, incoming
+from flowgentic.tools.agents import AgentCall, AgentReply
 
 __all__ = ["A2AAgents"]
 
@@ -81,8 +81,12 @@ log = logging.getLogger(__name__)
 _ENDED = {"COMPLETED", "FAILED", "CANCELED", "REJECTED"}
 _ASKING = {"INPUT_REQUIRED", "AUTH_REQUIRED"}
 
-# A send cancelled this close to its call's deadline was given up at it.
-_AT_DEADLINE_S = 0.05
+# A send cancelled this close to its call's deadline was cut off by it. The
+# runtime takes the deadline a moment before the send does, and a timer may
+# fire a clock tick early. A cancel from outside this close to the deadline
+# is taken for the deadline's: kept small, as that cancels a task that a
+# resumed run would send to again.
+_AT_DEADLINE_S = 0.01
 
 
 class _Out:
@@ -159,14 +163,16 @@ class A2AAgents:
 				{out.accepted, out.job}, return_when=asyncio.FIRST_COMPLETED
 			)
 		except asyncio.CancelledError:
-			# Given up before this send returned the task's id, by every send
-			# of it: cancel the task, now or when its id comes, as the runtime
-			# has none to cancel. Any other cancel, as when the event loop
-			# ends or the run leaves its host, leaves the task to run on: the
-			# runtime holds such a call never sent, and the call made again
-			# under its key attaches to the task.
+			# Cut off at the call's deadline before this send returned the
+			# task's id, and by every send of it: cancel the task, now or when
+			# its id comes, as the runtime has none to cancel. Any other
+			# cancel, as when the event loop ends or the run leaves its host,
+			# leaves the task to run on: the runtime holds such a call never
+			# sent, and the call made again under its key attaches to the
+			# task. A run given up, as by CancelTask, does not cancel a send:
+			# the runtime cancels the call once the send returns its id.
 			out.senders -= 1
-			if out.senders == 0 and not out.job.done() and _given_up(end):
+			if out.senders == 0 and not out.job.done() and _at_deadline(end):
 				out.undo = True
 				if out.task_id is not None:
 					self._undo(out, out.task_id)
@@ -380,13 +386,10 @@ class A2AAgents:
 		return self._read(out.job)
 
 
-def _given_up(end: float | None) -> bool:
-	"""Whether a send cancelled now was given up: at its call's deadline
-	(``end``), or with the run that sent it (``Incoming.give_up``)."""
-	if end is not None and asyncio.get_running_loop().time() >= end - _AT_DEADLINE_S:
-		return True
-	came = incoming()
-	return came is not None and came.given_up
+def _at_deadline(end: float | None) -> bool:
+	"""Whether a send cancelled now was cut off at its call's deadline,
+	``end``."""
+	return end is not None and asyncio.get_running_loop().time() >= end - _AT_DEADLINE_S
 
 
 def _reply(task: Any) -> AgentReply:

@@ -320,6 +320,28 @@ def conversing(model, **kwargs):
 	return FlowgenticAgents(host, conversations=registry), registry
 
 
+async def test_a_conversations_turn_has_no_input_by_default():
+	"""The runner then gives the agent the message's text: a question's
+	answer, or a new user message."""
+	host = host_of(Echo())
+	registry = Conversations(host.runner, idle_s=60.0, max_saved=10)
+	agents = FlowgenticAgents(host, conversations=registry)
+	submitted = []
+	submit = host.submit
+
+	def spy(agent, **kwargs):
+		submitted.append(agent.input)
+		return submit(agent, **kwargs)
+
+	host.submit = spy
+	async with loopback(agents) as (_, client):
+		task = await client.call("agent-1", "seen 1")
+	await registry.aclose()
+	(turn,) = submitted
+	assert (turn.message, turn.input) == ("seen 1", None)
+	assert replies(task) == ["seen: seen 1"]
+
+
 async def test_input_for_makes_the_input_of_a_conversations_turn():
 	def input_for(request):
 		said = "seen, made of " + message_text(request)

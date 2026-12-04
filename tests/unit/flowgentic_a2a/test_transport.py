@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from functools import partial
 
 import pytest
 from _basics import FAST, ScriptedTransport, reply, until
@@ -20,7 +21,6 @@ from flowgentic.loop import LoopRunner  # noqa: E402
 from flowgentic.store import MemoryStore  # noqa: E402
 from flowgentic.tools import (  # noqa: E402
 	AgentCall,
-	Incoming,
 	ToolRuntime,
 	ToolSetupError,
 	agent_tool,
@@ -269,7 +269,11 @@ async def test_a_chain_of_calls_passes_on_hops_and_what_is_left_of_its_deadline(
 	b_c = next(r for r in agents.records if r.callee == "c")
 	assert (a_b.hops, b_c.hops) == (0, 1)
 	assert b_c.caller.startswith("b:")  # the caller's run id
-	assert 0 < b_c.deadline_s < a_b.deadline_s <= 30.0
+	# b's call has what is left of a's deadline. a2a-hpc sends the time left
+	# rounded to the millisecond, and does not subtract transit: a callee's
+	# deadline is a little late, never early, so b's may outlast a's by that.
+	assert 0 < b_c.deadline_s < a_b.deadline_s + 0.001
+	assert a_b.deadline_s <= 30.0
 	c_run = next(r for r, _ in agents.called.values() if r.id.startswith("c:"))
 	assert c_run.caller == b_c.caller and c_run.hops == 1
 
@@ -379,6 +383,49 @@ async def test_a_cancel_passes_down_a_chain_of_calls():
 		("c", "canceled"),
 	]
 	assert agents.answer("a") == "via b: call_agent failed: canceled"
+	assert agents.transport.stats()["cancelled"] == 2
+
+
+class HeldIds(Later):
+	"""Calls to ``agent`` are accepted at once, but their caller hears the
+	task's id only once ``release`` is set."""
+
+	def __init__(self, agent):
+		super().__init__()
+		self.agent = agent
+		self.release = asyncio.Event()
+		self._held = set()
+
+	async def call(self, agent_id, *args, on_task, **kwargs):
+		if agent_id == self.agent:
+			on_task = partial(self._hold, on_task)
+		return await self.client.call(agent_id, *args, on_task=on_task, **kwargs)
+
+	def _hold(self, on_task, task_id):
+		async def later():
+			await self.release.wait()
+			on_task(task_id)
+
+		job = asyncio.get_running_loop().create_task(later())
+		self._held.add(job)
+		job.add_done_callback(self._held.discard)
+
+
+async def test_a_cancel_passes_down_a_chain_while_a_send_waits_for_its_id():
+	"""b is given up while its call to c waits for c's task id: the runtime
+	cancels c's task once the send returns it."""
+	agents = Agents(model=SlowEnd(chain), client=HeldIds("c"))
+	call = AgentCall("b", "chain:c", key="x/1")
+	async with agents.serve():
+		sent = await agents.transport.send(call)
+		await until(lambda: agents.agents.in_flight == 2)
+		[out] = [o for k, o in agents.transport._out.items() if k != "x/1"]
+		await agents.transport.cancel(call, sent.task_id)
+		await until(lambda: agents.callee_runs()[:1] == [("b", "cancelled")])
+		assert out.task_id is None and not out.job.done()  # still waiting
+		agents.client.release.set()
+		await until(lambda: len(agents.called) == 2)
+	assert agents.callee_runs() == [("b", "cancelled"), ("c", "cancelled")]
 	assert agents.transport.stats()["cancelled"] == 2
 
 
@@ -656,22 +703,6 @@ async def test_a_send_given_up_at_its_deadline_cancels_the_task_when_its_id_come
 	with pytest.raises(TimeoutError):
 		async with asyncio.timeout(0.1):  # as the runtime gives a call up
 			await transport.send(AgentCall("b", "hi", key="a/c1", deadline_s=0.1))
-	client.accept.set()
-	await until(lambda: client.cancels == ["e0.t1"])
-	await stop(transport, "a/c1")
-
-
-async def test_a_send_given_up_with_its_run_cancels_the_task_when_its_id_comes():
-	client = Accepting()
-	transport = A2AAgents(client)
-	came = Incoming(caller="top:t1")
-	sending = asyncio.get_running_loop().create_task(
-		transport.send(AgentCall("b", "hi", key="a/c1")), context=came.context()
-	)
-	await until(lambda: client.calls == 1)
-	came.give_up()  # as for a CancelTask on the run that sends
-	sending.cancel()
-	await asyncio.wait({sending})
 	client.accept.set()
 	await until(lambda: client.cancels == ["e0.t1"])
 	await stop(transport, "a/c1")
