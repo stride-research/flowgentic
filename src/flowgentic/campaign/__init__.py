@@ -37,12 +37,20 @@ task that ended is run again.
   a restart can find the tasks the same call made before
   (``ToolRuntime.recall_turn``), and a key never names two calls.
 - **Limits.** ``open(limits=...)`` keeps the campaign's limits in its meta,
-  such as a bound on each agent's model calls over all its runs, for what
-  steers the campaign to check against ``AgentRecord.model_calls``.
+  as ceilings: ``max_model_calls``, a bound on each agent's model calls over
+  all its runs, which its host enforces, ``max_agents``, and others for what
+  steers the campaign. A ``limits`` command sets a value within one
+  (``limit``).
+- **Commands and the log.** Any process that reaches the store sends the
+  campaign commands (``send``); the one that runs its agents holds it with a
+  ``Holder``, which applies each once and logs its outcome (``log``), and
+  gives the agents their messages: see ``flowgentic.campaign.holder``.
 
 Its keys, in the store given, start with ``campaign/<name>/``: ``meta``, then
 ``agents/<id>`` (``/`` and ``%`` in an id written ``%2F`` and ``%25``),
-``tasks/<task key>``, and ``state/``, the runner's. A record is a dict of
+``tasks/<task key>``, ``state/``, the runner's, and the holder's:
+``events/<command key>``, ``log/<number>``, ``inbox/<id>/<command key>`` and
+``applied``. A record is a dict of
 plain values, so that a later version reads its fields; its input, output,
 interruptions and task values are pickled as they are, and reading them needs
 their classes, Flowgentic's ``LoopOutput`` and ``Interruption`` among them.
@@ -63,7 +71,7 @@ import socket
 import time
 import uuid
 import weakref
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -75,17 +83,51 @@ if TYPE_CHECKING:
 	from flowgentic.host import Agent, AgentResult, Suspended
 	from flowgentic.tools import TaskInfo
 
-__all__ = ["ENDED", "AgentRecord", "Campaign", "TaskOutcome"]
+__all__ = [
+	"APPROVED",
+	"COMMANDS",
+	"DENIED",
+	"ENDED",
+	"AgentRecord",
+	"Campaign",
+	"Command",
+	"Holder",
+	"LogEntry",
+	"TaskOutcome",
+	"escalation_id",
+]
 
 log = logging.getLogger(__name__)
 
 ENDED = frozenset({"done", "failed", "interrupted", "cancelled"})
 """The statuses of an agent that has ended: it is not run again."""
 
+COMMANDS = frozenset({"add", "message", "answer", "limits", "cancel", "wake"})
+"""The kinds of command a campaign takes (``Campaign.send``)."""
+
+APPROVED = "Approved by the user."
+DENIED = "Denied by the user."
+"""What an agent reads as its call's result when its escalation is decided
+(``answer``), before the note."""
+
+DECISIONS = {"approved": APPROVED, "denied": DENIED}
+
 _VERSION = 1
 
 # What a store's put raises for a value pickle cannot take.
 _UNPICKLABLE = (pickle.PicklingError, TypeError, AttributeError)
+# What reading a value that cannot be unpickled raises.
+_UNREADABLE = (
+	pickle.UnpicklingError,
+	AttributeError,
+	ImportError,
+	EOFError,
+	TypeError,
+	ValueError,
+	IndexError,
+)
+# Who did what the campaign's agents did, in its log.
+CAMPAIGN_ACTOR = "campaign"
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +149,14 @@ class AgentRecord:
 	are its end's, as the host gave them to ``on_done``; ``callback_error``,
 	the error ``on_done`` raised, if it did. ``epoch``: the
 	campaign's epoch when it was written; ``updated``: when, ``time.time()``.
+	``decisions``: the answers to its escalations, by call id, until it goes
+	on: its next suspension or end writes a record without them, and the
+	log keeps them all. ``restart``: reopened to start again from ``input``
+	(by a message, an answer or a wake), not to resume from a state its
+	runner saved. ``answers``: for a graph's agent reopened once its
+	escalations are decided, what each of its interrupts resumes with, by
+	interrupt id: its runner resumes the thread it kept with them
+	(``Command(resume=...)``), rather than start again.
 	"""
 
 	id: str
@@ -121,11 +171,94 @@ class AgentRecord:
 	epoch: int = 0
 	updated: float = 0.0
 	model_calls: int = 0
+	decisions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+	restart: bool = False
+	answers: Mapping[str, Any] = field(default_factory=dict)
 
 	@property
 	def ended(self) -> bool:
 		"""Whether the agent has ended: it is not run again."""
 		return self.status in ENDED
+
+	def escalations(self) -> list[tuple[str, Any]]:
+		"""Its interruptions that ask a human, each with its escalation id
+		(``escalation_id``): those of an agent loop (``Interruption``), which
+		name their tool call, and a graph's questions (LangGraph's
+		``interrupt()``), which have ids of their own. An ``answer`` decides
+		one by its call's id, or by the question's id. A graph's interrupts
+		that wait on Flowgentic's tasks ask no one."""
+		out = []
+		for stop in self.interrupts:
+			asked = _asked_by(stop)
+			if asked is not None:
+				out.append((escalation_id(self.id, self.model_calls, asked), stop))
+		return out
+
+
+def escalation_id(agent_id: str, model_calls: int, call_id: str) -> str:
+	"""An escalation's id: ``<agent>:<model calls>:<call id>``, with the
+	agent's model calls over all its runs as its record counts them when it
+	is interrupted, and the id of the tool call that asked, or of a graph's
+	interrupt. The same in every process, and unique where a model server
+	numbers its calls per reply."""
+	return f"{agent_id}:{model_calls}:{call_id}"
+
+
+# The key of the interrupt value a graph's task tool raises with
+# (``flowgentic.langgraph.PENDING_KEY``): an interrupt that waits on a task.
+_PENDING = "flowgentic_pending"
+
+
+def _asked_by(stop: Any) -> str | None:  # noqa: ANN401  # an interrupt
+	"""The id an interrupt that asks a human is answered by: its tool call's,
+	for an agent loop's ``Interruption``; its own, for a graph's question.
+	``None`` for an interrupt that waits on a task, or that has neither."""
+	call = getattr(stop, "tool_call", None)
+	if isinstance(call, Mapping):
+		asked = call.get("id")
+		return asked if isinstance(asked, str) and asked else None
+	asked = getattr(stop, "id", None)
+	if not isinstance(asked, str) or not asked or _waits_on_task(stop):
+		return None
+	return asked
+
+
+def _waits_on_task(stop: Any) -> bool:  # noqa: ANN401  # an interrupt
+	"""Whether a graph's interrupt waits on a task, rather than ask."""
+	value = getattr(stop, "value", None)
+	return isinstance(value, Mapping) and _PENDING in value
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+	"""A command sent to a campaign, for its holder to apply once: its key,
+	its kind (one of ``COMMANDS``), who sent it and when, the agent it is
+	for, if one, and what else it says."""
+
+	key: str
+	kind: str
+	actor: str
+	at: float
+	agent: str | None = None
+	detail: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class LogEntry:
+	"""One entry of a campaign's log: its number, from 1; when,
+	``time.time()``; the epoch of the process that wrote it; its kind; who
+	did it (``campaign`` for what the agents did, a command's actor for its
+	outcome); the agent; and what else it says. A command's outcome names
+	it, ``detail["command"]``. An entry whose writes failed, or that a
+	killed holder never wrote, is there as ``lost``, once written."""
+
+	seq: int
+	at: float
+	kind: str
+	actor: str
+	agent: str | None = None
+	detail: Mapping[str, Any] = field(default_factory=dict)
+	epoch: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +297,14 @@ class Campaign:
 		self.owner: str | None = None
 		self.uid: str | None = None
 		self.limits: dict[str, Any] = {}
+		self.settings: dict[str, Any] = {}
+		# The holder that keeps the log and hears of each record written.
+		self._listener: Any = None
+		self._logging = False
+		self._log_seq = 0  # the last entry's number, written or on its way
+		self._log_puts: set[asyncio.Future] = set()  # entries on their way
+		self._log_room: asyncio.Semaphore | None = None
+		self._lost: set[int] = set()  # entries whose puts failed, to fill
 		self._taken: set[str] = set()  # the agents whose run took its token
 		self._threads = threads
 		self._executor: ThreadPoolExecutor | None = None
@@ -196,12 +337,36 @@ class Campaign:
 		await self._call("put", self.prefix + "meta", meta)
 		self.uid = meta["uid"]
 		self.limits = dict(meta.get("limits") or {})
+		self.settings = dict(meta.get("settings") or {})
 		return self.epoch
 
 	async def meta(self) -> dict | None:
-		"""The campaign's meta: its name, uid, epoch and owner, and its
-		``limits``; ``None`` if it has never been opened."""
+		"""The campaign's meta: its name, uid, epoch and owner, its
+		``limits``, the ceilings its author's code set, and its
+		``settings``, the values ``limits`` commands set within them; ``None``
+		if it has never been opened."""
 		return await self._call("get", self.prefix + "meta", None)
+
+	def limit(self, name: str) -> Any:  # noqa: ANN401  # a limit's value
+		"""The limit ``name`` in force: the value a ``limits`` command set,
+		within its ceiling, else the ceiling (``open(limits=...)``), else
+		``None``. A host stops an agent at ``max_model_calls``, over all its
+		runs, at its next model request."""
+		ceiling = self.limits.get(name)
+		setting = self.settings.get(name)
+		if setting is None:
+			return ceiling
+		return setting if ceiling is None else min(setting, ceiling)
+
+	async def set_limits(self, values: Mapping[str, Any]) -> dict:
+		"""Keep ``values`` among the meta's ``settings``; the settings before.
+		For the campaign's holder, which checks them against the ceilings."""
+		meta = await self.meta() or {"name": self.name, "created": time.time()}
+		was = dict(meta.get("settings") or {})
+		meta["settings"] = {**was, **values}
+		await self._call("put", self.prefix + "meta", meta)
+		self.settings = dict(meta["settings"])
+		return was
 
 	def token(self, agent_id: str) -> str | None:
 		"""The token a runner keys the agent's calls by, the same in every
@@ -239,14 +404,35 @@ class Campaign:
 		return f"{self.prefix}agents/{_escape(agent_id)}"
 
 	async def add(self, agents: Iterable[Agent]) -> int:
-		"""Queue the agents the campaign has no record of; how many it queued."""
+		"""Queue the agents the campaign has no record of; how many it queued.
+		While a holder holds the campaign, send it an ``add`` command
+		instead."""
+		return len(await self._add(agents))
+
+	async def _add(self, agents: Iterable[Agent], command: str | None = None) -> list:
+		"""Queue the agents the campaign has no record of; the ids of those
+		queued, and, given ``command``, of those an earlier application of
+		the same command queued, unwritten again."""
 		agents = list(agents)
-		known = await asyncio.gather(*(self.record(a.id) for a in agents))
-		new = [a for a, record in zip(agents, known, strict=True) if record is None]
-		await asyncio.gather(
-			*(self._write(a.id, {"status": "queued", "input": a.input}) for a in new)
+		known = await asyncio.gather(
+			*(self._call("get", self.agent_key(a.id), None) for a in agents)
 		)
-		return len(new)
+		new, added = [], []
+		for a, data in zip(agents, known, strict=True):
+			if data is None:
+				new.append(a)
+			elif isinstance(data, dict) and command and data.get("command") == command:
+				added.append(a.id)
+		queued = (
+			{"status": "queued"}
+			if command is None
+			else {"status": "queued", "command": command}
+		)
+		await asyncio.gather(
+			*(self._write(a.id, {**queued, "input": a.input}) for a in new)
+		)
+		done = {a.id for a in new} | set(added)
+		return [a.id for a in agents if a.id in done]
 
 	async def record(self, agent_id: str) -> AgentRecord | None:
 		"""The agent's record; ``None`` if the campaign has none."""
@@ -255,17 +441,18 @@ class Campaign:
 
 	async def agents(self) -> list[AgentRecord]:
 		"""Every agent's record, by id."""
-		keys = getattr(self.backend, "keys", None)
-		if keys is None:
-			raise TypeError(
-				f"{type(self.backend).__name__} cannot list its keys: a campaign "
-				"lists its agents in a store that can, such as a FileStore"
-			)
+		self._lists("its agents")
 		start = f"{self.prefix}agents/"
 		found = await self._call("keys", start)
 		ids = [_unescape(k[len(start) :]) for k in found if "/" not in k[len(start) :]]
 		records = await asyncio.gather(*(self.record(i) for i in ids))
 		return sorted((r for r in records if r is not None), key=lambda r: r.id)
+
+	def started(self, agent_id: str, *, resumed: bool) -> None:
+		"""Note that the agent starts, or resumes from its runner's saved
+		state, in this process; for the host. Its holder logs it."""
+		if self._listener is not None:
+			self._listener._started(agent_id, resumed)
 
 	def suspended(
 		self, agent: Agent, step: Suspended, suspensions: int, model_calls: int = 0
@@ -282,6 +469,7 @@ class Campaign:
 				"suspensions": suspensions,
 				"model_calls": model_calls,
 			},
+			why="suspended",
 		)
 
 	def ended(
@@ -303,7 +491,7 @@ class Campaign:
 			"callback_error": result.callback_error,
 			"interrupts": list(result.interrupts),
 		}
-		return self._write(agent.id, data, unrun=not ran)
+		return self._write(agent.id, data, unrun=not ran, why="ended")
 
 	def left(self, agent: Agent, model_calls: int) -> asyncio.Future:
 		"""Record the model calls of an agent that left this process, as
@@ -314,45 +502,84 @@ class Campaign:
 			agent.id,
 			{"status": "queued", "input": agent.input, "model_calls": model_calls},
 			merge=True,
+			why="left",
 		)
 
 	async def flush(self) -> None:
 		"""Wait for the writes on their way: agents' records and tasks'
-		outcomes."""
-		while self._writes or self._kept:
-			await asyncio.gather(
-				*self._writes.values(), *self._kept, return_exceptions=True
-			)
+		outcomes. Not the log's entries: the holder waits for those."""
+		await _settle(lambda: [*self._writes.values(), *self._kept])
 
 	def _write(
-		self, agent_id: str, data: dict, *, unrun: bool = False, merge: bool = False
+		self,
+		agent_id: str,
+		data: dict,
+		*,
+		unrun: bool = False,
+		merge: bool = False,
+		why: str = "added",
 	) -> asyncio.Future:
 		"""Write the agent's record, after its earlier writes, as a task of its
 		own: a caller that stops waiting leaves it to land. Its error goes to
 		the caller that awaits it. ``unrun``: the agent did not run in this
 		process, so the record it replaces says more (``ended``). ``merge``:
 		``data``'s ``model_calls`` go into the record there is, if any, and
-		the rest of ``data`` only makes a new one (``left``)."""
+		the rest of ``data`` only makes a new one (``left``). ``why``: what
+		the write is, for the holder that hears of it once it lands."""
 		data.update(v=_VERSION, epoch=self.epoch, updated=time.time())
-		before = self._writes.get(agent_id)
-		write = asyncio.ensure_future(
-			self._write_after(before, agent_id, data, unrun, merge)
+		return self._chain(
+			agent_id, partial(self._write_after, agent_id, data, unrun, merge, why)
 		)
-		self._writes[agent_id] = write
-		write.add_done_callback(partial(self._written, agent_id))
-		return write
+
+	def _update(
+		self, agent_id: str, change: Callable[[dict | None], dict | None], why: str
+	) -> asyncio.Future:
+		"""Change the agent's record, after its earlier writes: ``change``
+		takes the record there is (its data, or ``None``) and returns the new
+		one, or ``None`` to write nothing. The future gives what was written,
+		or ``None``. For the holder."""
+		return self._chain(agent_id, partial(self._update_after, agent_id, change, why))
+
+	def _chain(self, agent_id: str, write: Callable[[], Any]) -> asyncio.Future:
+		before = self._writes.get(agent_id)
+		landed = asyncio.ensure_future(self._after(before, write))
+		self._writes[agent_id] = landed
+		landed.add_done_callback(partial(self._written, agent_id))
+		return landed
+
+	@staticmethod
+	async def _after(before: asyncio.Future | None, write: Callable[[], Any]) -> Any:  # noqa: ANN401
+		if before is not None:
+			# However it ended: ``wait`` raises nothing of it.
+			await asyncio.wait({before})
+		return await write()
+
+	async def _update_after(
+		self, agent_id: str, change: Callable[[dict | None], dict | None], why: str
+	) -> dict | None:
+		key = self.agent_key(agent_id)
+		old = await self._call("get", key, None)
+		data = change(old if isinstance(old, dict) else None)
+		if data is None:
+			return None
+		data = {**data, "v": _VERSION, "epoch": self.epoch, "updated": time.time()}
+		await self._call("put", key, data)
+		self._landed(agent_id, why, data)
+		return data
+
+	def _landed(self, agent_id: str, why: str, data: dict) -> None:
+		"""A write of the agent's record has landed: its holder hears of it."""
+		if self._listener is not None:
+			self._listener._recorded(agent_id, why, data)
 
 	async def _write_after(
 		self,
-		before: asyncio.Future | None,
 		agent_id: str,
 		data: dict,
 		unrun: bool,
 		merge: bool = False,
+		why: str = "added",
 	) -> None:
-		if before is not None:
-			# However it ended: ``wait`` raises nothing of it.
-			await asyncio.wait({before})
 		key = self.agent_key(agent_id)
 		if merge:
 			old = await self._call("get", key, None)
@@ -362,6 +589,7 @@ class Campaign:
 				data = {
 					**old,
 					"model_calls": data["model_calls"],
+					"restart": False,  # it ran: its runner keeps this run's state
 					"v": _VERSION,
 					"epoch": self.epoch,
 					"updated": data["updated"],
@@ -380,6 +608,7 @@ class Campaign:
 					data["input"] = old.get("input")
 		try:
 			await self._call("put", key, data)
+			self._landed(agent_id, why, data)
 			return
 		except _UNPICKLABLE as exc:
 			error = exc
@@ -400,12 +629,259 @@ class Campaign:
 			type(error).__name__,
 			error,
 		)
+		self._landed(agent_id, why, data)
 
 	def _written(self, agent_id: str, write: asyncio.Future) -> None:
 		if self._writes.get(agent_id) is write:
 			del self._writes[agent_id]
 		if not write.cancelled():
 			write.exception()  # read by whoever awaits it, or by no one
+
+	# --- commands -------------------------------------------------------------------
+
+	def command_key(self, key: str) -> str:
+		"""The store key of a command, by its key."""
+		return f"{self.prefix}events/{key}"
+
+	async def send(
+		self,
+		kind: str,
+		*,
+		actor: str,
+		agent: str | None = None,
+		**detail: Any,  # noqa: ANN401
+	) -> str:
+		"""Send the campaign a command, for its holder to apply once: ``add``
+		(``agents``, a list of ``{"id", "input"}``), ``message`` (``agent``,
+		``text``), ``answer`` (``agent``, ``call_id``, ``decision``:
+		``approved`` or ``denied``, ``note``, and ``escalation``, its id, to
+		check), ``limits`` (each limit's new value), ``cancel`` (``agent``) or
+		``wake`` (``agent``, or none for all). ``actor``: who sends it, as the
+		log names them. Its key, under which its outcome is logged. Any
+		process may send one; a holder applies it, in the order sent, when it
+		next looks, or when the next holder opens the campaign."""
+		if kind not in COMMANDS:
+			raise ValueError(f"a command is one of {sorted(COMMANDS)}, not {kind!r}")
+		if not isinstance(actor, str) or not actor:
+			raise ValueError("a command names its actor")
+		if agent is not None and (not isinstance(agent, str) or not agent):
+			raise ValueError(f"a command's agent is an agent's id, not {agent!r}")
+		key = f"{time.time_ns():020d}-{uuid.uuid4().hex}"
+		data = {
+			"v": _VERSION,
+			"key": key,
+			"at": time.time(),
+			"kind": kind,
+			"actor": actor,
+			"agent": agent,
+			"detail": dict(detail),
+		}
+		await self._call("put", self.command_key(key), data)
+		return key
+
+	async def commands(self) -> list[Command]:
+		"""The commands sent and not applied yet, in the order sent. One whose
+		value cannot be read comes with the kind ``None`` and the error in
+		``detail``, for the holder to refuse."""
+		self._lists("commands")
+		start = f"{self.prefix}events/"
+		found = await self._call("keys", start)
+		keys = sorted(k[len(start) :] for k in found if "/" not in k[len(start) :])
+		read = await asyncio.gather(*(self._command(k) for k in keys))
+		return [c for c in read if c is not None]
+
+	async def _command(self, key: str) -> Command | None:
+		try:
+			data = await self._call("get", self.command_key(key), None)
+		except _UNREADABLE as exc:  # a value this process cannot unpickle
+			return Command(key, None, "", 0.0, None, {"error": _error(exc)})
+		except Exception as exc:  # the store's, for now: read again later
+			return Command(
+				key, None, "", 0.0, None, {"error": _error(exc), "again": True}
+			)
+		if data is None:  # applied meanwhile
+			return None
+		if not isinstance(data, dict):
+			return Command(key, None, "", 0.0, None, {"error": "not a command"})
+		detail = data.get("detail")
+		return Command(
+			key=key,
+			kind=data.get("kind"),
+			actor=str(data.get("actor") or ""),
+			at=data.get("at", 0.0),
+			agent=data.get("agent"),
+			detail=dict(detail) if isinstance(detail, Mapping) else {},
+		)
+
+	# --- the log ----------------------------------------------------------------------
+
+	def log_key(self, seq: int) -> str:
+		"""The store key of the log's entry ``seq``."""
+		return f"{self.prefix}log/{seq:012d}"
+
+	async def log(self, after: int = 0, limit: int = 100) -> list[LogEntry]:
+		"""The log's entries after number ``after``, at most ``limit``, oldest
+		first, up to the first missing number. It reads entry by entry, in
+		growing batches, and lists nothing: what the holder wrote, in order."""
+		out: list[LogEntry] = []
+		seq, batch = max(0, after) + 1, 1
+		while len(out) < limit:
+			n = min(batch, limit - len(out))
+			read = await asyncio.gather(
+				*(self._call("get", self.log_key(seq + i), None) for i in range(n))
+			)
+			for data in read:
+				if not isinstance(data, dict):
+					return out
+				out.append(_entry(data))
+			seq, batch = seq + n, min(4 * batch, 64)
+		return out
+
+	async def last_seq(self) -> int:
+		"""The number of the log's last entry, 0 if none: one listing."""
+		self._lists("its log's end")
+		start = f"{self.prefix}log/"
+		found = await self._call("keys", start)
+		return max(
+			(int(k[len(start) :]) for k in found if k[len(start) :].isdigit()),
+			default=0,
+		)
+
+	def note(
+		self,
+		kind: str,
+		*,
+		actor: str = CAMPAIGN_ACTOR,
+		agent: str | None = None,
+		**detail: Any,  # noqa: ANN401  # what the command or entry says
+	) -> asyncio.Future | None:
+		"""Append an entry to the log, numbered after the entries before it, if
+		this process keeps the log (its holder's); ``None`` if not. The future
+		gives its number. Entries are written a few at a time, so a reader may
+		find one before the one before it has landed: ``log`` stops at the
+		first missing, and a later read goes on from there. A put that fails is
+		made again, twice; then the entry is lost, and logged, and written as
+		``lost`` before a later entry, or by the next holder."""
+		if not self._logging:
+			return None
+		self._log_seq += 1
+		entry = {
+			"v": _VERSION,
+			"seq": self._log_seq,
+			"at": time.time(),
+			"epoch": self.epoch,
+			"kind": kind,
+			"actor": actor,
+			"agent": agent,
+			"detail": dict(detail),
+		}
+		put = asyncio.ensure_future(self._append(entry))
+		self._log_puts.add(put)
+		put.add_done_callback(self._log_puts.discard)
+		return put
+
+	async def _flush_log(self) -> None:
+		"""Wait for the log's entries on their way, and write the lost ones as
+		``lost``, if the store takes them now."""
+		await _settle(lambda: self._log_puts)
+		await self._fill_lost()
+
+	async def _keep_log(self) -> int:
+		"""Take the log for this process, after its last entry; its number.
+		Numbers below it with no entry, as those a killed holder had on their
+		way, are written as ``lost``: readers stop at none of them."""
+		self._lists("its log's end")
+		start = f"{self.prefix}log/"
+		found = await self._call("keys", start)
+		seqs = {int(k[len(start) :]) for k in found if k[len(start) :].isdigit()}
+		self._log_seq = max(seqs, default=0)
+		self._lost = set(range(1, self._log_seq + 1)) - seqs
+		await self._fill_lost()
+		self._logging = True
+		return self._log_seq
+
+	async def _fill_lost(self) -> None:
+		for seq in sorted(self._lost):
+			entry = {
+				"v": _VERSION,
+				"seq": seq,
+				"at": time.time(),
+				"epoch": self.epoch,
+				"kind": "lost",
+				"actor": CAMPAIGN_ACTOR,
+				"agent": None,
+				"detail": {},
+			}
+			try:
+				if await self._call("get", self.log_key(seq), None) is None:
+					await self._call("put", self.log_key(seq), entry)
+			except Exception as exc:  # the store's: tried again later
+				log.debug(
+					"campaign %s: lost entry %d not written: %s", self.name, seq, exc
+				)
+				return
+			self._lost.discard(seq)
+
+	async def _append(self, entry: dict) -> int:
+		if self._log_room is None:
+			self._log_room = asyncio.Semaphore(self._threads)
+		error: BaseException | None = None
+		async with self._log_room:
+			for pause in (0.1, 0.5, None):
+				try:
+					await self._call("put", self.log_key(entry["seq"]), entry)
+					break
+				except Exception as exc:
+					error = exc
+					if pause is not None:
+						await asyncio.sleep(pause)
+			else:
+				self._lost.add(entry["seq"])
+				log.warning(
+					"campaign %s lost log entry %d, %s (%s): it is written as lost "
+					"once the store takes it",
+					self.name,
+					entry["seq"],
+					entry["kind"],
+					_error(error),
+				)
+				return entry["seq"]
+			if self._lost:
+				await self._fill_lost()
+		return entry["seq"]
+
+	# --- messages ---------------------------------------------------------------------
+
+	def message_key(self, agent_id: str, key: str) -> str:
+		"""The store key of a message to an agent, by its command's key."""
+		return f"{self.prefix}inbox/{_escape(agent_id)}/{key}"
+
+	async def messages(
+		self, agent_id: str | None = None
+	) -> list[tuple[str, str, dict]]:
+		"""The messages sent to an agent, or to every agent, that it has not
+		read for good yet: ``(agent, command key, {"text", "actor", "at"})``,
+		in the order sent. One leaves once the agent's next suspension or end
+		after it read it is recorded."""
+		self._lists("its messages")
+		start = f"{self.prefix}inbox/"
+		if agent_id is not None:
+			start += _escape(agent_id) + "/"
+		found = await self._call("keys", start)
+		read = await asyncio.gather(*(self._call("get", k, None) for k in found))
+		out = []
+		for k, data in zip(found, read, strict=True):
+			agent, _, key = k[len(f"{self.prefix}inbox/") :].partition("/")
+			if isinstance(data, dict) and key and "/" not in key:
+				out.append((_unescape(agent), key, data))
+		return sorted(out, key=lambda m: m[1])
+
+	def _lists(self, what: str) -> None:
+		if getattr(self.backend, "keys", None) is None:
+			raise TypeError(
+				f"{type(self.backend).__name__} cannot list its keys: a campaign "
+				f"reads {what} in a store that can, such as a FileStore"
+			)
 
 	# --- tasks ----------------------------------------------------------------------
 
@@ -504,8 +980,25 @@ class Campaign:
 		return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
 
+async def _settle(pending: Callable[[], Iterable[asyncio.Future]]) -> None:
+	"""Wait for the futures ``pending()`` gives, round by round, until a
+	round finds none of them on its way; their errors are taken. A future
+	added after that round, as by a done callback of its futures, is not
+	waited for. Each round that waits has a future on its way: since Python
+	3.12, ``gather`` of futures that have all ended returns without yielding
+	to the event loop, so the callbacks that take them out of ``pending()``
+	would not run, and a loop until ``pending()`` is empty would never end."""
+	while True:
+		futures = list(pending())
+		on_their_way = any(not f.done() for f in futures)
+		await asyncio.gather(*futures, return_exceptions=True)
+		if not on_their_way:
+			return
+
+
 def _record(agent_id: str, data: dict) -> AgentRecord:
 	return AgentRecord(
+		decisions=dict(data.get("decisions") or {}),
 		id=agent_id,
 		status=data.get("status", "queued"),
 		input=data.get("input"),
@@ -518,7 +1011,26 @@ def _record(agent_id: str, data: dict) -> AgentRecord:
 		epoch=data.get("epoch", 0),
 		updated=data.get("updated", 0.0),
 		model_calls=data.get("model_calls", 0),
+		restart=bool(data.get("restart")),
+		answers=dict(data.get("answers") or {}),
 	)
+
+
+def _entry(data: dict) -> LogEntry:
+	detail = data.get("detail")
+	return LogEntry(
+		seq=data["seq"],
+		at=data.get("at", 0.0),
+		kind=data.get("kind", ""),
+		actor=data.get("actor", ""),
+		agent=data.get("agent"),
+		detail=dict(detail) if isinstance(detail, Mapping) else {},
+		epoch=data.get("epoch", 0),
+	)
+
+
+def _error(exc: BaseException | None) -> str:
+	return "" if exc is None else f"{type(exc).__name__}: {exc}"
 
 
 def _portable(error: BaseException) -> BaseException:
@@ -593,3 +1105,6 @@ def _view(store: KeyValueStore, prefix: str) -> KeyValueStore:
 		hasattr(store, f"a{n}") for n in ("get", "put", "delete", "contains")
 	)
 	return (_AsyncView if async_calls else _View)(store, prefix)
+
+
+from flowgentic.campaign.holder import Holder  # noqa: E402  # it uses the above

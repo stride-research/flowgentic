@@ -206,8 +206,12 @@ class Runner(Protocol):
 	A runner may also have ``async saved(agent_id) -> bool``: whether it holds
 	the agent's state from a suspension, maybe another process's. A host with
 	a campaign resumes such an agent, with no tasks done, and starts every
-	other; with no ``saved``, it starts them all (``LoopRunner`` and
-	``GraphRunner`` have one)."""
+	other; with no ``saved``, it starts them all. An agent reopened by the
+	answers to its interrupts (``AgentRecord.answers``) is resumed with them
+	as ``done``, by interrupt id: ``GraphRunner`` resumes its kept thread with
+	them. And ``async discard(agent_id)``: delete that state, for an agent
+	reopened to start again (``AgentRecord.restart``). ``LoopRunner`` and
+	``GraphRunner`` have both."""
 
 	async def start(self, agent: Agent) -> Step:
 		"""Run the agent from its input until it ends, suspends or stops."""
@@ -846,6 +850,41 @@ class AgentHost:
 		s.wake.set()
 		return future
 
+	def cancel(self, agent_id: str) -> bool:
+		"""Cancel a submitted agent by its id, as its caller would by cancelling
+		its future: one waiting never starts, and one live ends as
+		``cancelled``, which a campaign records as its end. Whether the host
+		held an agent of that id. Call it on the host's event loop. Agents of
+		``run`` and ``run_indexed`` have no future, and are not cancelled."""
+		s = self._session
+		if s is None or agent_id not in s.ids:
+			return False
+		for g in s.groups.values():
+			entry = g.queue.get(agent_id)
+			if entry is not None:
+				return entry.future.cancel()
+		for held in s.tasks.values():
+			if type(held) is _Submitted and held.agent is not None:
+				if held.agent.id == agent_id:
+					return held.future.cancel()
+		return False
+
+	@property
+	def running(self) -> bool:
+		"""Whether the host runs: from ``start``, or ``run``, to the end of
+		``stop``, or of ``run``."""
+		return self._session is not None
+
+	def holds(self, agent_id: str | None = None) -> bool:
+		"""Whether the host holds the agent of ``agent_id``, live or waiting for
+		a slot, its future not yet resolved; with no id, whether it holds
+		any. Submitted agents only: not those of ``run`` and
+		``run_indexed``."""
+		s = self._session
+		if s is None:
+			return False
+		return bool(s.ids) if agent_id is None else agent_id in s.ids
+
 	def slots(self, group: str | None = None) -> Slots:
 		"""``group``'s slots now: ``None`` for the default group, whose cap is
 		``max_live_agents``, or a group named in ``groups``. Its agents live,
@@ -1413,6 +1452,8 @@ class AgentHost:
 				record = None if campaign is None else await campaign.record(agent.id)
 				if record is not None:
 					calls = record.model_calls
+				# Its campaign's bound counts the model calls of its earlier runs.
+				handle.calls_before = calls
 				if record is not None and record.ended:
 					# It ended in an earlier process: nothing runs again.
 					read = True
@@ -1420,8 +1461,16 @@ class AgentHost:
 				else:
 					agent, resume = await self._resumes(agent, record, result)
 					read = True
-					if resume:
-						step = await self.runner.resume(agent, {})
+					if resume is None and record is not None and record.answers:
+						raise RuntimeError(
+							f"agent {agent.id} goes on from the answers to its "
+							"interrupts, and its runner keeps no state to resume "
+							"with them"
+						)
+					if campaign is not None:
+						campaign.started(agent.id, resumed=resume is not None)
+					if resume is not None:
+						step = await self.runner.resume(agent, resume)
 					else:
 						step = await self.runner.start(agent)
 					stalled, last = 0, None
@@ -1526,20 +1575,35 @@ class AgentHost:
 
 	async def _resumes(
 		self, agent: Agent, record: Any, result: AgentResult
-	) -> tuple[Agent, bool]:
-		"""The agent as it runs, and whether to resume it: in a campaign, from
-		the state its runner saved at its last suspension, in this process or
-		an earlier one (``saved``). The runner's state decides, not the record,
-		which may lag it: a process can end between the two writes. An agent
-		submitted with no input takes its recorded one."""
+	) -> tuple[Agent, dict[str, Any] | None]:
+		"""The agent as it runs, and, to resume it, what with (``None`` to
+		start it): in a campaign, from the state its runner saved at its last
+		suspension, in this process or an earlier one (``saved``), with no
+		tasks done. The runner's state decides, not the record, which may lag
+		it: a process can end between the two writes. But an agent whose
+		record was reopened to start again (``restart``, by a message, an
+		answer or a wake) starts from its input, and its runner's state, if
+		any, is deleted (``discard``); and a graph's agent reopened by its
+		answers (``answers``) resumes its kept thread with them: its caller
+		fails it if its runner keeps none. An agent submitted with no input
+		takes its recorded one."""
 		if self.campaign is None:
-			return agent, False
+			return agent, None
+		answers: dict[str, Any] = {}
 		if record is not None:
 			result.suspensions = record.suspensions
 			if agent.input is None and record.input is not None:
 				agent = Agent(agent.id, record.input, agent.config)
+			if record.restart:
+				discard = getattr(self.runner, "discard", None)
+				if discard is not None:
+					await discard(agent.id)
+				return agent, None
+			answers = dict(record.answers)
 		saved = getattr(self.runner, "saved", None)
-		return agent, saved is not None and bool(await saved(agent.id))
+		if saved is not None and await saved(agent.id):
+			return agent, answers
+		return agent, None
 
 	async def _suspended(
 		self, campaign: Campaign, agent: Agent, step: Suspended, result: AgentResult

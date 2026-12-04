@@ -25,8 +25,51 @@ predate this changelog, so their changes are not listed here.
   queue is full waits in the door for room. Every command is an event, with
   its actor. `examples/campaign-door/campaign.py` is a demo that Claude Code
   can drive.
+- **A campaign's commands, its log and its holder**
+  (`flowgentic.campaign`). Any process that reaches a campaign's store
+  sends it a command, `Campaign.send(kind, actor=..., ...)`: `add` agents,
+  `message` an agent, `answer` one of its escalations, change `limits`
+  within the ceilings its author set, `cancel` an agent, or `wake` those
+  that have not ended. The process that runs the agents holds the campaign
+  with `Holder(campaign, host)`. It applies each command once, in the
+  order sent, even across a holder killed while it closes one, and logs its
+  outcome, or why it refused it. It gives each agent its messages through
+  its `LoopRunner`'s inbox, keeps them until the agent's next suspension or
+  end is recorded, and reopens an agent that has ended when a message, a
+  wake or the last decision of its escalations calls for it: the agent
+  starts again from what it goes on from (`AgentRecord.restart`), its
+  runner's saved state deleted (`LoopRunner.discard`,
+  `GraphRunner.discard`). A command whose store calls fail is tried again,
+  and refused at the third. With no host, a holder applies commands to the
+  records and keeps messages for the next host. The log (`Campaign.log`),
+  which only the holder writes, numbers its entries, writes them a few at a
+  time, and is read without listing; an entry it could not write is written
+  as `lost`. It also notes when agents start, resume, end, escalate and read
+  their messages. `AgentRecord.escalations()` gives an interrupted agent's
+  escalations by id (`escalation_id`), and `AgentRecord.decisions` their
+  answers until it goes on. A message reaches its agent at least once and
+  takes effect once: the holder gives it keyed by its command, the agent
+  takes each key once, and the keys its history holds go with it. A graph's
+  question, LangGraph's `interrupt()`, is an escalation by its interrupt's
+  id; once each is decided, the agent resumes its kept thread with
+  `Command(resume=...)` (`AgentRecord.answers`). Documented in "Commands,
+  the log and the holder" on the Campaigns page.
+- A campaign's `max_model_calls` limit bounds each agent's model calls over
+  all its runs: the host stops the agent at its next model request with
+  `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),
+  before it waits for a fleet's admission and not as the fleet's error.
+  `Campaign.limit(name)` gives a limit in force:
+  the value a `limits` command set, kept in the meta's `settings`, within
+  its ceiling.
+- `AgentHost.cancel(agent_id)` cancels a submitted agent by its id;
+  `AgentHost.holds(agent_id)` says whether the host holds it, live or
+  waiting; `AgentHost.running` says whether the host runs.
 - `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
-  the agent's history before its next model call.
+  the agent's history before its next model call. An inbox that may give a
+  message again gives it as `InboxMessage(key, message)`: the agent takes
+  each key once. The keys it took are in `LoopOutput.read`,
+  `Interruption.read` and its saved state, and an input
+  `{"messages": [...], "read": [...]}` starts a run with them.
 - `AgentHost.max_live_agents` may change while the host runs, on its event
   loop.
 - **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
@@ -249,6 +292,9 @@ agent sooner than 0.7.1 did.
 
 ### Changed
 
+- The `langgraph` extra requires `langgraph` 1.2.20 or later; it allowed
+  1.1.5. Earlier versions give every `interrupt()` of one task the same id,
+  so a campaign could not tell a tool's second question from its first.
 - The agent loop's key token is a full UUID rather than 8 hex digits: an
   agent call's key is its message's id at a callee that many processes
   reach.
