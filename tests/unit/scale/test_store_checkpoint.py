@@ -823,21 +823,185 @@ def test_a_fork_of_the_checkpoint_the_saver_read_costs_no_store_call():
 	assert campaign_of(KeyValueSaver(store)) == "u"
 
 
-def test_a_fork_with_no_parent_reads_no_older_checkpoint():
-	"""Above ``keep_last=1``, a fork with no parent, of a checkpoint the
-	saver has not read, reads the head and no older checkpoint: it has no
-	parent to read. (``aupdate_state`` reads the checkpoint it forks.)"""
-	costs = []
-	for fork in (False, True):
+@pytest.mark.parametrize("keep_last", [2, 3])
+def test_a_fork_of_an_older_checkpoint_names_its_campaign_unread(keep_last):
+	"""Above ``keep_last=1``, a fork of an older checkpoint the saver keeps,
+	by a saver that has not read it, names that checkpoint's campaign, found
+	among the kept ones, not its parent's, nor none when the parent is no
+	longer kept. (``aupdate_state`` reads the checkpoint it forks first.)"""
+	def thread() -> MemoryStore:
+		# c1 (v) -> c2 (u) -> c3: c2 is kept, and c1 only at keep_last=3.
+		store = MemoryStore()
+		put_named(KeyValueSaver(store, keep_last=keep_last), "c1", campaign="v")
+		put_named(
+			KeyValueSaver(store, keep_last=keep_last), "c2", parent="c1", campaign="u"
+		)
+		put_named(KeyValueSaver(store, keep_last=keep_last), "c3", parent="c2")
+		return store
+
+	store = thread()
+	put_named(KeyValueSaver(store, keep_last=keep_last), "f1", parent="c1", fork=True)
+	assert campaign_of(KeyValueSaver(store)) == "u"  # c2's, not c1's or none
+	if keep_last == 3:  # a copy of c1, which has no parent
+		store = thread()
+		put_named(KeyValueSaver(store, keep_last=3), "f2", fork=True)
+		assert campaign_of(KeyValueSaver(store)) == "v"
+
+
+def test_a_fork_unread_reads_the_kept_checkpoints_until_the_one_it_copies():
+	"""Unread, a fork reads the head, the index, and the older checkpoints
+	the saver keeps, newest first, until the one it copies; a plain write
+	reads the head, and its parent if the head is not it."""
+	costs = {}
+	for name, parent, fork in (
+		("f1", "c2", True),  # copies c3: head, index, c3
+		("f2", None, True),  # copies c1: head, index, c3, c2, c1
+		("p1", "c2", False),  # follows c2: head, c2
+	):
 		store = CountingStore()
-		put_named(KeyValueSaver(store, keep_last=2), "c1", campaign="u")
-		put_named(KeyValueSaver(store, keep_last=2), "c2", parent="c1", campaign="u")
+		put_named(KeyValueSaver(store, keep_last=4), "c1", campaign="u")
+		for i in (2, 3, 4):
+			put_named(KeyValueSaver(store, keep_last=4), f"c{i}", parent=f"c{i - 1}")
 		store.take()
-		saver = KeyValueSaver(store, keep_last=2)
-		put_named(saver, "c3", campaign=None if fork else "u", fork=fork)
-		costs.append(store.take())
-	named, forked = costs
-	assert forked == {**named, "get": named["get"] + 1}
+		saver = KeyValueSaver(store, keep_last=4)
+		saver._kept_carrier = counted(saver._kept_carrier, costs, name, store)
+		put_named(saver, name, parent=parent, fork=fork)
+		assert campaign_of(KeyValueSaver(store)) == "u"
+	assert costs == {"f1": 3, "f2": 5, "p1": 2}
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_fork_whose_copy_is_gone_names_its_parents_campaign_if_kept(kept):
+	"""Unread, a fork whose copied checkpoint the store no longer holds, or
+	never did, names the campaign of its parent, if kept, read on the way
+	there, without reading older ones; else none, at no further read."""
+	costs = {}
+	store = CountingStore()
+	put_named(KeyValueSaver(store, keep_last=4), "c1", campaign="v")
+	put_named(KeyValueSaver(store, keep_last=4), "c2", parent="c1", campaign="u")
+	put_named(KeyValueSaver(store, keep_last=4), "c3", parent="c2", campaign="w")
+	put_named(KeyValueSaver(store, keep_last=4), "c4", parent="c3")
+	store.delete("lg/t//c/c3")  # the checkpoint the fork copies
+	if not kept:
+		store.delete("lg/t//c/c2")
+	store.take()
+	saver = KeyValueSaver(store, keep_last=4)
+	saver._kept_carrier = counted(saver._kept_carrier, costs, "f1", store)
+	put_named(saver, "f1", parent="c2", fork=True)
+	# head, index, c3, then c2, the parent: c1 is older than the parent
+	assert costs == {"f1": 4}
+	assert campaign_of(KeyValueSaver(store)) == ("u" if kept else None)
+
+
+@pytest.mark.parametrize("keep_last", [1, 2, 3])
+async def test_a_fork_of_delta_state_whose_parent_is_gone_keeps_its_history(
+	keep_last,
+):
+	"""A fork copies a checkpoint as a new child of that checkpoint's parent.
+	With a delta channel not snapshotted since, it takes the history of the
+	checkpoint it copies when the saver no longer keeps the parent: a fork of
+	the head at ``keep_last=1``, of the oldest kept checkpoint above."""
+	from typing import Annotated, TypedDict
+
+	DeltaChannel = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+
+	def accumulate(state, batches):
+		return state + [value for batch in batches for value in batch]
+
+	class State(TypedDict):
+		history: Annotated[list[str], DeltaChannel(accumulate, snapshot_frequency=100)]
+
+	builder = StateGraph(State)
+	builder.add_node("append", lambda state: {"history": ["node"]})
+	builder.add_edge(START, "append")
+	builder.add_edge("append", END)
+	store = MemoryStore()
+	graph = builder.compile(checkpointer=KeyValueSaver(store, keep_last=keep_last))
+	config = {"configurable": {"thread_id": "delta"}}
+	for label in ["one", "two"]:
+		await graph.ainvoke({"history": [label]}, config)
+	states = [s async for s in graph.aget_state_history(config)]
+	assert len(states) == keep_last
+	copied = states[-1]
+	assert copied.parent_config is not None
+	assert copied.values["history"]
+	forked = await graph.aupdate_state(copied.config, None, as_node="__copy__")
+	assert (await graph.aget_state(forked)).values == copied.values
+	again = builder.compile(checkpointer=KeyValueSaver(store, keep_last=keep_last))
+	assert (await again.aget_state(config)).values == copied.values
+	await again.ainvoke({"history": ["three"]}, config)
+	assert (await again.aget_state(config)).values["history"] == [
+		*copied.values["history"],
+		"three",
+		"node",
+	]
+
+
+def delta_graph():
+	from typing import Annotated, TypedDict
+
+	DeltaChannel = pytest.importorskip("langgraph.channels.delta").DeltaChannel
+
+	def accumulate(state, batches):
+		return state + [value for batch in batches for value in batch]
+
+	class State(TypedDict):
+		history: Annotated[list[str], DeltaChannel(accumulate, snapshot_frequency=100)]
+
+	builder = StateGraph(State)
+	builder.add_node("append", lambda state: {"history": ["node"]})
+	builder.add_edge(START, "append")
+	builder.add_edge("append", END)
+	return builder
+
+
+@pytest.mark.parametrize("keep_last", [2, 3])
+async def test_a_delta_fork_takes_the_history_of_its_copy_not_of_a_sibling(keep_last):
+	"""An update from the copied checkpoint's parent makes a sibling of it,
+	with the same parent and other channel versions. With the parent gone,
+	a fork takes the history of the checkpoint it copies, kept older than
+	the sibling, not the sibling's."""
+	store = MemoryStore()
+	saver = KeyValueSaver(store, keep_last=keep_last)
+	graph = delta_graph().compile(checkpointer=saver)
+	config = {"configurable": {"thread_id": "delta"}}
+	for label in ["one", "two"]:
+		await graph.ainvoke({"history": [label]}, config)
+	copied = await graph.aget_state(config)
+	await graph.aupdate_state(copied.parent_config, {"history": ["t"]}, as_node="append")
+	for _ in range(keep_last - 2):  # the sibling is kept, and no longer the head
+		await graph.aupdate_state(config, {"history": ["u"]}, as_node="append")
+	assert saver.get_tuple(copied.parent_config) is None
+	forked = await graph.aupdate_state(copied.config, None, as_node="__copy__")
+	assert (await graph.aget_state(forked)).values == copied.values
+
+
+def test_a_delta_write_whose_parent_is_gone_raises_unless_a_fork_finds_its_copy():
+	"""Only a fork takes the history of another checkpoint: a write, or a
+	fork with no kept checkpoint of its parent and versions, whose parent is
+	gone still raises."""
+	saver = KeyValueSaver(MemoryStore(), keep_last=3)
+	put_named(saver, "c1")
+	cp = empty_checkpoint()
+	cp["id"] = "c2"
+	cp["channel_versions"] = {"history": 1}
+	metadata = {"step": 1, "counters_since_delta_snapshot": {"history": 1}}
+	config = {"configurable": {"thread_id": "t", "checkpoint_ns": "", "checkpoint_id": "c0"}}
+	with pytest.raises(ValueError, match="missing parent 'c0'"):
+		saver.put(config, cp, metadata, {})
+	with pytest.raises(ValueError, match="missing parent 'c0'"):
+		saver.put(config, cp, {**metadata, "source": "fork"}, {})
+
+
+def counted(carrier, costs, name, store):
+	"""``carrier``, noting under ``name`` the gets made up to its return."""
+
+	def wrapped(*args):
+		found = carrier(*args)
+		costs[name] = store.calls["get"]
+		return found
+
+	return wrapped
 
 
 class CountingStore(MemoryStore):

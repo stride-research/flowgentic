@@ -198,9 +198,12 @@ agent sooner than 0.7.1 did.
   running. Each checkpoint names its campaign (`CAMPAIGN_KEY` in its
   metadata; both exported from `flowgentic.langgraph`), and `KeyValueSaver`
   carries the name forward over a write with a plain config, and over a
-  fork (`as_node="__copy__"`), at no store call: a thread whose last checkpoint names another campaign, or on
-  `KeyValueSaver` none (a thread made again outside the campaign), is
-  deleted with a warning, and the agent starts from its input. On another
+  fork (`as_node="__copy__"`), which takes the name of the checkpoint
+  it copies, the newest or an older kept one; either at no store call
+  after LangGraph's read of the checkpoint: a thread whose last
+  checkpoint names another campaign, or on `KeyValueSaver` none (a
+  thread made again outside the campaign), is deleted with a warning, and
+  the agent starts from its input. On another
   checkpointer, a thread that names none is the campaign's if the campaign
   records the agent as run and not ended. A checkpointer that cannot delete
   threads fails the agent instead, naming itself and the thread. With
@@ -272,6 +275,12 @@ agent sooner than 0.7.1 did.
   one call suspended the agent. The agent was counted as working until it
   resumed. While such a call runs, the agent counts as that call's state, as
   it does outside a suspension.
+- `KeyValueSaver`: a fork (`as_node="__copy__"`) of a graph with a LangGraph
+  delta channel whose snapshot is older than the copied checkpoint no longer
+  raises `ValueError` when the saver no longer keeps the copied checkpoint's
+  parent, which is always so at `keep_last=1`. The fork takes the delta
+  history of the checkpoint it copies: a kept one with the same parent and
+  the same channel versions.
 
 ## [0.7.1] - 2026-11-30
 

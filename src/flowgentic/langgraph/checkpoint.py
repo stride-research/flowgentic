@@ -53,7 +53,12 @@ the same parent, or with none if it has none, which is the one it copies. A
 thread deleted and made again names none. The saver remembers which campaign
 the root checkpoint it last read or put names, and that checkpoint's parent,
 for the last 65,536 threads it touched, so that this costs no store call after
-the read that starts a run, an update or a fork.
+the read that starts a run, an update or a fork. Without it, a put reads the
+head, and, above ``keep_last=1``, the older checkpoints the saver keeps: for a
+plain write, its parent; for a fork, the kept ones newest first, until one
+with the same parent, or the parent. So a fork read this way, of a thread
+whose kept checkpoints share a parent, names the newest of them, not always
+the one it copies.
 
 One process owns each thread's writes. Within a process, the saver serializes
 updates for a thread and reads the persisted head and pending writes before
@@ -341,10 +346,13 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 		after the checkpoint replaced its parent, the one the checkpoint
 		names. A fork copies a checkpoint as a new child of that checkpoint's
 		parent, or with no parent: it also carries the name of a checkpoint
-		with the same parent, or with none, which is the one it copies. Known
-		without a store call when the checkpoint is the one this saver last
-		read or put for the thread; else from a read of the head and, above
-		``keep_last=1``, of the parent."""
+		with the same parent, or with none: the one it copies, or, if that
+		parent has several kept children and the copy was not the last read,
+		the newest of them. Known without a store call when the checkpoint is
+		the one this saver last read or put for the thread; else from a read
+		of the head and, above ``keep_last=1``, of the older checkpoints the
+		saver keeps: for a fork, newest first, until one with its parent or
+		its parent."""
 
 		def carries(saved_id: str, saved_parent: str | None) -> bool:
 			return saved_id in (parent_id, checkpoint_id) or (
@@ -358,13 +366,44 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 		head = self.store.get(f"{prefix}/head", None)
 		if head is not None and carries(head[0], head[3]):
 			saved = head[1:]
-		elif self.keep_last > 1 and parent_id is not None:
-			saved = self.store.get(f"{prefix}/c/{_key_part(parent_id)}", None)
+		elif self.keep_last > 1:
+			saved = self._kept_carrier(prefix, parent_id, fork)
 		else:
 			saved = None
 		if saved is None:
 			return None
 		return self.serde.loads_typed(saved[1]).get(CAMPAIGN_KEY)
+
+	def _kept_carrier(
+		self, prefix: str, parent_id: str | None, fork: bool
+	) -> tuple | None:
+		"""Of the older checkpoints the saver keeps, the one whose name a root
+		checkpoint put with a plain config carries, when the head is not it:
+		for a fork, the newest with the same parent (or none), which is the
+		one it copies unless that parent has several kept children; else, or
+		if none is kept, the parent."""
+		if fork:
+			for old, saved in self._kept_until(prefix, parent_id):
+				if saved is not None and saved[2] == parent_id:
+					return saved
+				if old == parent_id:
+					return saved
+			return None
+		if parent_id is None:
+			return None
+		return self.store.get(f"{prefix}/c/{_key_part(parent_id)}", None)
+
+	def _kept_until(
+		self, prefix: str, parent_id: str | None
+	) -> Iterator[tuple[str, tuple | None]]:
+		"""The older checkpoints the saver keeps, each id with what is saved
+		under it (``None`` if nothing), read newest first, down to the parent,
+		if kept: a checkpoint's id is newer than its parent's, so none older is
+		a child of it."""
+		for old in reversed(self.store.get(f"{prefix}/index", [])):
+			yield old, self.store.get(f"{prefix}/c/{_key_part(old)}", None)
+			if old == parent_id:
+				return
 
 	def _history(self, typed: tuple) -> dict:
 		# A checkpoint with unsnapshotted delta channels carries their inherited
@@ -415,6 +454,12 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			existing = self._record(thread, ns, checkpoint["id"])
 			if existing is not None:
 				return (*typed, *existing[1][0][2:])
+			if metadata.get("source") == "fork":
+				history = self._copied_history(
+					thread, ns, parent_id, channels, checkpoint["channel_versions"]
+				)
+				if history is not None:
+					return (*typed, history)
 			raise ValueError(f"delta checkpoint requires missing parent {parent_id!r}")
 		parent = self._tuple(thread, ns, *record)
 		values = parent.checkpoint["channel_values"]
@@ -429,6 +474,37 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			entry["writes"].extend(w for w in parent.pending_writes if w[1] == ch)
 			history[ch] = entry
 		return (*typed, self.serde.dumps_typed(history))
+
+	def _copied_history(
+		self,
+		thread: str,
+		ns: str,
+		parent_id: str,
+		channels: set[str],
+		versions: ChannelVersions,
+	) -> tuple | None:
+		"""The delta channels' history a fork whose parent the saver no longer
+		keeps carries: that of the checkpoint it copies, which has the same
+		values, channel versions and parent. Of the head, and of the older
+		checkpoints kept, newest first, the first with that parent and those
+		versions that holds the history of every channel."""
+		prefix = self._prefix(thread, ns)
+
+		def copies() -> Iterator[tuple]:
+			head = self.store.get(f"{prefix}/head", None)
+			if head is not None and head[3] == parent_id:
+				yield head[1]
+			if self.keep_last > 1:
+				for _, saved in self._kept_until(prefix, parent_id):
+					if saved is not None and saved[2] == parent_id:
+						yield saved[0]
+
+		for typed in copies():
+			if channels - self._history(typed).keys():
+				continue
+			if self.serde.loads_typed(typed[:2])["channel_versions"] == versions:
+				return typed[2]
+		return None
 
 	def _registry(self, thread_id: str) -> dict[str, str | None]:
 		"""The thread's namespaces, each with the id of the parent's checkpoint
