@@ -204,7 +204,9 @@ jobs:
           A2A_HPC_DEPLOY_KEY: ${{ secrets.A2A_HPC_DEPLOY_KEY }}
         run: |
           if [ -z "$A2A_HPC_DEPLOY_KEY" ]; then
-            echo "::notice::No A2A_HPC_DEPLOY_KEY secret: flowgentic.a2a's tests against a2a-hpc did not run."
+            msg="No A2A_HPC_DEPLOY_KEY secret: flowgentic.a2a's tests against a2a-hpc did not run."
+            echo "::warning::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -222,9 +224,11 @@ jobs:
           rm -f "$key"
           echo "run=true" >> "$GITHUB_OUTPUT"
 
-      # The import first, so that the tests cannot skip for want of it.
+      # With a2a-hpc required, a test that would skip for want of it fails.
       - name: Run flowgentic.a2a's tests
         if: steps.install.outputs.run == 'true'
+        env:
+          FLOWGENTIC_A2A_REQUIRED: '1'
         run: |
           a2a/bin/python -c "import a2a_hpc.api, importlib.metadata as m; print('a2a-hpc', m.version('a2a-hpc'))"
           a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc

@@ -1,18 +1,25 @@
 """Loopback a2a-hpc endpoints and clients for the tests of ``flowgentic.a2a``,
 built from a2a-hpc's stable API (``a2a_hpc.api``) alone, as the package is.
 
-The tests that need a2a-hpc skip without it, as in Flowgentic's main CI, where
-it is not installed: ``requirements-a2a.txt`` installs it."""
+The tests that need a2a-hpc skip without it, as in Flowgentic's main CI jobs,
+where it is not installed: ``requirements-a2a.txt`` installs it. With
+``FLOWGENTIC_A2A_REQUIRED=1``, as in the CI job that installs it, they fail
+instead, so that they cannot pass by skipping."""
 
 from __future__ import annotations
 
 import contextlib
+import os
 
 
 def a2a_api():
-	"""``a2a_hpc.api``; skips the test without a2a-hpc."""
+	"""``a2a_hpc.api``; skips the test without a2a-hpc, unless it is required."""
 	import pytest
 
+	if os.environ.get("FLOWGENTIC_A2A_REQUIRED") == "1":
+		import a2a_hpc.api
+
+		return a2a_hpc.api
 	return pytest.importorskip("a2a_hpc.api")
 
 
