@@ -236,6 +236,55 @@ jobs:
           a2a/bin/python -c "import a2a_hpc.api, importlib.metadata as m; print('a2a-hpc', m.version('a2a-hpc'))"
           a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/flowgentic_a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc
 
+  # flowgentic.remote against RHAPSODY's agent contract, as a user installs
+  # them: the wheel with the rhapsody extra, and RHAPSODY at the commit
+  # requirements-rhapsody-agents.txt pins, which no release has yet. The tests
+  # run on RHAPSODY's echo engine; the wheel never names the commit.
+  tests_rhapsody_agents:
+    runs-on: ubuntu-latest
+    needs: lint_and_format
+    timeout-minutes: 30
+    steps:
+      - name: Fetch code
+        uses: actions/checkout@v7
+
+      - name: Set up python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Build the wheel
+        run: uv build --wheel
+
+      # PyPI refuses a package whose metadata names a direct reference.
+      - name: Check that the wheel names no direct reference
+        run: >-
+          python -c
+          "import glob, sys, zipfile; w = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); m = next(n for n in w.namelist() if n.endswith('.dist-info/METADATA')); bad = [l for l in w.read(m).decode().splitlines() if l.startswith('Requires-Dist:') and ' @ ' in l]; print('direct references:', bad); sys.exit(bool(bad))"
+
+      # The lock's versions as constraints, but for RHAPSODY's, which the pin replaces.
+      - name: Install the wheel with the rhapsody extra, and RHAPSODY's agent contract
+        run: |
+          uv export --frozen --extra dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/lock.txt"
+          grep -vE '^rhapsody-py==' "$RUNNER_TEMP/lock.txt" > constraints.txt
+          uv venv --python 3.12 remote
+          uv pip install --python remote/bin/python -c constraints.txt \
+            "$(ls dist/*.whl)[rhapsody]" pytest pytest-asyncio opentelemetry-sdk \
+            -r requirements-rhapsody-agents.txt
+
+      # With the contract required, a test that would skip for want of it fails.
+      - name: Run flowgentic.remote's tests
+        env:
+          FLOWGENTIC_RHAPSODY_AGENTS_REQUIRED: '1'
+        run: |
+          remote/bin/python -c "import rhapsody.backends.agents, importlib.metadata as m; print('rhapsody-py', m.version('rhapsody-py'))"
+          remote/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/remote tests/unit/test_rhapsody_seam.py
+
   # The suite on the lowest versions the dependency ranges allow, so the
   # floors in pyproject.toml stay true. The changed lock is not kept.
   tests_lowest:

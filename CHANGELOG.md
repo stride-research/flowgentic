@@ -11,6 +11,20 @@ predate this changelog, so their changes are not listed here.
 
 ### Added
 
+- **Remote agents, on RHAPSODY's agent contract** (`flowgentic.remote`,
+  experimental). `RemoteRunner(session, spec)` is an `AgentHost` runner whose
+  agents run in an engine behind RHAPSODY's engine-neutral agent contract
+  (`rhapsody.backends.agents`), such as Dragon's agents: the engine runs each
+  agent's model and tool calls, and Flowgentic owns the agent. The runner
+  starts each agent from its `AgentSpec`, sends each turn as an
+  `AITask(agent_id=...)` through the RHAPSODY `Session`, with a key that is
+  the same for every send of the turn, keeps the agent's turns in a store
+  (a campaign's, across processes), starts the agent again from its
+  conversation when its session ends, and stops it however it ends. Each
+  turn's usage is summed, and its model calls count towards the host's and
+  the campaign's. No RHAPSODY release has the contract yet: install it with
+  `pip install "flowgentic[rhapsody]" -r requirements-rhapsody-agents.txt`,
+  which pins RHAPSODY at a commit. See "Remote agents" in the docs.
 - **The front door: a campaign as an MCP server** (`flowgentic.door`, the
   `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
   `LoopRunner` to a harness such as Claude Code: tools to start agents, read
