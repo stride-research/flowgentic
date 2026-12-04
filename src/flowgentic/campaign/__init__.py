@@ -15,9 +15,18 @@ task that ended is run again.
   each suspension and at its end, and reads it before the agent runs.
   ``ToolRuntime(campaign=...)`` writes each task's outcome before its agent is
   told. ``add`` queues agents, for a campaign whose agents are listed before
-  any runs. One process should hold a campaign at a time: ``open``, which the
-  host calls, takes the next ``epoch``, and every record it writes carries
-  it, but nothing yet stops an older process that still runs.
+  any runs.
+- **One process at a time.** ``open``, which the host calls, claims the next
+  ``epoch``, once: a store that creates a key only if it is absent
+  (``FileStore``, ``MemoryStore``, the service store) gives each epoch to one
+  process. Every record it writes carries it. ``open(ttl=...)``, as a
+  ``Holder`` opens it, also keeps a lease, renewed every third of ``ttl``,
+  and ``open`` refuses while another process's lease is live
+  (``CampaignHeld``), unless told to take over. A process whose epoch a newer
+  one has replaced is stale: on a store that fences writes (``MemoryStore``,
+  the service store), the store refuses each of its writes, atomically
+  (``StaleEpoch``); on a ``FileStore``, the process finds out when it renews
+  its lease, and refuses its own writes from then on.
 - **Leaving and resuming.** At the end of an allocation, ``stop(leave=True)``
   ends the host and leaves its agents as they are: each keeps its state and
   its record. A process killed meanwhile leaves them at their last
@@ -63,6 +72,7 @@ its own async calls, if it has them, or calls on the campaign's threads.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -77,7 +87,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from flowgentic.store import MISSING, KeyValueStore
+from flowgentic.store import MISSING, KeyValueStore, StaleEpoch, epoch_key
 
 if TYPE_CHECKING:
 	from flowgentic.host import Agent, AgentResult, Suspended
@@ -90,6 +100,7 @@ __all__ = [
 	"ENDED",
 	"AgentRecord",
 	"Campaign",
+	"CampaignHeld",
 	"Command",
 	"Holder",
 	"LogEntry",
@@ -128,6 +139,14 @@ _UNREADABLE = (
 )
 # Who did what the campaign's agents did, in its log.
 CAMPAIGN_ACTOR = "campaign"
+
+
+class CampaignHeld(RuntimeError):
+	"""Another process holds the campaign: its lease is live."""
+
+
+# The writes a stale process may not make.
+_WRITES = frozenset({"put", "delete", "create"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,14 +311,22 @@ class Campaign:
 		self.name = name
 		self.backend = store
 		self.prefix = f"campaign/{name}/"
-		self.store: KeyValueStore = _view(store, self.prefix + "state/")
-		self.epoch = 0
+		# Its epoch, whether it is stale, and the store as the epoch writes to
+		# it: shared with its guard, which keeps no campaign alive.
+		self._fence = _Fence(self, store)
+		self.ttl: float | None = None  # the lease's, if this process keeps one
+		self._renewal: asyncio.Task | None = None
+		self._lease_stop: asyncio.Event | None = None
+		self._lease_lock: asyncio.Lock | None = None
+		self._guard = _Guard(self._fence)
+		self.store: KeyValueStore = _view(store, self.prefix + "state/", self._guard)
 		self.owner: str | None = None
 		self.uid: str | None = None
 		self.limits: dict[str, Any] = {}
 		self.settings: dict[str, Any] = {}
 		# The holder that keeps the log and hears of each record written.
 		self._listener: Any = None
+		self._loop: asyncio.AbstractEventLoop | None = None  # where it opened
 		self._logging = False
 		self._log_seq = 0  # the last entry's number, written or on its way
 		self._log_puts: set[asyncio.Future] = set()  # entries on their way
@@ -321,24 +348,260 @@ class Campaign:
 		"""Whether this process holds the campaign: ``open`` has run."""
 		return self.epoch > 0
 
-	async def open(self, *, limits: Mapping[str, Any] | None = None) -> int:
-		"""Take the campaign for this process: the next epoch, written to its
-		meta with this process as the owner. Its epoch. The first open gives
-		the campaign its uid. ``limits``, given, replace the limits the meta
-		keeps; not given, those kept stand (``limits``)."""
+	@property
+	def epoch(self) -> int:
+		"""This process's epoch of the campaign: 0 until ``open``."""
+		return self._fence.epoch
+
+	@epoch.setter
+	def epoch(self, value: int) -> None:
+		self._fence.epoch = value
+
+	@property
+	def stale(self) -> bool:
+		"""Whether a newer epoch holds the campaign: this process writes
+		nothing more to it."""
+		return self._fence.stale
+
+	@stale.setter
+	def stale(self, value: bool) -> None:
+		self._fence.stale = value
+
+	@property
+	def _writer(self) -> Any:  # noqa: ANN401  # the store as this epoch writes to it
+		return self._fence.writer
+
+	@_writer.setter
+	def _writer(self, value: Any) -> None:  # noqa: ANN401
+		self._fence.writer = value
+
+	async def open(
+		self,
+		*,
+		limits: Mapping[str, Any] | None = None,
+		ttl: float | None = None,
+		take_over: bool = False,
+	) -> int:
+		"""Take the campaign for this process: claim the next epoch, once, and
+		write it to the meta with this process as the owner. Its epoch. The
+		first open gives the campaign its uid. ``limits``, given, replace the
+		limits the meta keeps; not given, those kept stand (``limits``).
+
+		``CampaignHeld`` while another process's lease is live, unless
+		``take_over``: that process is stale from then on. ``ttl``: seconds of
+		a lease this process keeps, renewed every third of them while the
+		campaign is open, until ``release``; none by default, as for a host
+		with no holder, but a process that holds the campaign keeps its lease,
+		for its new epoch. Of two processes that open at once, the later claim
+		wins: the other gets ``CampaignHeld``, if it sees the claim before it
+		writes, or is stale."""
+		if ttl is not None and not ttl > 0:
+			raise ValueError("ttl must be more than 0 seconds")
+		lease = await self.lease()
+		if lease is not None and not take_over and not self._owns(lease):
+			raise CampaignHeld(_held(self.name, lease))
 		meta = await self.meta() or {"name": self.name, "created": time.time()}
-		self.epoch = int(meta.get("epoch", 0)) + 1
 		self.owner = _owner()
+		epoch = await self._claim(int(meta.get("epoch", 0)) + 1)
+		# Two opens at once both claim; the newer claim wins, and the older
+		# open, which sees it, gives way before it writes anything.
+		if await self._call("contains", epoch_key(self.prefix, epoch + 1)):
+			raise CampaignHeld(
+				f"campaign {self.name}: another process claimed epoch {epoch + 1} "
+				f"as this one claimed {epoch}"
+			)
+		self.epoch = epoch
+		self.stale = False
+		self._loop = asyncio.get_running_loop()
+		fenced = getattr(self.backend, "fenced", None)
+		self._writer = (
+			self.backend if fenced is None else fenced(self.prefix, self.epoch)
+		)
 		meta.update(epoch=self.epoch, owner=self.owner, opened=time.time())
 		meta.setdefault("uid", uuid.uuid4().hex)
 		if limits is not None:
 			meta["limits"] = dict(limits)
 		meta["v"] = _VERSION
-		await self._call("put", self.prefix + "meta", meta)
+		try:
+			await self._call("put", self.prefix + "meta", meta)
+		except StaleEpoch as exc:  # claimed meanwhile by another open
+			raise CampaignHeld(
+				f"campaign {self.name}: another process claimed an epoch after {epoch}"
+			) from exc
 		self.uid = meta["uid"]
 		self.limits = dict(meta.get("limits") or {})
 		self.settings = dict(meta.get("settings") or {})
+		if ttl is None:
+			ttl = self.ttl  # the lease it holds, for its new epoch now
+		if ttl is not None:
+			await self.hold(ttl)
 		return self.epoch
+
+	async def _claim(self, epoch: int) -> int:
+		"""The first epoch from ``epoch`` up that this process creates: the
+		meta's lags the newest claimed only by claims whose process ended
+		before it wrote the meta, so the claims have no gaps, and the newest
+		but one is stale. In a store that cannot create a key only if absent,
+		``epoch`` itself, unclaimed."""
+		if getattr(self.backend, "create", None) is None:
+			return epoch
+		claim = {"owner": self.owner, "at": time.time()}
+		for n in range(epoch, epoch + 1_000):
+			if await self._call("create", epoch_key(self.prefix, n), claim):
+				return n
+		# A meta far behind the claims, as one restored from a backup: from
+		# the newest claim listed.
+		start = self.prefix + "epochs/"
+		listed = await self._call("keys", start)
+		newest = max(
+			(int(k[len(start) :]) for k in listed if k[len(start) :].isdigit()),
+			default=epoch,
+		)
+		for n in range(newest + 1, newest + 1_000):
+			if await self._call("create", epoch_key(self.prefix, n), claim):
+				return n
+		raise RuntimeError(f"campaign {self.name}: no epoch claimed in 2,000 tries")
+
+	def _owns(self, lease: Mapping[str, Any]) -> bool:
+		"""Whether ``lease`` is this process's, at its epoch."""
+		return (
+			self.opened
+			and lease.get("epoch") == self.epoch
+			and lease.get("owner") == self.owner
+		)
+
+	async def lease(self) -> dict | None:
+		"""The live lease of the process that holds the campaign: ``{epoch,
+		owner, expires, ttl}``; ``None`` if none is live. Expiry is by this
+		machine's clock: hosts that share a campaign keep their clocks in
+		step."""
+		lease = await self._call("get", self.prefix + "lease", None)
+		if not isinstance(lease, dict) or lease.get("expires", 0) <= time.time():
+			return None
+		return lease
+
+	async def hold(self, ttl: float) -> None:
+		"""Keep a lease of ``ttl`` seconds on the open campaign, renewed every
+		third of them, until ``release``. A live lease of an older epoch is
+		taken over: ``open`` refused it, unless told to take over. One of a
+		newer epoch: ``CampaignHeld``, and this process is stale."""
+		if not self.opened:
+			raise RuntimeError("open the campaign first")
+		if not ttl > 0:
+			raise ValueError("ttl must be more than 0 seconds")
+		self.ttl = ttl
+		if self._lease_lock is None:
+			self._lease_lock = asyncio.Lock()
+		async with self._lease_lock:
+			with contextlib.suppress(StaleEpoch):  # the store's refusal: stale
+				await self._renew()
+		if self.stale:
+			self.ttl = None
+			lease = await self.lease()
+			if lease is not None and lease.get("epoch", 0) > self.epoch:
+				raise CampaignHeld(_held(self.name, lease))
+			raise CampaignHeld(  # claimed, its lease not written yet
+				f"campaign {self.name}: an epoch newer than {self.epoch} is claimed"
+			)
+		if self._renewal is None:
+			self._lease_stop = asyncio.Event()
+			self._renewal = asyncio.get_running_loop().create_task(
+				self._keep_lease(ttl, self._lease_stop),
+				name=f"flowgentic-lease-{self.name}",
+			)
+
+	async def release(self) -> None:
+		"""Stop renewing the lease, and end it, if it is this process's: the
+		next process may open the campaign at once."""
+		renewal, self._renewal = self._renewal, None
+		if renewal is not None:
+			# Not cancelled: a renewal on its way would land after the delete.
+			self._lease_stop.set()
+			with contextlib.suppress(Exception):
+				await renewal
+		ttl, self.ttl = self.ttl, None
+		if ttl is None or self.stale:
+			return
+		async with self._lease_lock:
+			lease = await self._call("get", self.prefix + "lease", None)
+			if isinstance(lease, dict) and lease.get("epoch") == self.epoch:
+				await self._call("delete", self.prefix + "lease")
+
+	async def _keep_lease(self, ttl: float, stop: asyncio.Event) -> None:
+		"""Renew the lease every third of ``ttl``, counted from the start of
+		the renewal before, until ``stop``. A process that renewed none for
+		``ttl`` has lost its lease, which another may hold now: it is
+		stale."""
+		renewed = time.time()  # the last renewal that landed: hold's
+		turn = time.monotonic()
+		while not self.stale:
+			turn += ttl / 3
+			wait = turn - time.monotonic()
+			if wait > 0:
+				with contextlib.suppress(asyncio.TimeoutError):
+					await asyncio.wait_for(stop.wait(), wait)
+			if stop.is_set():  # seen also when renewals run late
+				return
+			try:
+				async with self._lease_lock:
+					await self._renew()
+				renewed = time.time()
+			except StaleEpoch:
+				return
+			except Exception as exc:  # the store's: tried again at the next turn
+				if time.time() - renewed >= ttl:
+					self._stale(f"its lease lapsed, renewed last {ttl:g} s ago or more")
+					return
+				log.warning(
+					"campaign %s: could not renew its lease (%s)",
+					self.name,
+					_error(exc),
+				)
+
+	async def _renew(self) -> None:
+		"""Renew this process's lease, unless a newer epoch holds the
+		campaign: then this process is stale."""
+		lease = await self._call("get", self.prefix + "lease", None)
+		if isinstance(lease, dict) and lease.get("epoch", 0) > self.epoch:
+			self._stale(f"epoch {lease['epoch']} holds its lease")
+			return
+		if await self._call("contains", epoch_key(self.prefix, self.epoch + 1)):
+			self._stale(f"epoch {self.epoch + 1} is claimed")
+			return
+		now = time.time()
+		new = {
+			"epoch": self.epoch,
+			"owner": self.owner,
+			"expires": now + self.ttl,
+			"ttl": self.ttl,
+		}
+		await self._call("put", self.prefix + "lease", new)
+
+	def _stale(self, why: str) -> None:
+		"""This process's epoch has been replaced: it writes nothing more."""
+		if self.stale:
+			return
+		self.stale = True
+		log.warning(
+			"campaign %s: epoch %d of this process is stale (%s): it writes nothing "
+			"more",
+			self.name,
+			self.epoch,
+			why,
+		)
+		if self._listener is None:
+			return
+		# A write refused in a thread of the store tells the listener on the
+		# event loop the campaign opened on.
+		try:
+			running = asyncio.get_running_loop()
+		except RuntimeError:
+			running = None
+		if self._loop is None or running is self._loop:
+			self._listener._stale()
+		else:
+			with contextlib.suppress(RuntimeError):  # its loop has closed
+				self._loop.call_soon_threadsafe(self._listener._stale)
 
 	async def meta(self) -> dict | None:
 		"""The campaign's meta: its name, uid, epoch and owner, its
@@ -391,7 +654,11 @@ class Campaign:
 		return f"{token}.{self.epoch}"
 
 	def close(self) -> None:
-		"""End the campaign's threads, once their calls end."""
+		"""End the campaign's threads, once their calls end, and stop renewing
+		its lease, which lapses."""
+		renewal, self._renewal = self._renewal, None
+		if renewal is not None:
+			renewal.cancel()
 		finalizer, self._finalizer = self._finalizer, None
 		self._executor = None
 		if finalizer is not None:
@@ -676,7 +943,9 @@ class Campaign:
 			"agent": agent,
 			"detail": dict(detail),
 		}
-		await self._call("put", self.command_key(key), data)
+		# A command is input, which any process may send, a stale one too:
+		# not this epoch's state.
+		await self._call("put", self.command_key(key), data, fenced=False)
 		return key
 
 	async def commands(self) -> list[Command]:
@@ -762,7 +1031,7 @@ class Campaign:
 		first missing, and a later read goes on from there. A put that fails is
 		made again, twice; then the entry is lost, and logged, and written as
 		``lost`` before a later entry, or by the next holder."""
-		if not self._logging:
+		if not self._logging or self.stale:
 			return None
 		self._log_seq += 1
 		entry = {
@@ -831,6 +1100,8 @@ class Campaign:
 				try:
 					await self._call("put", self.log_key(entry["seq"]), entry)
 					break
+				except StaleEpoch:
+					return entry["seq"]  # the newer epoch logs from here on
 				except Exception as exc:
 					error = exc
 					if pause is not None:
@@ -964,11 +1235,13 @@ class Campaign:
 
 	# --- the store ------------------------------------------------------------------
 
-	async def _call(self, name: str, *args: Any) -> Any:
-		"""The store's call ``name(*args)``, off the event loop."""
-		acall = getattr(self.backend, "a" + name, None)
-		if acall is not None:
-			return await acall(*args)
+	async def _call(self, name: str, *args: Any, fenced: bool = True) -> Any:  # noqa: ANN401
+		"""The store's call ``name(*args)``, off the event loop. Writes go
+		through this epoch's view of the store, refused once it is stale,
+		unless not ``fenced``."""
+		target = self._guard if fenced and name in _WRITES else self.backend
+		if hasattr(self.backend, "a" + name) and hasattr(target, "a" + name):
+			return await getattr(target, "a" + name)(*args)
 		if self._executor is None:
 			self._executor = ThreadPoolExecutor(
 				max_workers=self._threads, thread_name_prefix="flowgentic-campaign"
@@ -976,7 +1249,7 @@ class Campaign:
 			self._finalizer = weakref.finalize(
 				self, self._executor.shutdown, wait=False
 			)
-		call = partial(getattr(self.backend, name), *args)
+		call = partial(getattr(target, name), *args)
 		return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
 
@@ -1053,6 +1326,15 @@ def _unescape(part: str) -> str:
 	return part.replace("%2F", "/").replace("%25", "%")
 
 
+def _held(name: str, lease: Mapping[str, Any]) -> str:
+	left = max(0.0, float(lease.get("expires", 0)) - time.time())
+	return (
+		f"campaign {name} is held by epoch {lease.get('epoch')}, "
+		f"{lease.get('owner')}, whose lease ends in {left:.0f} s unless it renews "
+		"it: open(take_over=True) to take it over"
+	)
+
+
 def _owner() -> str:
 	"""This process: its host, its pid, and its Slurm job, if it has one."""
 	owner = f"{socket.gethostname()}:{os.getpid()}"
@@ -1060,21 +1342,94 @@ def _owner() -> str:
 	return f"{owner}:slurm-{job}" if job else owner
 
 
-class _View:
-	"""A store's keys under a prefix, as a store of their own."""
+class _Fence:
+	"""A campaign's epoch, whether it is stale, and the store as the epoch
+	writes to it: what its guard needs, without the campaign itself, which
+	it names by a weak reference."""
 
-	def __init__(self, store: KeyValueStore, prefix: str) -> None:
+	__slots__ = ("campaign", "epoch", "name", "stale", "writer")
+
+	def __init__(self, campaign: Campaign, store: Any) -> None:  # noqa: ANN401
+		self.campaign = weakref.ref(campaign)
+		self.name = campaign.name
+		self.epoch = 0
+		self.stale = False
+		self.writer = store
+
+
+class _Guard:
+	"""A campaign's writes: through its epoch's view of the store, if the
+	store fences writes, and refused once the campaign is stale."""
+
+	def __init__(self, fence: _Fence) -> None:
+		self._fence = fence
+
+	def _target(self) -> Any:  # noqa: ANN401
+		f = self._fence
+		if f.stale:
+			raise StaleEpoch(f"epoch {f.epoch} of campaign {f.name} is stale")
+		return f.writer
+
+	def _stale(self, exc: StaleEpoch) -> None:
+		campaign = self._fence.campaign()
+		if campaign is None:
+			self._fence.stale = True
+		else:
+			campaign._stale(str(exc))
+
+	def put(self, key: str, value: Any) -> None:  # noqa: ANN401
+		try:
+			self._target().put(key, value)
+		except StaleEpoch as exc:
+			self._stale(exc)
+			raise
+
+	def delete(self, key: str) -> None:
+		try:
+			self._target().delete(key)
+		except StaleEpoch as exc:
+			self._stale(exc)
+			raise
+
+	def create(self, key: str, value: Any) -> bool:  # noqa: ANN401
+		try:
+			return self._target().create(key, value)
+		except StaleEpoch as exc:
+			self._stale(exc)
+			raise
+
+	async def aput(self, key: str, value: Any) -> None:  # noqa: ANN401
+		try:
+			await self._target().aput(key, value)
+		except StaleEpoch as exc:
+			self._stale(exc)
+			raise
+
+	async def adelete(self, key: str) -> None:
+		try:
+			await self._target().adelete(key)
+		except StaleEpoch as exc:
+			self._stale(exc)
+			raise
+
+
+class _View:
+	"""A store's keys under a prefix, as a store of their own; its writes
+	through ``writes``, the store by default."""
+
+	def __init__(self, store: KeyValueStore, prefix: str, writes: Any = None) -> None:  # noqa: ANN401
 		self._store = store
+		self._writes = store if writes is None else writes
 		self.prefix = prefix
 
 	def get(self, key: str, default: Any = MISSING) -> Any:
 		return self._store.get(self.prefix + key, default)
 
 	def put(self, key: str, value: Any) -> None:
-		self._store.put(self.prefix + key, value)
+		self._writes.put(self.prefix + key, value)
 
 	def delete(self, key: str) -> None:
-		self._store.delete(self.prefix + key)
+		self._writes.delete(self.prefix + key)
 
 	def contains(self, key: str) -> bool:
 		return self._store.contains(self.prefix + key)
@@ -1091,20 +1446,20 @@ class _AsyncView(_View):
 		return await self._store.aget(self.prefix + key, default)
 
 	async def aput(self, key: str, value: Any) -> None:
-		await self._store.aput(self.prefix + key, value)
+		await self._writes.aput(self.prefix + key, value)
 
 	async def adelete(self, key: str) -> None:
-		await self._store.adelete(self.prefix + key)
+		await self._writes.adelete(self.prefix + key)
 
 	async def acontains(self, key: str) -> bool:
 		return await self._store.acontains(self.prefix + key)
 
 
-def _view(store: KeyValueStore, prefix: str) -> KeyValueStore:
+def _view(store: KeyValueStore, prefix: str, writes: Any = None) -> KeyValueStore:  # noqa: ANN401
 	async_calls = all(
 		hasattr(store, f"a{n}") for n in ("get", "put", "delete", "contains")
 	)
-	return (_AsyncView if async_calls else _View)(store, prefix)
+	return (_AsyncView if async_calls else _View)(store, prefix, writes)
 
 
 from flowgentic.campaign.holder import Holder  # noqa: E402  # it uses the above

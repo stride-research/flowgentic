@@ -1146,13 +1146,16 @@ async def test_a_second_question_asked_as_the_process_is_killed_waits_for_its_ow
     assert record.status == "queued" and list(record.answers) == [asked_first]
 
     second = await held(inner, script, [ask_twice])
-    async with second.holder:
+    await second.holder.start(take_over=True)  # the killed holder's lease is still live
+    try:
         await second.holder.resume_agents()
         await second.holder.idle()
         ((_, asked_again),) = await asked(second.campaign, 1)
         assert asked_again != asked_first
         assert (await answer(second, asked_again, "denied", "not twice")).detail["reopened"] is True
         await second.holder.idle()
+    finally:
+        await second.holder.stop()
     await second.session.close()
     record = await second.campaign.record("a")
     assert record.status == "done"

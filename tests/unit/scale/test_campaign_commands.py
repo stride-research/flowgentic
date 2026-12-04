@@ -225,7 +225,7 @@ async def test_log_entries_are_written_a_few_at_a_time():
             self.now = self.most = 0
             self.lock = threading.Lock()
 
-        def put(self, key, value):
+        def put_pickled(self, key, data, fence=None):
             if "/log/" in key:
                 with self.lock:
                     self.now += 1
@@ -233,7 +233,7 @@ async def test_log_entries_are_written_a_few_at_a_time():
                 time.sleep(0.02)
                 with self.lock:
                     self.now -= 1
-            super().put(key, value)
+            super().put_pickled(key, data, fence)
 
     store = Slow()
     campaign = Campaign(store, "screen", threads=4)
@@ -778,10 +778,12 @@ async def test_a_command_is_applied_once_across_a_killed_holder(tmp_path, dies):
         campaign._listener = None
         campaign._logging = False
         first._open = False
+        campaign.close()  # its lease is not renewed, nor ended
         await first.host.stop(leave=True)
     second = holder_for(store, ScriptedTransport(answers))
     again = second.campaign
-    async with second:
+    await second.start(take_over=True)  # its lease is still live
+    try:
         await second.resume_agents()  # as a new allocation does
         await second.idle()
         assert await again.commands() == []
@@ -789,6 +791,8 @@ async def test_a_command_is_applied_once_across_a_killed_holder(tmp_path, dies):
         record = await again.record("a")
         assert (record.status, record.model_calls) == ("done", 2)
         assert record.output.messages[-1]["content"] == "go / more"
+    finally:
+        await second.stop()
 
 
 class Killed(BaseException):
@@ -801,6 +805,7 @@ def kill(holder):
     holder.campaign._listener = None
     holder.campaign._logging = False
     holder._open = False
+    holder.campaign.close()  # its lease is not renewed, nor ended
 
 
 async def test_a_holder_killed_before_it_logs_an_outcome_leaves_the_next_to_log_it(tmp_path):
@@ -824,7 +829,8 @@ async def test_a_holder_killed_before_it_logs_an_outcome_leaves_the_next_to_log_
     assert store.get("campaign/screen/applied")["command"] == key
     second = holder_for(store, ScriptedTransport(answers))
     again = second.campaign
-    async with second:
+    await second.start(take_over=True)  # its lease is still live
+    try:
         assert await again.commands() == []
         assert (await outcome(again, key)).detail["reopened"] is True
         # The agent the command reopened waits for a resume_agents or a wake.
@@ -833,6 +839,8 @@ async def test_a_holder_killed_before_it_logs_an_outcome_leaves_the_next_to_log_
         await second.resume_agents()
         await second.idle()
         assert (await again.record("a")).output.messages[-1]["content"] == "go / more"
+    finally:
+        await second.stop()
 
 
 @pytest.mark.parametrize("kind", ["message", "answer"])
@@ -856,11 +864,14 @@ async def test_a_reopen_applied_again_after_a_kill_runs_the_agent(tmp_path, kind
         kill(first)
         await first.host.stop(leave=True)
     second = holder_for(store, model, [request_approval])
-    async with second:
+    await second.start(take_over=True)  # its lease is still live
+    try:
         await second.idle()  # no resume_agents: the command gives it the host
         assert (await outcome(second.campaign, key)).detail["reopened"] is True
         record = await second.campaign.record("a")
         assert (record.status, record.model_calls) == ("done", 2)
+    finally:
+        await second.stop()
 
 
 # --- a message's effect, once ----------------------------------------------------------
@@ -959,9 +970,12 @@ async def test_a_message_given_again_after_a_kill_is_taken_once(tmp_path):
     second = await tasks_holder(inner, ScriptedTransport(script), tools)
     again = second.campaign
     try:
-        async with second:
+        await second.start(take_over=True)  # the killed holder's lease is still live
+        try:
             await second.resume_agents()
             await second.idle()
+        finally:
+            await second.stop()
     finally:
         await second.session.close()
     record = await again.record("a")
@@ -1017,7 +1031,8 @@ async def test_a_message_given_again_to_a_run_that_ends_without_asking_leaves_wi
     second = await tasks_holder(inner, model, tools)
     again = second.campaign
     try:
-        async with second:
+        await second.start(take_over=True)  # the killed holder's lease is still live
+        try:
             await second.resume_agents()
             await second.idle()
             record = await again.record("a")
@@ -1025,6 +1040,8 @@ async def test_a_message_given_again_to_a_run_that_ends_without_asking_leaves_wi
             assert model.calls == [] and "a" not in second._asked  # no model call, no inbox
             assert second._pending == {}
             await until(lambda: inner.keys(f"{again.prefix}inbox/") == [])
+        finally:
+            await second.stop()
     finally:
         await second.session.close()
 
@@ -1070,7 +1087,8 @@ async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_n
     model = ScriptedTransport(script)
     second = holder_for(inner, model, [note_it, request_approval])
     again = second.campaign
-    async with second:
+    await second.start(take_over=True)  # the killed holder's lease is still live
+    try:
         assert second._pending == {}
         if how == "done":
             more = await again.send("message", actor="ana", agent="a", text="and 8 more")
@@ -1078,6 +1096,8 @@ async def test_a_message_an_ended_agents_history_holds_leaves_the_store_at_the_n
             await again.send("answer", actor="ana", agent="a", call_id="c-approve", decision="approved")
         await second.poll()
         await second.idle()
+    finally:
+        await second.stop()
     assert await again.messages() == []
     record = await again.record("a")
     assert record.status == "done"
@@ -1142,7 +1162,7 @@ async def test_a_message_a_reopened_agents_input_holds_leaves_the_store_at_the_n
 
     second = holder_for(inner, ScriptedTransport(script), [note_it])
     again = second.campaign
-    await second.start()
+    await second.start(take_over=True)  # the killed holder's lease is still live
     try:
         assert [k for k, _ in second._pending["a"]] == [more]
         await second.poll()
@@ -1459,11 +1479,11 @@ async def test_a_reopen_waits_for_no_record_written_since_it_was_read():
         await holder.idle()
         call = campaign._call
 
-        async def meanwhile(name, key, *args):
+        async def meanwhile(name, key, *args, **kw):
             if name == "put" and "/inbox/" in key:  # the message, before the reopen
                 old = await call("get", campaign.agent_key("a"))
                 await call("put", campaign.agent_key("a"), {**old, "updated": 0.0})
-            return await call(name, key, *args)
+            return await call(name, key, *args, **kw)
 
         campaign._call = meanwhile
         key = await campaign.send("message", actor="h", agent="a", text="late")

@@ -25,7 +25,11 @@ one, and tools can share tensors through the same client.
   pickles values as RaDEX does, so callers share no objects.
 
 ``MemoryStore`` and ``FileStore`` also list their keys, ``keys(prefix)``,
-which a campaign needs to find its agents; RaDEX's client cannot.
+which a campaign needs to find its agents; RaDEX's client cannot. Both
+``create`` a key only if it is absent, atomically, as a campaign claims its
+epochs, and ``MemoryStore``, like the service store
+(``flowgentic.store.service``), gives a view whose writes it refuses once a
+newer epoch of a campaign is claimed (``fenced``).
 
 Values are pickled: a store must be trusted by every process that reads it,
 which holds for a store inside one job's allocation, and for a directory that
@@ -36,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import math
 import os
@@ -61,6 +66,7 @@ __all__ = [
 	"KeyValueStore",
 	"MemoryStore",
 	"RadexStore",
+	"StaleEpoch",
 ]
 
 log = logging.getLogger(__name__)
@@ -117,16 +123,31 @@ class AsyncKeyValueStore(Protocol):
 	async def acontains(self, key: str) -> bool: ...
 
 
+class StaleEpoch(RuntimeError):  # noqa: N818  # as KeyError: what happened
+	"""A write refused: it came from a process whose epoch of a campaign a
+	newer one has replaced (``fenced``)."""
+
+
+# A campaign's claimed epochs: ``<campaign prefix>epochs/<number>``.
+_EPOCH = re.compile(r"(.*/)epochs/(\d+)$")
+
+
+def epoch_key(prefix: str, epoch: int) -> str:
+	"""The key that claims ``epoch`` of the campaign whose keys start with
+	``prefix``."""
+	return f"{prefix}epochs/{epoch:012d}"
+
+
 class MemoryStore:
 	"""A dictionary in this process, shared by its threads."""
 
 	def __init__(self) -> None:
 		self._d: dict[str, bytes] = {}
 		self._lock = threading.Lock()
+		self._newest: dict[str, int] = {}  # each campaign's newest epoch
 
 	def get(self, key: str, default: Any = MISSING) -> Any:
-		with self._lock:
-			data = self._d.get(key)
+		data = self.get_pickled(key)
 		if data is None:
 			if default is MISSING:
 				raise KeyError(key)
@@ -135,13 +156,65 @@ class MemoryStore:
 		return pickle.loads(data)  # nosec B301
 
 	def put(self, key: str, value: Any) -> None:
-		data = pickle.dumps(value, protocol=5)
-		with self._lock:
-			self._d[key] = data
+		self.put_pickled(key, pickle.dumps(value, protocol=5))
 
-	def delete(self, key: str) -> None:
+	def create(self, key: str, value: Any) -> bool:
+		"""Put ``value`` under ``key`` if it has none, at once; whether it
+		did."""
+		return self.create_pickled(key, pickle.dumps(value, protocol=5))
+
+	def get_pickled(self, key: str) -> bytes | None:
+		"""The value of ``key`` as pickled, or ``None``."""
 		with self._lock:
+			return self._d.get(key)
+
+	def put_pickled(
+		self, key: str, data: bytes, fence: tuple[str, int] | None = None
+	) -> None:
+		"""Put a value already pickled; with ``fence``, ``(campaign prefix,
+		epoch)``, only if no newer epoch is claimed (``StaleEpoch``)."""
+		with self._lock:
+			self._check(fence)
+			self._d[key] = data
+			self._claimed(key)
+
+	def create_pickled(
+		self, key: str, data: bytes, fence: tuple[str, int] | None = None
+	) -> bool:
+		with self._lock:
+			self._check(fence)
+			if key in self._d:
+				return False
+			self._d[key] = data
+			self._claimed(key)
+			return True
+
+	def delete(self, key: str, fence: tuple[str, int] | None = None) -> None:
+		with self._lock:
+			self._check(fence)
 			self._d.pop(key, None)
+
+	def fenced(self, prefix: str, epoch: int) -> _Fenced:
+		"""This store, its writes refused once an epoch newer than ``epoch``
+		is claimed for the campaign whose keys start with ``prefix``: each
+		write checks, and writes, under the store's lock."""
+		return _Fenced(self, (prefix, epoch))
+
+	def _check(self, fence: tuple[str, int] | None) -> None:
+		if fence is not None:
+			prefix, epoch = fence
+			newest = self._newest.get(prefix, 0)
+			if newest > epoch:
+				raise StaleEpoch(
+					f"epoch {epoch} of campaign {prefix!r} is stale: epoch {newest} "
+					"holds it"
+				)
+
+	def _claimed(self, key: str) -> None:
+		found = _EPOCH.match(key)
+		if found is not None:
+			prefix, n = found.group(1), int(found.group(2))
+			self._newest[prefix] = max(self._newest.get(prefix, 0), n)
 
 	def contains(self, key: str) -> bool:
 		with self._lock:
@@ -203,18 +276,67 @@ class FileStore:
 		return self.root.joinpath(*names)
 
 	def get(self, key: str, default: Any = MISSING) -> Any:
-		try:
-			data = self.path(key).read_bytes()
-		except FileNotFoundError:
+		data = self.get_pickled(key)
+		if data is None:
 			if default is MISSING:
-				raise KeyError(key) from None
+				raise KeyError(key)
 			return default
 		# Written by a FileStore, in a directory its owner trusts.
 		return pickle.loads(data)  # nosec B301
 
 	def put(self, key: str, value: Any) -> None:
-		data = pickle.dumps(value, protocol=5)
+		self.put_pickled(key, pickle.dumps(value, protocol=5))
+
+	def create(self, key: str, value: Any) -> bool:
+		"""Put ``value`` under ``key`` if it has none, at once; whether it
+		did. The value's file is written whole, then linked to the key's
+		name, which fails if the key has one: of two processes that create
+		the same key, one does. On a filesystem with no hard links, the
+		key's file is created exclusively, then written."""
+		return self.create_pickled(key, pickle.dumps(value, protocol=5))
+
+	def get_pickled(self, key: str) -> bytes | None:
+		"""The value of ``key`` as pickled, or ``None``."""
+		try:
+			return self.path(key).read_bytes()
+		except FileNotFoundError:
+			return None
+
+	def put_pickled(self, key: str, data: bytes) -> None:
+		"""Put a value already pickled."""
 		path = self.path(key)
+		tmp = self._written(path, data)
+		try:
+			os.replace(tmp, path)
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+			raise
+		if self.fsync:
+			_fsync_dir(path.parent)
+
+	def create_pickled(self, key: str, data: bytes) -> bool:
+		path = self.path(key)
+		tmp = self._written(path, data)
+		try:
+			os.link(tmp, path)
+		except FileExistsError:
+			return False
+		except OSError as exc:
+			if exc.errno not in _NO_LINKS:
+				raise
+			created = self._create_exclusive(path, data)
+		else:
+			created = True
+		finally:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+		if created and self.fsync:
+			_fsync_dir(path.parent)
+		return created
+
+	def _written(self, path: Path, data: bytes) -> str:
+		"""A file of its own beside ``path``, holding ``data``; its name."""
 		path.parent.mkdir(parents=True, exist_ok=True)
 		# A name no key has: key files never start with a dot.
 		fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
@@ -224,13 +346,32 @@ class FileStore:
 				if self.fsync:
 					f.flush()
 					os.fsync(f.fileno())
-			os.replace(tmp, path)
 		except BaseException:
 			with contextlib.suppress(OSError):
 				os.unlink(tmp)
 			raise
-		if self.fsync:
-			_fsync_dir(path.parent)
+		return tmp
+
+	def _create_exclusive(self, path: Path, data: bytes) -> bool:
+		"""``create`` on a filesystem with no hard links: the key's file made
+		only if absent, then written. A write that fails takes it away; a
+		process killed before it ends leaves it empty, which reads as no
+		value (``EOFError``) but is claimed."""
+		try:
+			fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+		except FileExistsError:
+			return False
+		try:
+			with os.fdopen(fd, "wb") as f:
+				f.write(data)
+				if self.fsync:
+					f.flush()
+					os.fsync(f.fileno())
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(path)
+			raise
+		return True
 
 	def delete(self, key: str) -> None:
 		with contextlib.suppress(FileNotFoundError):
@@ -267,6 +408,35 @@ class FileStore:
 				if key.startswith(prefix):
 					found.append(key)
 		return sorted(found)
+
+
+class _Fenced:
+	"""A store's view whose writes carry a campaign's epoch, refused once a
+	newer epoch is claimed (``StaleEpoch``); its reads are the store's."""
+
+	def __init__(self, store: Any, fence: tuple[str, int]) -> None:  # noqa: ANN401
+		self.store = store
+		self.fence = fence
+
+	def get(self, key: str, default: Any = MISSING) -> Any:  # noqa: ANN401
+		return self.store.get(key, default)
+
+	def contains(self, key: str) -> bool:
+		return self.store.contains(key)
+
+	def keys(self, prefix: str = "") -> list[str]:
+		return self.store.keys(prefix)
+
+	def put(self, key: str, value: Any) -> None:  # noqa: ANN401
+		self.store.put_pickled(key, pickle.dumps(value, protocol=5), self.fence)
+
+	def create(self, key: str, value: Any) -> bool:  # noqa: ANN401
+		return self.store.create_pickled(
+			key, pickle.dumps(value, protocol=5), self.fence
+		)
+
+	def delete(self, key: str) -> None:
+		self.store.delete(key, self.fence)
 
 
 # The end of a value file's name: no key's part is written with it.
@@ -306,6 +476,12 @@ def _key_part_of(name: str) -> str | None:
 	except UnicodeDecodeError:
 		return None
 	return part if part and _file_part(part) == name else None
+
+
+# What ``os.link`` raises on a filesystem with no hard links.
+_NO_LINKS = frozenset(
+	{errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
+)
 
 
 def _fsync_dir(path: Path) -> None:

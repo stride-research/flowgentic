@@ -54,6 +54,31 @@ predate this changelog, so their changes are not listed here.
   id; once each is decided, the agent resumes its kept thread with
   `Command(resume=...)` (`AgentRecord.answers`). Documented in "Commands,
   the log and the holder" on the Campaigns page.
+- **One process holds a campaign at a time.** Each `Campaign.open` claims
+  the next epoch once, by a key the store creates only if it is absent
+  (`create`, now on `FileStore` and `MemoryStore`). A `Holder` keeps a lease
+  on the campaign (`ttl`, 60 s by default, renewed every third of it), and
+  `open` refuses another process while it is live (`CampaignHeld`), unless
+  told to take over (`Holder.start(take_over=True)`, `open(take_over=True)`).
+  A process taken over is stale: its writes raise `StaleEpoch`, at once on a
+  store that fences them, at its next renewal on a `FileStore`; its holder
+  stops and its agents leave. Of two processes that open at once, the later
+  claim wins, and the other mostly gets `CampaignHeld` before it writes. A
+  process that renews no lease for its `ttl` is stale too. `stop()` ends the
+  lease, even when the host fails to stop. Documented in "Holding a
+  campaign, one process at a time" on the Campaigns page.
+- **A store on a service** (`flowgentic.store.service`).
+  `python -m flowgentic.store.service --root DIR` serves a `FileStore` to the
+  jobs of many machines; `ServiceStore(address, token_file=...)` is its
+  client, a `KeyValueStore` that creates keys only if absent and fences a
+  campaign's writes. A token guards it; values travel pickled and the
+  service never unpickles them. Nothing is encrypted: it listens on a
+  loopback address or a socket file (mode 0600), reached through an SSH
+  tunnel, and refuses any other address unless given `--allow-network`
+  (`allow_network=True`). The token comes only from its file. A client has
+  10 s to send the token, and the service keeps 1,024 connections at most.
+- `FileStore.create` on a filesystem with no hard links makes the key's file
+  only if absent, and takes it away if its write fails.
 - A campaign's `max_model_calls` limit bounds each agent's model calls over
   all its runs: the host stops the agent at its next model request with
   `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),

@@ -259,7 +259,9 @@ owner, limits and settings), `agents/<id>` (one record per agent),
 `tasks/<task key>` (each ended task's outcome), `state/`, where the runner
 keeps its agents' state, and, for its holder (below), `events/<key>` (the
 commands not applied yet), `log/<number>` (the log), `inbox/<id>/<key>` (the
-messages not read for good yet) and `applied` (the command being closed).
+messages not read for good yet) and `applied` (the command being closed);
+then `epochs/<number>` (one per process that opened it) and `lease` (the
+holder's, below).
 `campaign.agents()` lists the records, `campaign.record(id)` reads one, and
 `campaign.add(agents)` queues agents before any runs. Listing needs a store
 that lists its keys, as `FileStore` and `MemoryStore` do.
@@ -434,14 +436,104 @@ A holder takes a host whose `LoopRunner` has no inbox of its own, started
 with `start()` or not running: not one running `run` or `run_indexed`.
 Another runner's agents are sent no messages: a `message` to one is refused.
 
+## Holding a campaign, one process at a time
+
+Each `open` claims the campaign's next epoch, once: the store creates
+`epochs/<number>` only if it is absent, so two processes that open at once
+get two epochs. A holder also keeps a lease, `{epoch, owner, expires, ttl}`,
+renewed every third of its `ttl` (`Holder(..., ttl=60.0)`, `open(ttl=...)`).
+While a process's lease is live, `open` refuses another with `CampaignHeld`,
+which says who holds it and for how long. `stop()` ends the lease, so the
+next job opens the campaign at once; a process killed leaves its lease to
+lapse, `ttl` seconds at most. To take over a campaign whose holder hangs, or
+runs in a job that will not end:
+
+```python
+await Holder(campaign, host).start(take_over=True)
+```
+
+The process taken over is stale: a newer epoch holds the campaign. It writes
+nothing more: its writes raise `StaleEpoch`, and it notes nothing in the
+log. Its holder stops, and its agents leave as they are, for the new holder
+to resume. When it finds out depends on the store:
+
+- `MemoryStore` and the service store (below) fence writes. Each write of
+  the stale process is refused at once, its check and its write made as one,
+  so nothing it writes lands after the newer epoch's claim.
+- `FileStore` does not. The stale process finds out when it next renews its
+  lease, within a third of its `ttl`, and refuses its own writes from then
+  on. Until then its writes land: take over a hung process, or one whose
+  writes can wait, not one at work.
+
+Two processes that open at once, neither told to take over, both claim an
+epoch, and the later claim wins: as with `take_over`, the older is stale. It
+mostly finds out before it writes anything: `open`, `hold` or
+`Holder.start()` raises `CampaignHeld`. If the newer claim lands only after
+the older took its lease, the older finds out at its next write (a store
+that fences) or renewal (a `FileStore`), and its holder stops.
+
+A process that renews no lease for its `ttl`, its store failing, is stale
+too: another may have opened the campaign meanwhile. One that opens its
+campaign again while it holds it keeps its lease, for its new epoch. A stale
+process still sends commands (`send`): a command is input for whichever
+process holds the campaign, not a write of its own epoch.
+
+Expiry is by each machine's clock: hosts that share a campaign keep their
+clocks in step. A host with no holder opens its campaign with no lease, as
+before, and `open` still refuses while a holder's lease is live.
+
+### A store on a service
+
+`FileStore` needs a filesystem every job sees. Where jobs run on machines that
+share none, or a campaign needs writes fenced, one process serves a
+`FileStore` and the jobs reach it:
+
+```bash
+python -m flowgentic.store.service --root ~/campaigns --listen 127.0.0.1:7461
+```
+
+It prints its address, and writes a token to `<root>/.token` (mode 0600)
+unless given `--token-file`. `--listen` takes `host:port`, or the path of a
+socket file. A job opens the store with the token:
+
+```python
+from flowgentic.store.service import ServiceStore
+
+store = ServiceStore("127.0.0.1:7461", token_file="~/campaigns/.token")
+campaign = Campaign(store, "screen")
+```
+
+`ServiceStore` is a `KeyValueStore`: it lists keys and creates a key only if
+absent, as `FileStore` does, and fences a campaign's writes. Each thread
+keeps one connection; a call whose connection broke is made once more on a
+new one. Values travel pickled, and the service stores them as they are,
+never unpickling them; only clients with the token connect. Nothing is
+encrypted: the service listens on a loopback address or a socket file, and
+other machines reach it through an SSH tunnel, such as
+`ssh -L 7461:127.0.0.1:7461 <the service's machine>`. It refuses any other
+address unless given `--allow-network` (`allow_network=True`), for a network
+you trust, and then logs a warning: whoever reads the token on the network
+can put values that every job unpickles. The token comes only from its
+file, and the service and `ServiceStore` warn of a file others can read.
+The service fences only the writes it serves: a `FileStore` on the same
+directory may take turns with it, not write at the same time.
+
+A client has 10 s to send the token, in a frame of 4 KiB at most, and the
+service keeps 1,024 connections at most; it asks TCP to find out the
+connections of jobs that died. A socket file is the user's alone (mode
+0600), and the service removes it when it stops; it never replaces a file
+that is not a socket. Stopping the service closes its clients' connections:
+a client's next call connects again. `ServiceStore.close()` closes every
+connection of the client, and a process forked from one that used it makes
+its own. A value too large for a frame, about 750 MiB, is a `ValueError`.
+
 ## Limits
 
-- One host process holds a campaign at a time. Each `open` (the host opens
-  its campaign as it starts) takes the next epoch, and the records carry it,
-  but nothing yet stops an older process still running. A second process
-  resumes the agents the first still runs, runs their pending tasks again, and
-  deletes states the first reads: an agent the first finished can end `failed`
-  in the second, and the record keeps whichever end lands last.
+- Hosts with no holder keep no lease: nothing stops a second such process
+  while the first runs. It resumes the agents the first still runs, runs
+  their pending tasks again, and deletes states the first reads: an agent the
+  first finished can end `failed` in the second, and the record keeps
+  whichever end lands last. Hold the campaign with a `Holder` to stop it.
 - An agent that never suspended restarts from its input in the next
   allocation, and its model calls are made again: their tasks are found only
   if the model asks for the same tools with the same arguments in the same
@@ -457,9 +549,15 @@ Another runner's agents are sent no messages: a `message` to one is refused.
   agent calls' replies yet.
 - A `GraphRunner` whose checkpointer does not outlive the process, as
   LangGraph's `InMemorySaver`, starts its agents again in the next one.
-- One holder holds a campaign at a time. Nothing yet stops a second, which
-  would apply the same commands again and number its log entries over the
-  first's.
+- On a `FileStore`, a process taken over writes on until it next renews
+  its lease, within a third of its `ttl`: its writes and the new holder's can
+  cross meanwhile. The service store fences them at once.
+- A job that starts right after a holder was killed gets `CampaignHeld`
+  until the dead holder's lease lapses, `ttl` seconds at most: it waits, or
+  takes over.
+- The store service makes every write, of every campaign it serves, one at a
+  time, each with its fence's check; on a `FileStore` that syncs, each is two
+  syncs. Many busy campaigns on one service wait on each other.
 - The front door (`Door`) does not take a host with a campaign yet: it keeps
   its campaign in memory, and its events differ from the log's in places.
 - An `interrupted` agent has ended: its record keeps its interruptions, and
