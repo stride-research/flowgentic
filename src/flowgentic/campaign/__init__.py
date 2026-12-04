@@ -669,7 +669,10 @@ class Campaign:
 
 	def close(self) -> None:
 		"""End the campaign's threads, once their calls end, and stop renewing
-		its lease, which lapses."""
+		its lease, which lapses. Its caller's to call, once the process is done
+		with the campaign: a holder's ``stop`` releases the lease but leaves
+		the campaign to it, to flush and read. A call made after ``close``
+		starts threads again, which only another ``close`` ends."""
 		renewal, self._renewal = self._renewal, None
 		if renewal is not None:
 			renewal.cancel()

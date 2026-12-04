@@ -43,6 +43,7 @@ async def main() -> None:
 	else:
 		for r in await campaign.agents():
 			print(r.id, r.status, r.epoch, r.model_calls)
+	campaign.close()
 
 
 if __name__ == "__main__":

@@ -95,6 +95,8 @@ async def main() -> None:
 	for record in await campaign.agents():
 		output = getattr(record.output, "messages", [{}])[-1].get("content")
 		print(f"{record.id}: {record.status} {output or ''}")
+	await runner.aclose()  # the states still on their way to the store
+	campaign.close()  # its threads: the holder left the campaign to the job
 
 
 if __name__ == "__main__":

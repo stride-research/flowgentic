@@ -303,7 +303,9 @@ End an allocation in this order: leave, then close the RHAPSODY session,
 whose end cancels the tasks still running, then `await campaign.flush()`, for
 the outcomes of tasks that ended meanwhile, and `await runner.aclose()`, for
 the states still on their way to the store, and the deletes of ended agents'
-states; then stop the models. The tasks
+states; then stop the models, and `campaign.close()`, which ends the
+campaign's threads. A holder's `stop` releases its lease, but leaves the
+campaign to its caller. The tasks
 cancelled with the session are not kept, and run again in the next
 allocation.
 
@@ -584,6 +586,8 @@ async with Holder(campaign, host) as holder:  # leaves at the end
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, idle.cancel)
     with contextlib.suppress(TimeoutError, asyncio.CancelledError):
         await asyncio.wait_for(idle, timeout=3_000)  # before the job's limit
+await host.runner.aclose()  # the states still on their way to the store
+campaign.close()  # its threads: the holder left the campaign to the job
 ```
 
 With no process holding the campaign, nothing runs its agents' tasks: the

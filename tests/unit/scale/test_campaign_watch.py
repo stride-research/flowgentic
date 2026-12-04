@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from _basics import FAST, ScriptedTransport, reply
+from _basics import FAST, ScriptedTransport, reply, until
 
 from flowgentic.campaign import Campaign, Holder
 from flowgentic.campaign import watch as watch_module
@@ -474,6 +474,33 @@ async def test_after_jobs_that_never_open_the_campaign_it_waits_for_a_wake():
         (job_name("screen", 3), 2),
     ]
     assert store.get("campaign/screen/watch")["failures"] == 0
+
+
+async def test_a_look_closes_the_campaign_objects_it_makes(monkeypatch):
+    """A watcher looks for as long as its campaign lasts: each campaign object a
+    look makes, to read, to hold or to keep the watcher's record, ends its
+    threads with the look, not when it is collected."""
+    made, threads = [], set()
+
+    class Noted(Campaign):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+        def close(self):
+            if self._executor is not None:
+                threads.update(self._executor._threads)
+            super().close()
+
+    store, queue = MemoryStore(), Queue()
+    await Campaign(store, "screen").add([Agent("a", "go")])
+    monkeypatch.setattr(watch_module, "Campaign", Noted)
+    watcher = Watcher(store, "screen", queue, max_failures=1)
+    assert await watcher.look() == "submitted"  # it read, held, and kept its record
+    assert await watcher.look() == "failing"  # it held again, to log that it stops
+    assert len(made) >= 5 and all(c._finalizer is None for c in made)  # each closed
+    assert threads  # the threads of those that made any
+    await until(lambda: not any(t.is_alive() for t in threads), 60.0)
 
 
 async def test_a_job_that_runs_an_agent_resets_the_failures():
