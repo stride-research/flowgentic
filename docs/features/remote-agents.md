@@ -272,8 +272,9 @@ async with bridge:
   returns an MCP result with `isError`, and the turn goes on. A runtime set
   up wrong cannot fail an agent whose turn runs in an engine: its calls
   return an error too, logged, and counted in `stats()`'s `setup_errors`.
-- **A task tool holds its call** until its task ends, since an engine cannot
-  suspend a turn, and the turn's clock runs meanwhile: give the agent's
+- **A task tool holds its call** until its task ends, since the call comes
+  over MCP from inside the agent's turn and the bridge cannot suspend that
+  turn. The turn's clock runs meanwhile: give the agent's
   `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks,
   and give its `MCPServer` the same timeout:
   `bridge.server(agent.id, timeout=...)`. RHAPSODY documents
@@ -310,7 +311,8 @@ as when the engine's client gave up on them or its worker died.
 
 ## Not yet
 
-- A turn that suspends on tool calls for the owner to run, which RHAPSODY's
-  contract reserves, fails its agent: the runner does not run them yet.
+- A turn that suspends on tool calls for the owner to run, the third outcome
+  RHAPSODY's contract defines (D3), fails its agent: the runner does not run
+  such calls yet. RHAPSODY's Dragon backend never suspends a turn.
 - An agent in an engine calls no other agent through Flowgentic: the tool
   bridge refuses agent tools.

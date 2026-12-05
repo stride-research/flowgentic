@@ -66,8 +66,10 @@ agent, which the agent's spec names (``bridge.server(agent.id)``), and runs
 each call as the agent, keyed by the agent's turn in flight. It needs the
 ``mcp`` extra.
 
-A turn that suspends on tool calls for the owner to run, a third outcome
-RHAPSODY's contract reserves, is not run yet: it fails its agent.
+A turn may also end suspended on tool calls for the owner to run, the third
+outcome RHAPSODY's contract defines (D3). This runner does not run such calls
+yet, so a turn that suspends fails its agent. RHAPSODY's Dragon backend never
+suspends a turn: Dragon runs an agent's tools inside the turn.
 
 RHAPSODY's agent contract is in no release yet, and this module follows it:
 install it with ``pip install "flowgentic[rhapsody]" -r
