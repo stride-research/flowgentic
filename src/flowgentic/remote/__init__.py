@@ -60,6 +60,12 @@ The conversation the runner keeps, and starts an agent again from, is
 its ``new_messages``, which is the form ``initial_messages`` takes. An
 engine's ``new_messages`` that start with the turn's prompt have it dropped.
 
+Flowgentic's own tools reach the agents through a ``ToolBridge``: it serves a
+``ToolRuntime``'s task tools, MCP tools and inline tools over MCP, one URL per
+agent, which the agent's spec names (``bridge.server(agent.id)``), and runs
+each call as the agent, keyed by the agent's turn in flight. It needs the
+``mcp`` extra.
+
 A turn that suspends on tool calls for the owner to run, a third outcome
 RHAPSODY's contract reserves, is not run yet: it fails its agent.
 
@@ -93,6 +99,8 @@ from opentelemetry.trace import Status, StatusCode
 from flowgentic import _agents, _rhapsody, _telemetry
 from flowgentic.host import Agent, Finished, StateNotSaved, Step
 from flowgentic.loop import _set_state
+from flowgentic.remote import _bridge
+from flowgentic.remote._bridge import ToolBridge, _InFlight
 from flowgentic.store import KeyValueStore, MemoryStore
 
 __all__ = [
@@ -100,6 +108,7 @@ __all__ = [
 	"RemoteOutput",
 	"RemoteRunner",
 	"SessionEnded",
+	"ToolBridge",
 	"TurnEvent",
 	"TurnFailed",
 	"TurnLimitExceeded",
@@ -299,6 +308,7 @@ class _Run:
 	restarted: int = 0  # in this run
 	stored: bool = False  # the store may hold its state
 	ended: bool = False  # its last turn, DONE, ended its session
+	in_flight: str | None = None  # the key of its turn not saved yet
 
 	def state(self) -> dict:
 		return {
@@ -384,8 +394,10 @@ class RemoteRunner:
 		# by agent id: a new run of the id waits for them (``_settled``), and so
 		# does ``aclose``.
 		self._pending: dict[str, set[asyncio.Future]] = {}
-		# The key of each agent's turn in flight.
-		self._in_turn: dict[str, str] = {}
+		# Each agent's send in flight: its turn's key, its uid, the agent's
+		# context, and the tool calls of its turn (``ToolBridge``), which live
+		# as long as the turn's count of sends.
+		self._in_turn: dict[str, _InFlight] = {}
 		# The stops on their way, by agent id.
 		self._stopping: dict[str, asyncio.Future] = {}
 		self._store_threads = store_threads
@@ -415,7 +427,19 @@ class RemoteRunner:
 
 	def turn_in_flight(self, agent_id: str) -> str | None:
 		"""The key of the agent's turn in flight, or None."""
+		flight = self._in_turn.get(agent_id)
+		return None if flight is None else flight.key
+
+	def _send_in_flight(self, agent_id: str) -> _InFlight | None:
+		"""The agent's send in flight, for the tool bridge: its turn's key, its
+		uid, the agent's context, and its turn's tool calls; or None."""
 		return self._in_turn.get(agent_id)
+
+	def _flight(self, agent_id: str, key: str, uid: str) -> _InFlight:
+		"""The send in flight of turn ``key``, made in the agent's task: its
+		context holds the agent and the send's span."""
+		calls = _bridge.turn_calls(agent_id, key)
+		return _InFlight(key, uid, _agents.task_context(), calls)
 
 	# --- the Runner protocol ---------------------------------------------------------
 
@@ -547,10 +571,15 @@ class RemoteRunner:
 		keep = outcome == "left" or (
 			outcome == "failed" and self.keep_failed and _agents.durable()
 		)
+		key = run.in_flight  # a turn whose save failed is in flight still
 		if keep:
+			if key is not None:  # a later run here may send it again
+				_bridge.keep_turn_calls(agent_id, key)
 			return
-		# No run sends its turn in flight again: a new run takes a new token.
-		self._sends.pop(f"{run.token}/{len(run.turns)}", None)
+		if key is not None:
+			# No run sends it again: a new run takes a new token.
+			self._sends.pop(key, None)
+			_bridge.drop_turn_calls(agent_id, key)
 		if not run.stored:
 			return
 		if _agents.durable() and _agents.at_agent_end(
@@ -689,7 +718,7 @@ class RemoteRunner:
 		agent_id = run.agent.id
 		self._check_turns(run)
 		n = len(run.turns)
-		key = f"{run.token}/{n}"
+		key = run.in_flight = f"{run.token}/{n}"
 		if run.ended:
 			# Its last turn ended DONE and ended its session: start it again
 			# before this turn's first send.
@@ -712,7 +741,9 @@ class RemoteRunner:
 				record = _record(n, key, uid, prompt, end)
 				run.turns.append(record)
 				await self._save(run)
+				run.in_flight = None
 				self._sends.pop(key, None)  # saved: no run sends it again
+				_bridge.drop_turn_calls(agent_id, key)
 				self.turns_done += 1
 				# A turn may end DONE and end the agent's session with it: the
 				# next turn, if ``then`` gives one, starts the agent again first.
@@ -800,7 +831,6 @@ class RemoteRunner:
 		"""Send one turn, in its span, and return how it ended and the seconds
 		it took."""
 		self.turns_sent += 1
-		self._in_turn[agent_id] = key
 		t = time.monotonic()
 		with _telemetry.tracer.start_as_current_span(
 			_telemetry.TURN,
@@ -811,6 +841,8 @@ class RemoteRunner:
 				_telemetry.TASK_BACKEND: self.backend,
 			},
 		) as span:
+			# In the span: the tool bridge's calls of the turn are its children.
+			self._in_turn[agent_id] = self._flight(agent_id, key, uid)
 			try:
 				end = await _rhapsody.run_turn(
 					self.session,
@@ -823,7 +855,9 @@ class RemoteRunner:
 				# The session closed: the turn ends FAILED, for the listener too.
 				end = _rhapsody.TurnEnd("FAILED", None, None, None, exc)
 			finally:
-				self._in_turn.pop(agent_id, None)
+				flight = self._in_turn.pop(agent_id, None)
+				if flight is not None:
+					_bridge.end_send(flight)  # no turn reads its calls now
 			usage = end.usage if isinstance(end.usage, Mapping) else None
 			ran = end.result is not None  # the engine ran the turn
 			self._count(usage, ran)

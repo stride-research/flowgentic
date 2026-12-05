@@ -165,3 +165,18 @@ def test_a_langgraph_agent_process_imports_no_mcp_sdk() -> None:
 	)
 	assert result.returncode == 0, result.stderr
 	assert json.loads(result.stdout) == []
+
+
+def test_importing_the_remote_runner_and_its_tool_bridge_imports_no_mcp_sdk() -> None:
+	"""The tool bridge loads the MCP SDK and its web stack when one is made,
+	not when ``flowgentic.remote`` is imported."""
+	result = run_python(
+		"""
+		import json, sys
+		from flowgentic.remote import RemoteRunner, ToolBridge
+		heavy = ("mcp", "mcp_types", "anyio", "httpx", "starlette", "uvicorn")
+		print(json.dumps(sorted(m for m in heavy if m in sys.modules)))
+		"""
+	)
+	assert result.returncode == 0, result.stderr
+	assert json.loads(result.stdout) == []
