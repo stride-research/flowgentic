@@ -105,10 +105,11 @@ uid again.
 
 ## The store and campaigns
 
-After each turn that ends DONE, the agent's state goes to the store, with one
-put: its token, its turns and its restarts. The store is a `MemoryStore` by
-default. In a campaign, give the runner the campaign's store
-(`store=campaign.store`), so that an agent's state outlives its process:
+After each turn that ends DONE, unless it suspended, the agent's state goes
+to the store, with one put: its token, its turns and its restarts. The store
+is a `MemoryStore` by default. In a campaign, give the runner the campaign's
+store (`store=campaign.store`), so that an agent's state outlives its
+process:
 
 - An agent that leaves its process (`host.stop(leave=True)`) keeps its
   state, even if it had ended while its stop waited. The next process starts
@@ -181,11 +182,11 @@ and `TurnLimitExceeded`.
 
 ## Flowgentic's tools: the tool bridge
 
-An engine runs an agent's tool calls inside its turn, and reaches tools over
-MCP. `ToolBridge` serves a `ToolRuntime`'s tools to the runner's agents over
-MCP, from the runner's process: task tools, which run as tasks of the
-runtime's session or engine; MCP tools, through its tool service; and inline
-tools, in this process.
+An engine runs inside its turn the tool calls it does not suspend on
+(Dragon runs them all), and reaches tools over MCP. `ToolBridge` serves a
+`ToolRuntime`'s tools to the runner's agents over MCP, from the runner's
+process: task tools, which run as tasks of the runtime's session or engine;
+MCP tools, through its tool service; and inline tools, in this process.
 
 ```python
 from flowgentic.remote import RemoteRunner, ToolBridge
@@ -311,8 +312,8 @@ as when the engine's client gave up on them or its worker died.
 
 ## Not yet
 
-- A turn that suspends on tool calls for the owner to run, the third outcome
-  RHAPSODY's contract defines (D3), fails its agent: the runner does not run
-  such calls yet. RHAPSODY's Dragon backend never suspends a turn.
+- A turn that suspends on tool calls for the owner to run (the contract's
+  D3) fails its agent: the runner does not run such calls yet. RHAPSODY's
+  Dragon backend never suspends a turn.
 - An agent in an engine calls no other agent through Flowgentic: the tool
   bridge refuses agent tools.

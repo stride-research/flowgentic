@@ -204,9 +204,10 @@ class ToolBridge:
 	(``dragon.ai.agent.batch``), whose turns a ``RemoteRunner`` sends
 	(experimental).
 
-	Such an engine runs an agent's tool calls inside its turn, and reaches
-	tools over MCP. An MCP call does not name its agent, so each agent has a
-	URL of its own, ``http://<advertise>:<port>/agents/<agent id>/mcp``, with
+	Such an engine runs inside its turn the tool calls it does not suspend
+	on (Dragon runs them all), and reaches tools over MCP. An MCP call does
+	not name its agent, so each agent has a URL of its own,
+	``http://<advertise>:<port>/agents/<agent id>/mcp``, with
 	the id URL-quoted (``url``), and its spec names it
 	(``server(agent_id)``: RHAPSODY's ``MCPServer``, with the bridge's
 	token). An engine's worker cannot share an MCP client among its agents,

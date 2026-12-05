@@ -26,9 +26,10 @@ its id, its conversation, and its place in a campaign.
   turn through the same ``Session``: after a restart, or when the agent runs
   again in this process. A ``Session`` attaches a task with a uid it holds to
   that task, and gives it that task's outcome, and a send again must run.
-- **The store.** After each turn that ends DONE, the agent's state goes to the
-  store, with one put: its token, its turns, each with its input and the
-  messages the engine added (``TurnResult.new_messages``), and its restarts.
+- **The store.** After each turn that ends DONE, unless it suspended, the
+  agent's state goes to the store, with one put: its token, its turns, each
+  with its input and the messages the engine added
+  (``TurnResult.new_messages``), and its restarts.
   A campaign's store (``Campaign.store``) keeps it across processes. The state
   is deleted when the agent finishes or is cancelled, kept when it leaves its
   process, and, in a campaign, kept when it fails, unless ``keep_failed`` is
@@ -66,10 +67,10 @@ agent, which the agent's spec names (``bridge.server(agent.id)``), and runs
 each call as the agent, keyed by the agent's turn in flight. It needs the
 ``mcp`` extra.
 
-A turn may also end suspended on tool calls for the owner to run, the third
-outcome RHAPSODY's contract defines (D3). This runner does not run such calls
-yet, so a turn that suspends fails its agent. RHAPSODY's Dragon backend never
-suspends a turn: Dragon runs an agent's tools inside the turn.
+A turn may end answered, failed, or suspended on tool calls for the owner to
+run (the contract's D3). This runner does not run such calls yet, so a turn
+that suspends fails its agent. RHAPSODY's Dragon backend never suspends a
+turn: Dragon runs an agent's tools inside the turn.
 
 RHAPSODY's agent contract is in no release yet, and this module follows it:
 install it with ``pip install "flowgentic[rhapsody]" -r
@@ -201,8 +202,10 @@ class TurnEvent:
 	``TurnResult``, None for a turn the engine did not run (refused, or
 	failed before or outside the engine). ``record`` is the turn's
 	``TurnRecord``, for a DONE turn. ``usage`` is ``task["usage"]``.
-	``exception`` is the task's exception, for a FAILED turn. ``elapsed_s``
-	are the seconds from the send to its end, as the runner saw them.
+	``exception`` is the task's exception, for a FAILED turn. A turn that
+	suspended on tool calls (D3) is FAILED here, with its ``TurnResult`` in
+	``result`` and ``exception`` None. ``elapsed_s`` are the seconds from the
+	send to its end, as the runner saw them.
 	``session_ended``: the agent's session ended with the send, whether it
 	ended DONE or FAILED. ``resend``: 0 for the turn's first send through the
 	session, k for its k-th send again.
