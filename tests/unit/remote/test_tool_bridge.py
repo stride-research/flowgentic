@@ -1,9 +1,12 @@
 """flowgentic.remote's ToolBridge: a ToolRuntime's tools, served over MCP to
 agents that run in an engine. ``_engines.ToolEngine`` is the engine: its
-turns call the tools at the agent's URL, over streamable HTTP, as Dragon's
-agents do."""
+turns call the tools at the agent's URL, over streamable HTTP, with its MCP
+server's token and timeout. It is not Dragon's engine: it opens an MCP client
+for each turn, and calls a turn's tools at once, or one at a time when a test
+asks."""
 
 import asyncio
+import itertools
 import json
 import signal
 import socket
@@ -48,6 +51,30 @@ def slow(x: float) -> dict:
     count("slow")
     GATE.wait(LONG)
     return {"y": 2 * x}
+
+
+DRAWS = itertools.count(1)
+
+
+def draw(x: float) -> int:
+    """A draw: a number no run drew before."""
+    count("draw")
+    return next(DRAWS)
+
+
+class HeldOrder:
+    """An order that admits no task until the test opens it."""
+
+    def __init__(self) -> None:
+        self.open = asyncio.Event()
+        self.asked: list[str] = []
+
+    async def admit(self, info) -> None:
+        self.asked.append(info.key)
+        await self.open.wait()
+
+    def done(self, info) -> None:
+        pass
 
 
 def note(text: str) -> str:
@@ -565,6 +592,101 @@ async def test_mcp_calls_of_a_turn_sent_again_take_the_services_calls(engine, se
     assert all(len(keys) == 1 for keys in by_query.values())  # each sent twice, one key
 
 
+@pytest.mark.parametrize("first", ["this send", "an earlier send"])
+@pytest.mark.parametrize("tool", ["task", "task not admitted", "mcp"])
+async def test_a_call_made_again_in_its_send_after_its_client_gave_up_takes_its_task(
+    engine, session, tasks, gate, tool, first
+):
+    """An engine's MCP client may give up on a call that takes longer than its
+    timeout, and its model make the call again, with the same tool and
+    arguments, in the same turn: the call made again takes the task, or the
+    tool service call, that the first one made or took from an earlier send,
+    rather than run it again. A task its order had not admitted is withdrawn
+    when the first call goes, and runs once, for the call made again."""
+    service = Service()
+    service.gate = asyncio.Event()
+    order = HeldOrder()
+    if tool != "task not admitted":
+        order.open.set()
+    lookup = mcp_tool("lookup", description="Look a query up.", args_schema=LookupArgs)
+    runner, bridge = bridged(session, ToolRuntime(tasks, service, order=order), [task_tool(slow), lookup])
+    if tool == "mcp":
+        call, text = ("lookup", {"q": "x"}), '{"hits": ["x"]}'
+    else:
+        call, text = ("slow", {"x": 1.0}), '{"y": 2.0}'
+    prompt = tools_prompt()  # a turn the test holds, and calls for
+    held = engine.hold(prompt)
+    if first == "an earlier send":
+        engine.cut[prompt] = 1  # the first send ends its session, then a second holds
+    runs = RUNS.get("slow", 0)
+    started = {  # the first call's task, or its service call, has started, or waits on its order
+        "task": lambda: RUNS.get("slow", 0) == runs + 1,
+        "task not admitted": lambda: len(order.asked) == 1,
+        "mcp": lambda: service.runs == 1,
+    }[tool]
+    matched = 1 if first == "this send" else 2
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("a", prompt))
+        try:
+            url = bridge.url("a")
+            if first == "an earlier send":
+                await until(lambda: ("a", prompt) in engine.started)
+                earlier = asyncio.ensure_future(mcp_calls(url, bridge.token, [call]))
+                await until(started)
+                engine.cut_gate.set()
+                assert await asyncio.wait_for(earlier, LONG) == [
+                    {"error": True, "text": "Error: the call was cancelled: its turn is over."}
+                ]
+            await until(lambda: ("a", prompt) in engine.gated)
+            with pytest.raises(Exception) as gave_up:
+                await mcp_calls(url, bridge.token, [call], timeout=0.3)
+            assert "timed out" in repr(gave_up.value)
+            await until(lambda: bridge.stats()["dropped"] == 1)
+            again = asyncio.ensure_future(mcp_calls(url, bridge.token, [call]))
+            await until(lambda: bridge.stats()["matched"] == matched)
+            order.open.set()
+            gate.set()
+            service.gate.set()
+            assert await asyncio.wait_for(again, LONG) == [{"error": False, "text": text}]
+        finally:  # whether it failed or not, nothing waits on
+            order.open.set()
+            gate.set()
+            service.gate.set()
+            held.set()
+        result, _ = await asyncio.wait_for(future, LONG)
+        await host.stop()
+        await runner.aclose()
+    assert result.status == "done"
+    if tool == "mcp":
+        assert RUNS.get("slow", 0) == runs and service.runs == 1
+        assert len({key for key, _, _ in service.calls}) == 1  # called again, one key
+    else:
+        assert RUNS["slow"] == runs + 1 and service.runs == 0
+
+
+class UnwritableStore(FileStore):
+    """A store that cannot write."""
+
+    def put(self, key, value):
+        raise OSError("the disk is full")
+
+
+async def test_a_turn_whose_state_cannot_be_saved_leaves_none_of_its_calls(engine, session, tasks, tmp_path):
+    """A turn ends, but its agent's state cannot be saved: the agent fails,
+    its state not kept, and the runner and the bridge forget that turn's
+    sends and calls, not the next turn's."""
+    new_process()
+    store = UnwritableStore(tmp_path / "store", fsync=False)
+    runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(simulate)], store=store)
+    async with bridge:
+        report, _ = await run_agents(runner, [Agent("a", tools_prompt(("simulate", {"x": 1.0})))])
+        await runner.aclose()
+    assert report.outcomes == {"failed": 1} and bridge.stats()["task_calls"] == 1
+    assert _bridge._TURNS == {} and runner._sends == {}
+
+
 @pytest.mark.parametrize("again_on", ["the same session", "a new session"])
 async def test_a_turn_sent_again_in_a_later_run_in_this_process_takes_its_calls_by_tool_and_arguments(
     tmp_path, tasks, again_on
@@ -752,10 +874,14 @@ async def test_a_campaigns_later_process_takes_the_outcomes_of_its_turns_tasks(t
     assert runtime.recalled == 3
 
 
-async def test_a_call_cut_while_it_reads_the_campaign_leaves_its_kept_outcome_for_the_next_send(tmp_path, tasks):
+@pytest.mark.parametrize("cut_in", ["the listing", "the read back"])
+async def test_a_call_cut_while_it_reads_the_campaign_leaves_its_kept_outcome_for_the_next_send(
+    tmp_path, tasks, cut_in
+):
     """In a campaign's later process, the engine's worker dies while the
-    turn's call waits on the campaign's listing: the call sent again still
-    takes the outcome the campaign kept, and runs nothing."""
+    turn's call waits on the campaign's listing, or reads back the outcome it
+    takes: the call sent again still takes the outcome the campaign kept, and
+    runs nothing."""
     store = FileStore(tmp_path / "store", fsync=False)
     tools = [task_tool(simulate)]
     prompt = tools_prompt(("simulate", {"x": 5.0}))
@@ -776,22 +902,31 @@ async def test_a_call_cut_while_it_reads_the_campaign_leaves_its_kept_outcome_fo
     await session.close()
 
     campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
-    listing = asyncio.Event()
-    keys_of = campaign.task_keys
+    reading = asyncio.Event()
+    keys_of, outcome_of = campaign.task_keys, campaign.task_outcome
+    reads = []
 
     async def slow_keys(prefix):
-        listing.set()
-        await asyncio.sleep(0.3)  # a store that lists slowly
+        if cut_in == "the listing":
+            reading.set()
+            await asyncio.sleep(0.3)  # a store that lists slowly
         return await keys_of(prefix)
 
-    campaign.task_keys = slow_keys
+    async def slow_outcome(key):
+        reads.append(key)
+        if cut_in == "the read back" and len(reads) == 2:  # the first read is the listing's
+            reading.set()
+            await asyncio.sleep(0.3)  # a store that reads slowly
+        return await outcome_of(key)
+
+    campaign.task_keys, campaign.task_outcome = slow_keys, slow_outcome
     engine.cut[prompt] = 1
 
-    async def cut_while_listing():
-        await listing.wait()
+    async def cut_while_reading():
+        await reading.wait()
         engine.cut_gate.set()
 
-    cutting = asyncio.ensure_future(cut_while_listing())
+    cutting = asyncio.ensure_future(cut_while_reading())
     runs = RUNS.get("simulate", 0)
     async with bridge:
         report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
@@ -802,6 +937,127 @@ async def test_a_call_cut_while_it_reads_the_campaign_leaves_its_kept_outcome_fo
     assert answer(outputs["a"][1]) == [{"error": False, "text": '{"y": 10.0}'}]
     assert RUNS.get("simulate", 0) == runs  # the kept outcome answered it
     assert stats(bridge, "task_calls", "matched", "recalled") == {"task_calls": 2, "matched": 0, "recalled": 1}
+
+
+async def test_identical_calls_in_a_campaigns_later_process_take_a_kept_task_each(tmp_path, tasks):
+    """A turn's two identical calls ran two tasks, whose results differ: sent
+    again in the campaign's next process, each call takes a kept task of its
+    own, not the same one twice."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    tools = [task_tool(draw)]
+    prompt = tools_prompt(("draw", {"x": 1.0}), ("draw", {"x": 1.0}))
+
+    def then(agent_id, record):
+        return prompt if record.n == 0 else None
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    engine.hold(prompt)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        key = runner.turn_in_flight("a")
+        await host.stop(leave=True)
+        await runner.aclose()
+    await session.close()
+    assert key is not None
+    kept = await campaign.task_keys(f"a/{key_part(key)}/")
+    outcomes = [await campaign.task_outcome(k) for k in kept]
+    drawn = {str(outcome.value) for outcome in outcomes if outcome is not None}
+    assert len(drawn) == 2
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    runs = RUNS["draw"]
+    async with bridge:
+        report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
+        await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"done": 1} and RUNS["draw"] == runs
+    assert {call["text"] for call in answer(outputs["a"][1])} == drawn
+    assert stats(bridge, "task_calls", "recalled") == {"task_calls": 2, "recalled": 2}
+
+
+@pytest.mark.parametrize("fails", ["the listing", "an outcome"])
+async def test_what_the_campaign_could_not_read_a_later_call_reads_again(tmp_path, tasks, fails):
+    """In a campaign's later process, the campaign cannot list the turn's kept
+    tasks for its first call, or read one of their outcomes: the next call
+    reads again what failed, and only that, and takes its task's kept
+    outcome. (A call that waited on a listing that failed runs its task.)
+    Once the agent leaves again, its turn's calls keep their count, the calls
+    made and the kept tasks they took, and no argument nor outcome."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    tools = [task_tool(simulate)]
+    prompt = tools_prompt(("simulate", {"x": 6.0}), ("simulate", {"x": 7.0}))
+
+    def then(agent_id, record):
+        return prompt if record.n == 0 else None
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    engine.one_by_one[prompt] = 1  # one call at a time, in order: x=6 ends first
+    engine.hold(prompt)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        assert bridge.stats()["ok"] == 2
+        await host.stop(leave=True)
+        await runner.aclose()
+    await session.close()
+    first_epoch = campaign.epoch
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    keys_of, outcome_of = campaign.task_keys, campaign.task_outcome
+    reads = []
+
+    async def keys_once_away(prefix):
+        reads.append(prefix)
+        if fails == "the listing" and len(reads) == 1:
+            raise OSError("the store is away")
+        return await keys_of(prefix)
+
+    async def outcome_once_away(key):
+        reads.append(key)
+        if fails == "an outcome" and key.endswith(".1") and reads.count(key) == 1:
+            raise OSError("the store is away")
+        return await outcome_of(key)
+
+    campaign.task_keys, campaign.task_outcome = keys_once_away, outcome_once_away
+    engine.one_by_one[prompt] = 1
+    engine.hold(prompt)
+    runs = RUNS.get("simulate", 0)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        key = runner.turn_in_flight("a")
+        report = await host.stop(leave=True)
+        await runner.aclose()
+    await session.close()
+    assert key is not None and report.outcomes == {"left": 1}
+    prefix = f"a/{key_part(key)}/"
+    x6, x7 = f"{prefix}{first_epoch}.0", f"{prefix}{first_epoch}.1"
+    if fails == "the listing":
+        assert RUNS.get("simulate", 0) == runs + 1  # the first call's task ran again
+        assert stats(bridge, "ok", "task_calls", "recalled") == {"ok": 2, "task_calls": 2, "recalled": 1}
+        # Listed twice; each outcome read once to list it, x=7's once to read it back.
+        assert sorted(reads) == sorted([prefix, prefix, x6, x7, x7])
+        spent = {x7}
+    else:
+        assert RUNS.get("simulate", 0) == runs
+        assert stats(bridge, "ok", "task_calls", "recalled") == {"ok": 2, "task_calls": 2, "recalled": 2}
+        # Listed once; x=7's outcome read again alone; each read back once.
+        assert sorted(reads) == sorted([prefix, x6, x7, x7, x6, x7])
+        spent = {x6, x7}
+    calls = _bridge._TURNS["a", key]
+    assert calls.count == 2 and [made.args for made in calls.made] == [
+        _bridge._digest({"x": 6.0}),
+        _bridge._digest({"x": 7.0}),
+    ]
+    assert (calls.send, calls.free, calls.kept, calls.unread, calls.reading) == (None, [], None, [], None)
+    assert calls.spent == spent
 
 
 # --- what a call runs as, and where -----------------------------------------------------

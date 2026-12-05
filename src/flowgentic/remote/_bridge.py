@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import hmac
 import inspect
 import ipaddress
@@ -23,7 +24,7 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -56,7 +57,7 @@ from flowgentic.tools import (
 )
 
 if TYPE_CHECKING:
-	from flowgentic.campaign import Campaign, TaskOutcome
+	from flowgentic.campaign import Campaign
 	from flowgentic.remote import RemoteRunner
 
 log = logging.getLogger("flowgentic.remote")
@@ -76,12 +77,26 @@ _PROCESS = secrets.token_hex(4)
 @dataclass(frozen=True, slots=True)
 class _Made:
 	"""A task or MCP tool's call of a turn in this process, once it reached the
-	runtime: its call id, its tool and its arguments as JSON (``None``: they
-	have none, and match nothing)."""
+	runtime: its call id, its tool and its arguments' digest (``_digest``;
+	``None``: they have none, and match nothing)."""
 
 	call_id: str
 	tool: str
-	args: str | None
+	args: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Kept:
+	"""A task of the turn that the campaign keeps from an earlier process: its
+	key, its tool, its arguments' digest (``_digest``; ``None``: they have
+	none, and match nothing), and when it ended (``order``: its process's
+	epoch, its end, its key). Its outcome stays in the campaign, for
+	``recall_turn``."""
+
+	key: str
+	tool: str
+	args: bytes | None
+	order: tuple[int, float, str]
 
 
 @dataclass(slots=True, eq=False)
@@ -89,22 +104,30 @@ class _TurnCalls:
 	"""The tool calls of one turn of an agent in this process, across its
 	sends and the agent's runs (``turn_calls``): kept until the turn is saved,
 	or a run of the agent ends that no run goes on from, as the runner keeps
-	the count of the turn's sends.
+	the count of the turn's sends. A run that leaves, or fails with its state
+	kept, may go on in a later run in this process, through another session
+	or runner: its turn's calls stay, trimmed (``keep_turn_calls``), until a
+	later run saves the turn or ends for good, or the process ends. They hold
+	no tool's value, nor its arguments: each call's id, tool and arguments'
+	digest.
 
 	``count`` numbers the turn's calls. ``made``: its task and MCP tools'
-	calls. ``send``: the send (``_InFlight.n``) that ``free`` serves: the
-	calls of the earlier sends that no call of this send has taken.
-	``kept``: the tasks of the turn that the campaign keeps from earlier
-	processes, that no call in this process has taken, read once
-	(``listing``)."""
+	calls. ``send``: the send in flight (``_InFlight.n``) that ``free``
+	serves: the earlier calls that no call of this send has taken, until the
+	send ends. ``kept``: the tasks of the turn that the campaign keeps from
+	earlier processes, once listed, but for those whose outcome could not be
+	read (``unread``); ``reading``: the read under way. ``spent``: the keys
+	of the kept tasks that calls in this process took."""
 
 	key: str
 	count: int = 0
 	made: list[_Made] = field(default_factory=list)
 	send: int | None = None
 	free: list[_Made] = field(default_factory=list)
-	kept: list[tuple[TaskOutcome, str | None]] | None = None
-	listing: asyncio.Future | None = None
+	kept: list[_Kept] | None = None
+	unread: list[str] = field(default_factory=list)
+	reading: asyncio.Future[None] | None = None
+	spent: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,12 +168,31 @@ def drop_turn_calls(agent_id: str, key: str) -> None:
 	_TURNS.pop((agent_id, key), None)
 
 
+def keep_turn_calls(agent_id: str, key: str) -> None:
+	"""The run whose turn ``key`` was in flight has ended, its state kept: a
+	later run in this process may send the turn again. Keep only what its
+	calls need then: their count, the calls made, and the kept tasks they
+	took; the campaign's are read again."""
+	calls = _TURNS.get((agent_id, key))
+	if calls is None:
+		return
+	if calls.reading is not None:
+		calls.reading.cancel()
+	calls.send, calls.free = None, []
+	calls.kept, calls.unread, calls.reading = None, [], None
+
+
 def end_send(flight: _InFlight) -> None:
 	"""The send has ended: its calls that have not returned are cancelled,
 	since no turn reads them, so that their tasks not yet admitted are
-	withdrawn, as an agent's are when it stops."""
+	withdrawn, as an agent's are when it stops. The turn's next send, if any,
+	frees its earlier calls anew."""
 	for call in list(flight.active):
 		call.cancel()
+	calls = flight.calls
+	if calls.send == flight.n:
+		calls.send = None
+		calls.free = []
 
 
 # --- the bridge ---------------------------------------------------------------------
@@ -167,9 +209,12 @@ class ToolBridge:
 	URL of its own, ``http://<advertise>:<port>/agents/<agent id>/mcp``, with
 	the id URL-quoted (``url``), and its spec names it
 	(``server(agent_id)``: RHAPSODY's ``MCPServer``, with the bridge's
-	token). The bridge serves MCP over streamable HTTP, statelessly, until it
-	stops: ``async with bridge:``, or ``await bridge.start()`` and ``await
-	bridge.stop()`` in one task.
+	token). An engine's worker cannot share an MCP client among its agents,
+	then, nor bound their calls together: only the agents with a turn in
+	flight make calls, as many at once as their engine lets each. The bridge
+	serves MCP over streamable HTTP, statelessly, until it stops: ``async
+	with bridge:``, or ``await bridge.start()`` and ``await bridge.stop()``
+	in one task.
 
 	``tools``, as ``LoopRunner`` takes them: ``task_tool`` and ``mcp_tool``
 	declarations, which need ``runtime``, and inline tools. Agent tools are
@@ -186,7 +231,10 @@ class ToolBridge:
 		``LoopRunner`` holds the call here: its ``suspend`` is ignored.
 	- **MCP tools** go through the runtime's tool service; **inline tools** run
 		in this process, an ``async`` one on the event loop, any other on the
-		bridge's threads, in a copy of the agent's context.
+		bridge's threads, ``min(32, CPUs + 4)`` of them, as ``LoopRunner``'s
+		do, in a copy of the agent's context. A sync tool's call cancelled
+		while it runs returns at once; its thread is busy until the tool
+		returns.
 	- **Keys.** A call's key is ``<turn key>/<id>``, by the agent. Its id is
 		``<epoch>.<n>`` in a campaign (the runtime's, or the host's), else
 		``<process>.<n>`` with a token of this process, so that no two
@@ -199,7 +247,11 @@ class ToolBridge:
 		process, a task call takes the outcome of a task of the same tool and
 		arguments that the turn ran in an earlier one
 		(``ToolRuntime.recall_turn``), as ``LoopRunner``'s model calls made
-		again do. Each earlier call goes to one call of a send at most.
+		again do. Each earlier call goes to one call of a send at most, but
+		a call whose request goes before it returns, as when the engine's
+		client gives up on it, frees its earlier call, or the call it made,
+		for the send's next call of the same tool and arguments: the model's
+		call made again. An inline call has no task to take: it runs again.
 	- **Errors go to the model**: a tool that raises, arguments its schema
 		refuses, a tool that does not exist, a failed task or MCP call: each
 		returns an MCP result with ``isError``, as ``LoopRunner``'s errors
@@ -529,8 +581,11 @@ class ToolBridge:
 				f"Error: agent {agent_id!r} has no turn in flight, so its tools "
 				"cannot run now."
 			)
+		held: list[_Made] = []  # the earlier call it takes, or the call it makes
 		call = asyncio.get_running_loop().create_task(
-			self._call(agent_id, flight, params.name, dict(params.arguments or {})),
+			self._call(
+				agent_id, flight, params.name, dict(params.arguments or {}), held
+			),
 			context=flight.context.copy(),
 		)
 		self._active.add(call)
@@ -542,6 +597,7 @@ class ToolBridge:
 		except asyncio.CancelledError:
 			self.dropped += 1
 			call.cancel()  # the request went: its client left, or the server stops
+			self._give_back(flight, held)
 			raise
 		if call.cancelled():
 			text = (
@@ -568,9 +624,16 @@ class ToolBridge:
 		return _result(text, True)
 
 	async def _call(
-		self, agent_id: str, flight: _InFlight, name: str, arguments: dict
+		self,
+		agent_id: str,
+		flight: _InFlight,
+		name: str,
+		arguments: dict,
+		held: list[_Made],
 	) -> tuple[str, bool]:
-		"""Run one call: its text for the model, and whether it is an error."""
+		"""Run one call: its text for the model, and whether it is an error.
+		A task or MCP call puts in ``held`` the earlier call it takes, or the
+		call it makes once it reaches the runtime."""
 		calls = flight.calls
 		n = calls.count
 		calls.count += 1
@@ -584,10 +647,10 @@ class ToolBridge:
 			return ERROR.format(error=f"ValidationError: {exc}"), True
 		if isinstance(tool, TaskTool):
 			self.task_calls += 1
-			return await self._task(agent_id, flight, call_id, tool, args)
+			return await self._task(agent_id, flight, call_id, tool, args, held)
 		if isinstance(tool, McpTool):
 			self.service_calls += 1
-			return await self._service(agent_id, flight, call_id, tool, args)
+			return await self._service(agent_id, flight, call_id, tool, args, held)
 		self.inline_calls += 1
 		return await self._run_inline(f"{flight.key}/{call_id}", tool, args)
 
@@ -601,21 +664,34 @@ class ToolBridge:
 		epoch = getattr(campaign, "epoch", 0)
 		return str(epoch) if isinstance(epoch, int) and epoch > 0 else _PROCESS
 
-	def _take(self, flight: _InFlight, name: str, args_json: str | None) -> str | None:
-		"""The id of an earlier send's call of the turn with this tool and these
-		arguments, which no call of this send has taken; else None."""
+	def _take(self, flight: _InFlight, name: str, args: bytes | None) -> _Made | None:
+		"""An earlier call of the turn with this tool and these arguments,
+		which no call of this send has taken: an earlier send's, or one of this
+		send's whose request went (``_give_back``); else None."""
 		calls = flight.calls
 		if calls.send != flight.n:  # this send's first call to take one
 			calls.send = flight.n
 			calls.free = list(calls.made)
-		if args_json is None:
+		if args is None:
 			return None
 		for i, made in enumerate(calls.free):
-			if made.tool == name and made.args == args_json:
+			if made.tool == name and made.args == args:
 				del calls.free[i]
 				self.matched += 1
-				return made.call_id
+				return made
 		return None
+
+	def _give_back(self, flight: _InFlight, held: list[_Made]) -> None:
+		"""A call's request went before it returned, as when the engine's
+		client gave up on it: the earlier call it took, or the call it made, is
+		free again for this send, so that the model's call made again, with
+		the same tool and arguments, takes its task, running or ended, or the
+		tool service's call, rather than run it again. A later send of the
+		turn frees every call made before it anyway."""
+		calls = flight.calls
+		if calls.send == flight.n:
+			calls.free.extend(held)
+		held.clear()
 
 	async def _task(
 		self,
@@ -624,14 +700,16 @@ class ToolBridge:
 		call_id: str,
 		tool: TaskTool,
 		args: dict,
+		held: list[_Made],
 	) -> tuple[str, bool]:
 		runtime = cast("ToolRuntime", self.runtime)  # a task tool's: checked when made
-		args_json = _canonical(args)
-		taken = self._take(flight, tool.name, args_json)
+		digest = _digest(args)
+		taken = self._take(flight, tool.name, digest)
 		if taken is not None:
-			call_id = taken
+			held.append(taken)
+			call_id = taken.call_id
 		else:
-			await self._recall(agent_id, flight, call_id, tool, args, args_json)
+			await self._recall(agent_id, flight, call_id, tool, args, digest)
 		try:
 			job = runtime.submit(tool, agent_id, call_id, args, scope=flight.key)
 		except ToolSetupError as exc:
@@ -640,8 +718,10 @@ class ToolBridge:
 			return ERROR.format(error=repr(exc)), True
 		if taken is None:
 			# Once submitted, with no await since its recall: a call cut before
-			# leaves nothing for a later send to take.
-			flight.calls.made.append(_Made(call_id, tool.name, args_json))
+			# leaves nothing for a later call to take.
+			made = _Made(call_id, tool.name, digest)
+			flight.calls.made.append(made)
+			held.append(made)
 		if not job.done():
 			with _agents.activity(AgentState.TOOL_WAIT):
 				# A task not admitted yet is withdrawn if the call goes.
@@ -668,7 +748,7 @@ class ToolBridge:
 		call_id: str,
 		tool: TaskTool,
 		args: dict,
-		args_json: str | None,
+		digest: bytes | None,
 	) -> None:
 		"""In a campaign's later process, read back for this call the outcome
 		of a task of the same tool and arguments that the turn ran in an
@@ -676,36 +756,37 @@ class ToolBridge:
 		``submit`` returns it and runs nothing."""
 		runtime = cast("ToolRuntime", self.runtime)
 		campaign = runtime.campaign
-		if args_json is None or campaign is None or campaign.epoch <= 1:
+		if digest is None or campaign is None or campaign.epoch <= 1:
 			return
-		kept = await self._kept(flight.calls, agent_id, flight.key, campaign)
-		for i, (outcome, kept_json) in enumerate(kept):
-			if outcome.tool == tool.name and kept_json == args_json:
-				del kept[i]
-				try:
-					recalled = await runtime.recall_turn(
-						agent_id, flight.key, [(tool, call_id, args)], [outcome.key]
-					)
-				except BaseException:
-					kept.insert(i, (outcome, kept_json))  # read back nothing
-					raise
-				self.recalled += recalled
-				return
+		calls = flight.calls
+		for kept in await self._kept(calls, agent_id, flight.key, campaign):
+			if kept.key in calls.spent or (kept.tool, kept.args) != (tool.name, digest):
+				continue
+			calls.spent.add(kept.key)
+			try:
+				recalled = await runtime.recall_turn(
+					agent_id, flight.key, [(tool, call_id, args)], [kept.key]
+				)
+			except BaseException:
+				calls.spent.discard(kept.key)  # read back nothing
+				raise
+			self.recalled += recalled
+			return
 
 	async def _kept(
 		self, calls: _TurnCalls, agent_id: str, scope: str, campaign: Campaign
-	) -> list[tuple[TaskOutcome, str | None]]:
-		"""The tasks the campaign keeps of the turn from earlier processes, that
-		no call in this process has taken: read once per turn and process."""
-		if calls.kept is None:
-			if calls.listing is None:
-				calls.listing = asyncio.ensure_future(
-					_kept_of(campaign, agent_id, scope)
+	) -> list[_Kept]:
+		"""The tasks the campaign keeps of the turn from earlier processes:
+		read once per turn and process, by one call at a time; a later call
+		reads again what could not be read, the listing or an outcome."""
+		if calls.kept is None or calls.unread:
+			reading = calls.reading
+			if reading is None or reading.done():
+				reading = calls.reading = asyncio.ensure_future(
+					_read_kept(calls, campaign, agent_id, scope)
 				)
-			kept = await asyncio.shield(calls.listing)
-			if calls.kept is None:
-				calls.kept = kept
-		return calls.kept
+			await asyncio.shield(reading)
+		return calls.kept or []
 
 	async def _service(
 		self,
@@ -714,16 +795,20 @@ class ToolBridge:
 		call_id: str,
 		tool: McpTool,
 		args: dict,
+		held: list[_Made],
 	) -> tuple[str, bool]:
 		runtime = cast("ToolRuntime", self.runtime)  # an MCP tool's: checked when made
-		args_json = _canonical(args)
-		taken = self._take(flight, tool.name, args_json)
+		digest = _digest(args)
+		taken = self._take(flight, tool.name, digest)
 		if taken is not None:
 			# The service answers a repeated key from the earlier call, running
 			# or ended, rather than call the tool again.
-			call_id = taken
+			held.append(taken)
+			call_id = taken.call_id
 		else:
-			flight.calls.made.append(_Made(call_id, tool.name, args_json))
+			made = _Made(call_id, tool.name, digest)
+			flight.calls.made.append(made)
+			held.append(made)
 		with _agents.activity(AgentState.TOOL_CALL):
 			try:
 				value = await runtime.call_service(
@@ -811,12 +896,13 @@ class ToolBridge:
 		"""The calls served: in all, ``ok`` and ``errors`` (``isError``
 		results); ``refused``, for an agent with no turn in flight or while
 		stopping; by kind (``task_calls``, ``service_calls``,
-		``inline_calls``); task and MCP calls ``matched`` to an earlier send's
-		call in this process, and outcomes ``recalled`` from a campaign;
+		``inline_calls``); task and MCP calls ``matched`` to an earlier call
+		of the turn in this process (an earlier send's, or a call of the same
+		send whose request went), and outcomes ``recalled`` from a campaign;
 		``setup_errors``; requests refused without the token
 		(``unauthorized``); calls whose request went before they returned
-		(``dropped``), as when the engine's worker died; and the calls
-		``active`` now."""
+		(``dropped``), as when the engine's client gave up on them or its
+		worker died; and the calls ``active`` now."""
 		return {
 			"calls": self.calls,
 			"ok": self.ok,
@@ -837,47 +923,67 @@ class ToolBridge:
 # --- helpers ------------------------------------------------------------------------
 
 
-async def _kept_of(
-	campaign: Campaign, agent_id: str, scope: str
-) -> list[tuple[TaskOutcome, str | None]]:
-	"""The outcomes the campaign keeps of the tasks of the agent's turn
-	``scope`` that earlier processes ran, with their arguments as JSON, in the
-	order they ended, the earliest process's first. Empty if they cannot be
-	read, which is logged."""
-	prefix = f"{_key_part(agent_id)}/{_key_part(scope)}/"
-	mine = f"{campaign.epoch}."
-	try:
-		keys = await campaign.task_keys(prefix)
-	except Exception as exc:
-		log.warning(
-			"could not list the tasks of agent %s's turn %s in campaign %s "
-			"(%s: %s); its calls run again",
-			agent_id,
-			scope,
-			campaign.name,
-			type(exc).__name__,
-			exc,
-		)
-		return []
-	keys = [k for k in keys if not k[len(prefix) :].startswith(mine)]
+async def _read_kept(
+	calls: _TurnCalls, campaign: Campaign, agent_id: str, scope: str
+) -> None:
+	"""Read into ``calls`` the tasks the campaign keeps of the agent's turn
+	``scope`` that earlier processes ran, in the order they ended, the
+	earliest process's first: list them, or, once listed, read again those
+	whose outcome could not be read. What cannot be read is logged, and left
+	for a later call to read again."""
+	if calls.kept is None:
+		prefix = f"{_key_part(agent_id)}/{_key_part(scope)}/"
+		mine = f"{campaign.epoch}."
+		try:
+			keys = await campaign.task_keys(prefix)
+		except Exception as exc:
+			log.warning(
+				"could not list the tasks of agent %s's turn %s in campaign %s "
+				"(%s: %s); the calls that wait on the listing run their tasks, "
+				"and a later call lists them again",
+				agent_id,
+				scope,
+				campaign.name,
+				type(exc).__name__,
+				exc,
+			)
+			return
+		keys = [k for k in keys if not k[len(prefix) :].startswith(mine)]
+		known: list[_Kept] = []
+	else:
+		keys, known = calls.unread, calls.kept
 	outcomes = await asyncio.gather(
 		*(campaign.task_outcome(k) for k in keys), return_exceptions=True
 	)
-	kept = []
+	read, unread = [], []
 	for key, outcome in zip(keys, outcomes, strict=True):
 		if isinstance(outcome, BaseException):
+			unread.append(key)
 			log.warning(
 				"could not read task %s's outcome from campaign %s (%s: %s); a "
-				"call it would answer runs again",
+				"call it would answer now runs its task, and a later call reads "
+				"it again",
 				key,
 				campaign.name,
 				type(outcome).__name__,
 				outcome,
 			)
 		elif outcome is not None:
-			kept.append((outcome, _canonical(outcome.args)))
-	kept.sort(key=lambda k: (k[0].epoch, k[0].t_end, k[0].key))
-	return kept
+			order = (outcome.epoch, outcome.t_end, outcome.key)
+			read.append(_Kept(outcome.key, outcome.tool, _digest(outcome.args), order))
+	calls.kept = sorted([*known, *read], key=lambda kept: kept.order)
+	calls.unread = unread
+
+
+def _digest(args: Mapping[str, Any]) -> bytes | None:
+	"""The digest of a call's arguments, to match calls: of their JSON form
+	with sorted keys (``_canonical``), so that a turn's calls keep a few bytes
+	each, whatever their arguments; None for arguments with no JSON form,
+	which match nothing."""
+	text = _canonical(args)
+	if text is None:
+		return None
+	return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
 
 
 def _text(value: object) -> str:

@@ -202,7 +202,10 @@ def tools_prompt(*calls) -> str:
 
 
 class ToolEngine(Engine):
-    """The tests' engine with tools over MCP, as Dragon's agents reach them.
+    """The tests' engine with tools over MCP, at the URLs of its agents' MCP
+    servers. It is not Dragon's engine, whose agents keep an MCP client for
+    each server and call their tools one after another: here a turn opens a
+    client of its own, and calls its tools at once, unless ``one_by_one``.
 
     It takes specs with ``mcp_servers``, which the echo engine refuses (D5).
     A turn whose prompt is ``tools_prompt(...)`` calls those tools at once on

@@ -308,6 +308,7 @@ class _Run:
 	restarted: int = 0  # in this run
 	stored: bool = False  # the store may hold its state
 	ended: bool = False  # its last turn, DONE, ended its session
+	in_flight: str | None = None  # the key of its turn not saved yet
 
 	def state(self) -> dict:
 		return {
@@ -570,11 +571,15 @@ class RemoteRunner:
 		keep = outcome == "left" or (
 			outcome == "failed" and self.keep_failed and _agents.durable()
 		)
+		key = run.in_flight  # a turn whose save failed is in flight still
 		if keep:
+			if key is not None:  # a later run here may send it again
+				_bridge.keep_turn_calls(agent_id, key)
 			return
-		# No run sends its turn in flight again: a new run takes a new token.
-		self._sends.pop(f"{run.token}/{len(run.turns)}", None)
-		_bridge.drop_turn_calls(agent_id, f"{run.token}/{len(run.turns)}")
+		if key is not None:
+			# No run sends it again: a new run takes a new token.
+			self._sends.pop(key, None)
+			_bridge.drop_turn_calls(agent_id, key)
 		if not run.stored:
 			return
 		if _agents.durable() and _agents.at_agent_end(
@@ -713,7 +718,7 @@ class RemoteRunner:
 		agent_id = run.agent.id
 		self._check_turns(run)
 		n = len(run.turns)
-		key = f"{run.token}/{n}"
+		key = run.in_flight = f"{run.token}/{n}"
 		if run.ended:
 			# Its last turn ended DONE and ended its session: start it again
 			# before this turn's first send.
@@ -736,6 +741,7 @@ class RemoteRunner:
 				record = _record(n, key, uid, prompt, end)
 				run.turns.append(record)
 				await self._save(run)
+				run.in_flight = None
 				self._sends.pop(key, None)  # saved: no run sends it again
 				_bridge.drop_turn_calls(agent_id, key)
 				self.turns_done += 1

@@ -224,6 +224,12 @@ async with bridge:
   the bridge's host in the URLs: by default `host`, or the machine's name
   when `host` listens on every address. `port=0`, the default, takes a free
   port, known once the bridge serves.
+  An engine that shares an MCP client among agents with the same server
+  cannot share it here: a worker keeps a client for each agent it runs.
+  Dragon's keeps each client until the worker's last agent ends, and bounds
+  the calls each agent makes at once, not those of all its agents. Only the
+  agents with a turn in flight make calls, so the host's `max_live_agents`,
+  times the calls each may make at once, bounds the calls the bridge serves.
 - **As the agent.** Each call runs as the agent of its URL, in the context
   of its turn in flight: `current_agent()` is the agent, the tasks it asks
   for are the agent's, and its spans are children of the turn's
@@ -241,7 +247,26 @@ async with bridge:
   task call takes the outcome a task of the same tool and arguments had in
   an earlier process, as `LoopRunner`'s model calls made again do
   (`ToolRuntime.recall_turn`). Each earlier call answers one call of a send
-  at most.
+  at most, but for a call made again in the same send: when the engine's
+  client gives up on a call, as at its timeout, and the bridge sees its
+  request go before the call returns, the model's call made again, with the
+  same tool and arguments, takes the first one's task or answer. A client
+  that gives up but keeps its request open leaves the first call running,
+  and its call made again runs again.
+- **Inline tools run again.** An inline call has no task to take: a turn
+  sent again runs its inline calls again, as does a call made again after
+  its client gave up. Make an inline tool safe to run twice, or make it a
+  task tool. A sync inline tool runs on the bridge's threads, `min(32,
+  CPUs + 4)` of them, as `LoopRunner`'s do; a call cancelled while it runs
+  returns at once, but its thread is busy until the tool returns.
+- **What the bridge keeps.** A turn's calls stay in the process while a run
+  of its agent may send the turn again: until the turn ends, or the run
+  ends for good. An agent that leaves, or fails with its state kept, may run
+  again in this process, even through another session or runner, so its
+  turn in flight stays until a later run saves it or ends for good, or the
+  process ends. What stays is small: the number of the turn's calls, each
+  task and MCP call's id, tool and a digest of its arguments, and the keys
+  of the campaign's kept tasks they took. No argument and no tool's value.
 - **Errors go to the model.** A tool that raises, arguments its schema
   refuses, a tool that does not exist, a failed task or MCP call: each
   returns an MCP result with `isError`, and the turn goes on. A runtime set
@@ -278,9 +303,10 @@ async with bridge:
 
 `bridge.stats()` counts the calls: those that returned a result and those
 that returned an error, those refused, by kind, the task and MCP calls that
-took an earlier send's call or a campaign's kept outcome, the setup
-errors, the requests without the token, and the calls whose request went
-before they returned, as when an engine's worker dies.
+took an earlier call (an earlier send's, or one of the same send whose
+request went) or a campaign's kept outcome, the setup errors, the requests
+without the token, and the calls whose request went before they returned,
+as when the engine's client gave up on them or its worker died.
 
 ## Not yet
 
