@@ -10,7 +10,10 @@ by skipping."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import os
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -26,7 +29,19 @@ from rhapsody import Session
 from rhapsody.api.errors import TaskExecutionError
 from rhapsody.backends.agents import AgentSpec, AgentState, TurnResult
 
-__all__ = ["AgentSpec", "AgentState", "Engine", "session_on"]
+if TYPE_CHECKING:
+    import httpx2
+
+__all__ = [
+    "AgentSpec",
+    "AgentState",
+    "Engine",
+    "ToolEngine",
+    "mcp_calls",
+    "mcp_tools",
+    "session_on",
+    "tools_prompt",
+]
 
 
 class Engine(echo_agent.EchoAgentBackend):
@@ -175,3 +190,129 @@ async def settle() -> None:
     """Let the callbacks and tasks on their way run."""
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+TOOLS = "tools: "
+
+
+def tools_prompt(*calls) -> str:
+    """A prompt that makes ``ToolEngine``'s turn call tools: each call a
+    ``(tool, arguments)`` pair, all at once."""
+    return TOOLS + json.dumps([list(call) for call in calls])
+
+
+class ToolEngine(Engine):
+    """The tests' engine with tools over MCP, as Dragon's agents reach them.
+
+    It takes specs with ``mcp_servers``, which the echo engine refuses (D5).
+    A turn whose prompt is ``tools_prompt(...)`` calls those tools at once on
+    the agent's first MCP server, over streamable HTTP with the server's
+    token, and answers with their results, as JSON: one ``{"error": bool,
+    "text": str}`` per call. Any other prompt is echoed.
+
+    - ``cut[prompt] = k``: the next k turns with that prompt make their
+      calls, wait for ``cut_gate`` (set by the test once the calls reached
+      their tasks), then drop the calls and end the agent's session: the turn
+      fails with ``session_ended``, as an engine whose worker died.
+    - ``hold(prompt)`` holds a tools turn once its calls have returned.
+    - ``answers``: each tools turn's results, in order.
+    - ``servers``: each agent's MCP servers, from its last spec.
+    """
+
+    def __init__(self, name: str = "agents", **kwargs) -> None:
+        super().__init__(name, **kwargs)
+        self.servers: dict[str, list] = {}
+        self.cut: dict[str, int] = {}
+        self.cut_gate = asyncio.Event()
+        self.answers: list[list[dict]] = []
+
+    async def start_agents(self, specs):
+        specs = self._check_specs(specs)
+        servers = {s.agent_id: list(s.mcp_servers) for s in specs}
+        failures = await super().start_agents([dataclasses.replace(s, mcp_servers=[]) for s in specs])
+        # The specs as given, with their servers.
+        self.specs[-len(specs) :] = specs
+        for agent_id, given in servers.items():
+            if agent_id not in failures:
+                self.servers[agent_id] = given
+        return failures
+
+    async def _turn(self, agent, task) -> None:
+        prompt = task["prompt"]
+        if not prompt.startswith(TOOLS):
+            await super()._turn(agent, task)
+            return
+        calls = json.loads(prompt[len(TOOLS) :])
+        agent_id = agent.spec.agent_id
+        self.started.add((agent_id, prompt))
+        try:
+            if self.cut.get(prompt, 0) > 0:
+                self.cut[prompt] -= 1
+                made = asyncio.ensure_future(self.call_tools(agent_id, calls))
+                await self.cut_gate.wait()
+                made.cancel()
+                await asyncio.gather(made, return_exceptions=True)
+                self._end_session(agent, task)
+                return
+            results = await self.call_tools(agent_id, calls)
+            if prompt in self.gates:  # held once its calls have returned
+                await self.gates[prompt].wait()
+        except asyncio.CancelledError:
+            self._fail(task, "agent stopped")
+            agent.running = None
+            self._run_next(agent)
+            return
+        except Exception as exc:  # noqa: BLE001  # the turn fails with it
+            self._fail(task, f"the tool calls failed: {exc!r}")
+            agent.running = None
+            self._run_next(agent)
+            return
+        self.answers.append(results)
+        answer = json.dumps(results)
+        new = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+        agent.history.extend(new)
+        usage = {"prompt_tokens": len(agent.history), "output_tokens": 1, "cached_prompt_tokens": 0}
+        usage.update(model_calls=1, partial=False)
+        task["return_value"] = TurnResult(agent_id, agent.turns, answer, None, new, 0.0, usage)
+        task["response"], task["usage"] = answer, usage
+        agent.turns += 1
+        self._callback_func(task, "DONE")
+        agent.running = None
+        self._run_next(agent)
+
+    async def call_tools(self, agent_id: str, calls) -> list[dict]:
+        """Call each ``[tool, arguments]`` at once, through the agent's first
+        MCP server, as its engine would."""
+        server = self.servers[agent_id][0]
+        return await mcp_calls(server.url, server.token, calls)
+
+
+def _http(token: str | None) -> httpx2.AsyncClient:
+    """An HTTP client for the MCP SDK's client, with ``token``, as the SDK
+    makes its own (a long read timeout: a tool's answer may take a while)."""
+    import httpx2
+
+    headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+    return httpx2.AsyncClient(headers=headers, follow_redirects=True, timeout=httpx2.Timeout(30.0, read=300.0))
+
+
+async def mcp_calls(url: str, token: str | None, calls) -> list[dict]:
+    """Call each ``[tool, arguments]`` at once, at ``url`` over streamable
+    HTTP, with ``token``: one ``{"error": bool, "text": str}`` per call."""
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with _http(token) as http:
+        async with Client(streamable_http_client(url, http_client=http)) as client:
+            results = await asyncio.gather(*(client.call_tool(name, args) for name, args in calls))
+    return [{"error": bool(r.is_error), "text": getattr(r.content[0], "text", None)} for r in results]
+
+
+async def mcp_tools(url: str, token: str) -> list:
+    """The tools the MCP server at ``url`` lists."""
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with _http(token) as http:
+        async with Client(streamable_http_client(url, http_client=http)) as client:
+            return list((await client.list_tools()).tools)

@@ -60,6 +60,12 @@ The conversation the runner keeps, and starts an agent again from, is
 its ``new_messages``, which is the form ``initial_messages`` takes. An
 engine's ``new_messages`` that start with the turn's prompt have it dropped.
 
+Flowgentic's own tools reach the agents through a ``ToolBridge``: it serves a
+``ToolRuntime``'s task tools, MCP tools and inline tools over MCP, one URL per
+agent, which the agent's spec names (``bridge.server(agent.id)``), and runs
+each call as the agent, keyed by the agent's turn in flight. It needs the
+``mcp`` extra.
+
 A turn that suspends on tool calls for the owner to run, a third outcome
 RHAPSODY's contract reserves, is not run yet: it fails its agent.
 
@@ -93,6 +99,7 @@ from opentelemetry.trace import Status, StatusCode
 from flowgentic import _agents, _rhapsody, _telemetry
 from flowgentic.host import Agent, Finished, StateNotSaved, Step
 from flowgentic.loop import _set_state
+from flowgentic.remote._bridge import ToolBridge, _InFlight, _TurnCalls
 from flowgentic.store import KeyValueStore, MemoryStore
 
 __all__ = [
@@ -100,6 +107,7 @@ __all__ = [
 	"RemoteOutput",
 	"RemoteRunner",
 	"SessionEnded",
+	"ToolBridge",
 	"TurnEvent",
 	"TurnFailed",
 	"TurnLimitExceeded",
@@ -384,8 +392,12 @@ class RemoteRunner:
 		# by agent id: a new run of the id waits for them (``_settled``), and so
 		# does ``aclose``.
 		self._pending: dict[str, set[asyncio.Future]] = {}
-		# The key of each agent's turn in flight.
-		self._in_turn: dict[str, str] = {}
+		# Each agent's send in flight: its turn's key, its uid, the agent's
+		# context, and the tool calls of its turn (``ToolBridge``).
+		self._in_turn: dict[str, _InFlight] = {}
+		# Each agent's tool calls of its last turn, kept across the turn's
+		# sends in this run, until the run ends.
+		self._turn_calls: dict[str, _TurnCalls] = {}
 		# The stops on their way, by agent id.
 		self._stopping: dict[str, asyncio.Future] = {}
 		self._store_threads = store_threads
@@ -415,7 +427,21 @@ class RemoteRunner:
 
 	def turn_in_flight(self, agent_id: str) -> str | None:
 		"""The key of the agent's turn in flight, or None."""
+		flight = self._in_turn.get(agent_id)
+		return None if flight is None else flight.key
+
+	def _send_in_flight(self, agent_id: str) -> _InFlight | None:
+		"""The agent's send in flight, for the tool bridge: its turn's key, its
+		uid, the agent's context, and its turn's tool calls; or None."""
 		return self._in_turn.get(agent_id)
+
+	def _flight(self, agent_id: str, key: str, uid: str) -> _InFlight:
+		"""The send in flight of turn ``key``, made in the agent's task: its
+		context holds the agent and the send's span."""
+		calls = self._turn_calls.get(agent_id)
+		if calls is None or calls.key != key:
+			calls = self._turn_calls[agent_id] = _TurnCalls(key)
+		return _InFlight(key, uid, _agents.task_context(), calls)
 
 	# --- the Runner protocol ---------------------------------------------------------
 
@@ -522,6 +548,7 @@ class RemoteRunner:
 		for the stop, so its slot is held until the engine's session closes."""
 		agent_id = run.agent.id
 		self._in_turn.pop(agent_id, None)
+		self._turn_calls.pop(agent_id, None)
 		if outcome in ("cancelled", "left"):
 			self._stop(agent_id, 0.0)
 			await self._dispose(run, outcome)
@@ -800,7 +827,6 @@ class RemoteRunner:
 		"""Send one turn, in its span, and return how it ended and the seconds
 		it took."""
 		self.turns_sent += 1
-		self._in_turn[agent_id] = key
 		t = time.monotonic()
 		with _telemetry.tracer.start_as_current_span(
 			_telemetry.TURN,
@@ -811,6 +837,8 @@ class RemoteRunner:
 				_telemetry.TASK_BACKEND: self.backend,
 			},
 		) as span:
+			# In the span: the tool bridge's calls of the turn are its children.
+			self._in_turn[agent_id] = self._flight(agent_id, key, uid)
 			try:
 				end = await _rhapsody.run_turn(
 					self.session,

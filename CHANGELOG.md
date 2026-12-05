@@ -25,6 +25,15 @@ predate this changelog, so their changes are not listed here.
   the campaign's. No RHAPSODY release has the contract yet: install it with
   `pip install "flowgentic[rhapsody]" -r requirements-rhapsody-agents.txt`,
   which pins RHAPSODY at a commit. See "Remote agents" in the docs.
+- **The tool bridge** (`flowgentic.remote.ToolBridge`, experimental, the
+  `mcp` extra). It serves a `ToolRuntime`'s task tools, MCP tools and inline
+  tools over MCP to the agents a `RemoteRunner` runs in an engine, one URL
+  per agent, which the agent's `AgentSpec.mcp_servers` names, with a bearer
+  token made fresh for each bridge. Each call runs as its agent, keyed by
+  the agent's turn in flight: a turn sent again after its agent's session
+  ended, or in a campaign's later process, takes the tasks its earlier calls
+  ran rather than run them again. Errors go to the model as MCP results with
+  `isError`.
 - **The front door: a campaign as an MCP server** (`flowgentic.door`, the
   `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
   `LoopRunner` to a harness such as Claude Code: tools to start agents, read
