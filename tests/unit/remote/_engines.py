@@ -220,6 +220,9 @@ class ToolEngine(Engine):
     - ``one_by_one[prompt] = k``: that prompt's turns make their calls one
       at a time, in order for its first k sends in this engine, then in the
       reverse order.
+    - A tools turn whose calls take longer than its spec's ``turn_timeout``
+      fails, as an engine that enforces it fails the turn, with the agent's
+      session going on; its requests are left open, in ``left_open``.
     - ``hold(prompt)`` holds a tools turn once its calls have returned, and
       adds its ``(agent_id, prompt)`` to ``gated``: a test that stops a held
       turn waits for it there, since a stop that reaches the turn while the
@@ -275,17 +278,20 @@ class ToolEngine(Engine):
                     await asyncio.gather(made, return_exceptions=True)
                 self._end_session(agent, task)
                 return
-            if prompt in self.one_by_one:
-                order = list(range(len(calls)))
-                if sends > self.one_by_one[prompt]:
-                    order.reverse()
-                server = self.servers[agent_id][0]
-                got = {}
-                for i in order:
-                    (got[i],) = await mcp_calls(server.url, server.token, [calls[i]])
-                results = [got[i] for i in range(len(calls))]
-            else:
-                results = await self.call_tools(agent_id, calls)
+            made = asyncio.ensure_future(self._calls(agent_id, prompt, calls, sends))
+            limit = agent.spec.turn_timeout
+            try:
+                done, _ = await asyncio.wait({made}, timeout=limit)
+            except asyncio.CancelledError:
+                made.cancel()
+                raise
+            if not done:  # the turn took too long: it fails, its requests left open
+                self.left_open.append(made)
+                self._fail(task, f"the turn took more than its turn_timeout, {limit} s")
+                agent.running = None
+                self._run_next(agent)
+                return
+            results = made.result()
             if prompt in self.gates:  # held once its calls have returned
                 self.gated.add((agent_id, prompt))
                 task_now = asyncio.current_task()
@@ -314,6 +320,18 @@ class ToolEngine(Engine):
         self._callback_func(task, "DONE")
         agent.running = None
         self._run_next(agent)
+
+    async def _calls(self, agent_id: str, prompt: str, calls, sends: int) -> list[dict]:
+        if prompt not in self.one_by_one:
+            return await self.call_tools(agent_id, calls)
+        order = list(range(len(calls)))
+        if sends > self.one_by_one[prompt]:
+            order.reverse()
+        server = self.servers[agent_id][0]
+        got = {}
+        for i in order:
+            (got[i],) = await mcp_calls(server.url, server.token, [calls[i]])
+        return [got[i] for i in range(len(calls))]
 
     async def call_tools(self, agent_id: str, calls) -> list[dict]:
         """Call each ``[tool, arguments]`` at once, through the agent's first

@@ -248,6 +248,8 @@ async with bridge:
 - **A task tool holds its call** until its task ends, since an engine cannot
   suspend a turn, and the turn's clock runs meanwhile: give the agent's
   `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks.
+  A task tool's `suspend` is ignored: its call holds as any other's, and the
+  agent keeps its engine's slot while it waits.
   A call whose send ends first, as when the turn times out or the agent
   stops, is cancelled: its task runs on if it was admitted, and a send of
   the turn again takes it. Agent tools are refused, and an inline tool that

@@ -181,7 +181,7 @@ class ToolBridge:
 		admitted, placed and recorded as for any agent, and their outcomes kept
 		in the runtime's campaign. A call returns when its task ends: an engine
 		cannot suspend a turn, so a tool that suspends its agent under
-		``LoopRunner`` holds the call here.
+		``LoopRunner`` holds the call here: its ``suspend`` is ignored.
 	- **MCP tools** go through the runtime's tool service; **inline tools** run
 		in this process, an ``async`` one on the event loop, any other on the
 		bridge's threads, in a copy of the agent's context.

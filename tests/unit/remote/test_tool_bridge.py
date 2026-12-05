@@ -138,13 +138,14 @@ def gate():
     GATE.set()  # whatever the test did: no thread waits on
 
 
-def bridged(session, runtime, tools, *, bridge_kwargs=None, **runner_kwargs):
+def bridged(session, runtime, tools, *, bridge_kwargs=None, spec_kwargs=None, **runner_kwargs):
     """A runner whose agents' specs name their URLs on a bridge of ``tools``,
     and the bridge."""
     made: list[ToolBridge] = []
 
     def spec(agent):
-        return AgentSpec(agent_id=agent.id, role="a test agent", mcp_servers=[made[0].server(agent.id)])
+        servers = [made[0].server(agent.id)]
+        return AgentSpec(agent_id=agent.id, role="a test agent", mcp_servers=servers, **(spec_kwargs or {}))
 
     runner = RemoteRunner(session, spec, **runner_kwargs)
     made.append(ToolBridge(runtime, tools, runner=runner, **(bridge_kwargs or {})))
@@ -445,6 +446,39 @@ async def test_the_end_of_a_send_cancels_its_calls_that_the_engine_left_open(eng
         await runner.aclose()
     assert result.status == "done"
     assert answer(output) == [{"error": False, "text": '{"y": 2.0}'}]
+    assert RUNS["slow"] == runs + 1
+    assert bridge.stats()["active"] == 0
+
+
+async def test_a_turn_that_times_out_fails_its_agent_and_its_admitted_task_runs_on(engine, session, tasks, gate):
+    """An engine fails a turn that takes longer than its spec's turn_timeout,
+    and may leave its requests open: the agent fails, its calls answer with an
+    error no turn reads, and a task its order admitted runs on to its end, as
+    the agent's."""
+    runtime = ToolRuntime(tasks)
+    records = []
+    runtime.add_listener(records.append)
+    runner, bridge = bridged(session, runtime, [task_tool(slow)], spec_kwargs={"turn_timeout": 0.5})
+    prompt = tools_prompt(("slow", {"x": 1.0}))
+    runs = RUNS.get("slow", 0)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("a", prompt))
+        result, _ = await asyncio.wait_for(future, LONG)
+        (left_open,) = engine.left_open
+        assert await asyncio.wait_for(left_open, LONG) == [
+            {"error": True, "text": "Error: the call was cancelled: its turn is over."}
+        ]
+        assert RUNS["slow"] == runs + 1 and not records
+        gate.set()
+        await until(lambda: records)
+        await host.stop()
+        await runner.aclose()
+    assert result.status == "failed"
+    assert "turn_timeout" in str(result.error)
+    (record,) = records
+    assert (record.info.tool, record.info.agent_id, record.outcome) == ("slow", "a", "ok")
     assert RUNS["slow"] == runs + 1
     assert bridge.stats()["active"] == 0
 
