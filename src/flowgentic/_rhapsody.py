@@ -228,6 +228,15 @@ def ai_task() -> type:
 	return AITask
 
 
+def mcp_server(**fields: Any) -> Any:  # noqa: ANN401  # RHAPSODY's MCPServer
+	"""RHAPSODY's ``MCPServer`` with ``fields``, once its agent contract
+	imports; else a ``ModuleNotFoundError``, as ``ai_task`` raises."""
+	ai_task()
+	from rhapsody.backends.agents import MCPServer
+
+	return MCPServer(**fields)
+
+
 def agent_backend(session: Any, name: str) -> Any:  # noqa: ANN401  # RHAPSODY's
 	"""The session's agent backend named ``name``: a backend of RHAPSODY's
 	agent contract, which starts, stops and runs the turns of agents.

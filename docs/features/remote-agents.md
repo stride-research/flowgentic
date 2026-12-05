@@ -33,6 +33,8 @@ pip install "flowgentic[rhapsody]" -r requirements-rhapsody-agents.txt
 
 `flowgentic.remote` imports without RHAPSODY. Making a `RemoteRunner` without
 the contract raises a `ModuleNotFoundError` that says how to install it.
+The [tool bridge](#flowgentics-tools-the-tool-bridge) needs the `mcp` extra
+too: `pip install "flowgentic[rhapsody,mcp]" -r requirements-rhapsody-agents.txt`.
 
 ## Running agents
 
@@ -177,9 +179,138 @@ the spec named another agent, or the backend refused the agent),
 `TurnFailed` (a turn failed and the agent's session goes on), `SessionEnded`
 and `TurnLimitExceeded`.
 
+## Flowgentic's tools: the tool bridge
+
+An engine runs an agent's tool calls inside its turn, and reaches tools over
+MCP. `ToolBridge` serves a `ToolRuntime`'s tools to the runner's agents over
+MCP, from the runner's process: task tools, which run as tasks of the
+runtime's session or engine; MCP tools, through its tool service; and inline
+tools, in this process.
+
+```python
+from flowgentic.remote import RemoteRunner, ToolBridge
+from flowgentic.tools import ToolRuntime, task_tool
+
+runtime = ToolRuntime(tasks)  # the RHAPSODY session that runs the task tools
+TURN = 3600.0  # seconds: the longest turn, its tasks included
+
+
+def spec(agent):
+    return AgentSpec(
+        agent_id=agent.id,
+        role="You screen materials.",
+        turn_timeout=TURN,
+        mcp_servers=[bridge.server(agent.id, alias="lab", timeout=TURN)],
+    )
+
+
+runner = RemoteRunner(session, spec, then=then)
+bridge = ToolBridge(
+    runtime,
+    [task_tool(simulate), note],  # a task tool and an inline tool
+    runner=runner,
+    host="10.0.0.12",  # this machine's address on the workers' network
+)
+async with bridge:
+    report = await AgentHost(runner, max_live_agents=1000).run(agents)
+    await runner.aclose()
+```
+
+- **One URL per agent.** An MCP call does not name its agent, so each agent
+  has a URL of its own, `http://<advertise>:<port>/agents/<agent id>/mcp`,
+  with the id URL-quoted (`bridge.url(agent_id)`).
+  `bridge.server(agent_id)` is RHAPSODY's `MCPServer` with that URL and the
+  bridge's token, for the agent's `AgentSpec.mcp_servers`. `advertise` names
+  the bridge's host in the URLs: by default `host`, or the machine's name
+  when `host` listens on every address. `port=0`, the default, takes a free
+  port, known once the bridge serves.
+  An engine that shares an MCP client among agents with the same server
+  cannot share it here: a worker keeps a client for each agent it runs.
+  Dragon's keeps each client until the worker's last agent ends, and bounds
+  the calls each agent makes at once, not those of all its agents. Only the
+  agents with a turn in flight make calls, so the host's `max_live_agents`,
+  times the calls each may make at once, bounds the calls the bridge serves.
+- **As the agent.** Each call runs as the agent of its URL, in the context
+  of its turn in flight: `current_agent()` is the agent, the tasks it asks
+  for are the agent's, and its spans are children of the turn's
+  `flowgentic.turn` span. A call for an agent with no turn in flight is
+  refused.
+- **Keys.** A call is keyed by its agent, its turn's key and an id,
+  `<epoch>.<n>` in a campaign (the runtime's, or the host's), else
+  `<process>.<n>` with a token of this process, so that no two processes
+  share a key (`ToolRuntime.key`); n numbers the turn's calls in the
+  process, across its sends and its agent's runs. A turn sent again, after
+  its agent's session ended or in a later run, makes its calls again: a
+  task or MCP call with the tool and the arguments of an earlier send's call
+  takes that call's id, and so its task, running or ended, or the tool
+  service's answer, rather than run again. In a campaign's later process, a
+  task call takes the outcome a task of the same tool and arguments had in
+  an earlier process, as `LoopRunner`'s model calls made again do
+  (`ToolRuntime.recall_turn`). Each earlier call answers one call of a send
+  at most, but for a call made again in the same send: when the engine's
+  client gives up on a call, as at its timeout, and the bridge sees its
+  request go before the call returns, the model's call made again, with the
+  same tool and arguments, takes the first one's task or answer. A client
+  that gives up but keeps its request open leaves the first call running,
+  and its call made again runs again.
+- **Inline tools run again.** An inline call has no task to take: a turn
+  sent again runs its inline calls again, as does a call made again after
+  its client gave up. Make an inline tool safe to run twice, or make it a
+  task tool. A sync inline tool runs on the bridge's threads, `min(32,
+  CPUs + 4)` of them, as `LoopRunner`'s do; a call cancelled while it runs
+  returns at once, but its thread is busy until the tool returns.
+- **What the bridge keeps.** A turn's calls stay in the process while a run
+  of its agent may send the turn again: until the turn ends, or the run
+  ends for good. An agent that leaves, or fails with its state kept, may run
+  again in this process, even through another session or runner, so its
+  turn in flight stays until a later run saves it or ends for good, or the
+  process ends. What stays is small: the number of the turn's calls, each
+  task and MCP call's id, tool and a digest of its arguments, and the keys
+  of the campaign's kept tasks they took. No argument and no tool's value.
+- **Errors go to the model.** A tool that raises, arguments its schema
+  refuses, a tool that does not exist, a failed task or MCP call: each
+  returns an MCP result with `isError`, and the turn goes on. A runtime set
+  up wrong cannot fail an agent whose turn runs in an engine: its calls
+  return an error too, logged, and counted in `stats()`'s `setup_errors`.
+- **A task tool holds its call** until its task ends, since an engine cannot
+  suspend a turn, and the turn's clock runs meanwhile: give the agent's
+  `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks,
+  and give its `MCPServer` the same timeout:
+  `bridge.server(agent.id, timeout=...)`. RHAPSODY documents
+  `MCPServer.timeout` as one connection attempt's, but an engine may apply
+  it to every request, tool calls included, as Dragon's does: a timeout
+  shorter than a task cuts its call short. `server()` gives the bridge's
+  `server_timeout`, 600 s by default (as `turn_timeout`'s), unless told
+  otherwise; RHAPSODY's own default is 5 s. A `timeout` of `None` means
+  that default, not "no limit" as for `turn_timeout`: for a turn with no
+  limit, give a bound longer than any of its tasks. An engine may wait up
+  to `max_retries` times the timeout to report a bridge it cannot reach, so
+  check `advertise` first, or lower `max_retries`.
+  A task tool's `suspend` is ignored: its call holds as any other's, and the
+  agent keeps its engine's slot while it waits.
+  A call whose send ends first, as when the turn times out or the agent
+  stops, is cancelled: its task runs on if it was admitted, and a send of
+  the turn again takes it. Agent tools are refused, and an inline tool that
+  raises `Interrupt` returns an error: a turn in an engine can wait for
+  neither.
+- **Security.** Every request needs the bridge's bearer token, made fresh
+  for each bridge (`bridge.token`); others get HTTP 401. The bridge serves
+  plain HTTP, so the token crosses the network in the clear: listen on an
+  address only the engine's workers reach, on a network you trust.
+- **Stop.** `await bridge.stop()`, or the end of `async with`, answers the
+  calls in flight with an error, within `stop_timeout` (5 s), and stops
+  serving. Their tasks run on.
+
+`bridge.stats()` counts the calls: those that returned a result and those
+that returned an error, those refused, by kind, the task and MCP calls that
+took an earlier call (an earlier send's, or one of the same send whose
+request went) or a campaign's kept outcome, the setup errors, the requests
+without the token, and the calls whose request went before they returned,
+as when the engine's client gave up on them or its worker died.
+
 ## Not yet
 
 - A turn that suspends on tool calls for the owner to run, which RHAPSODY's
   contract reserves, fails its agent: the runner does not run them yet.
-- An agent's tools run in the engine. Flowgentic's own tools, run for a
-  remote agent, are not supported yet.
+- An agent in an engine calls no other agent through Flowgentic: the tool
+  bridge refuses agent tools.
