@@ -139,7 +139,11 @@ agent with a `RuntimeError`, rather than resume it at once for ever.
 
 `LoopRunner(model, tools)` runs a tool-calling agent as a loop, with no graph,
 and saves a suspended agent's messages to a key-value store; see
-[Agent loop](agent-loop.md). The rest of this section is about `GraphRunner`.
+[Agent loop](agent-loop.md). `RemoteRunner(session, spec)` runs each agent
+in an engine behind RHAPSODY's agent contract, which runs its model and tool
+calls, and keeps its turns in a store (experimental); see
+[Remote agents](remote-agents.md). The rest of this section is about
+`GraphRunner`.
 
 `GraphRunner(graph)` runs each agent as one thread of a compiled graph, with
 the agent's id as `thread_id` and LangGraph's `exit` durability by default, so

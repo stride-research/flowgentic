@@ -145,6 +145,14 @@ SUSPEND_WAITS = "flowgentic.agent.suspend.waits"
 AGENT_CALLER = "flowgentic.agent.caller"
 AGENT_HOPS = "flowgentic.agent.hops"
 AGENT_CALL_KEY = "flowgentic.agent.call.key"
+# One turn of an agent that runs in an engine behind RHAPSODY's agent contract
+# (``flowgentic.remote``): its span, the turn's key, which is the same for every
+# send of the turn, the model calls the engine made in it, and whether its
+# usage was partial or missing. The send's uid goes in ``flowgentic.task.uid``.
+TURN = "flowgentic.turn"
+TURN_KEY = "flowgentic.turn.key"
+TURN_MODEL_CALLS = "flowgentic.turn.model_calls"
+TURN_USAGE_PARTIAL = "flowgentic.turn.usage.partial"
 
 LOOP_LAG = meter.create_histogram(
 	"flowgentic.host.loop.lag",

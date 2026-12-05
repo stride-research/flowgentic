@@ -341,6 +341,18 @@ def check_bound() -> None:
 		agent._check_bound()
 
 
+def add_model_calls(n: int) -> None:
+	"""Count ``n`` model requests of the current agent that ran elsewhere, as an
+	engine's turn reports them (``flowgentic.remote``): its host adds them to
+	the agent's ``model_calls``, and its campaign's record, as those its
+	runner reported one by one. No activity opens, and the campaign's bound is
+	not checked here: ``check_bound`` does that before the next turn. Outside
+	an agent, or for ``n`` of 0 or less, nothing."""
+	agent = _current.get()
+	if agent is not None and n > 0:
+		agent.model_calls += n
+
+
 def leaving() -> bool:
 	"""Whether the current agent is leaving its process rather than ending: its
 	host stops it, with ``stop(leave=True)``, so that it resumes in another
