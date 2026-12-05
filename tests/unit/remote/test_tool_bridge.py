@@ -27,6 +27,8 @@ from flowgentic.campaign import Campaign
 from flowgentic.host import Agent, AgentHost, current_agent
 from flowgentic.loop import Interrupt
 from flowgentic.remote import RemoteRunner, ToolBridge
+from flowgentic.remote import _bridge
+from flowgentic.remote._bridge import _PROCESS
 from flowgentic.store import FileStore
 from flowgentic.tools import (
     ToolRuntime,
@@ -67,18 +69,41 @@ def ask(question: str) -> str:
     raise Interrupt(question)
 
 
+def where() -> str:
+    """The thread the tool runs on."""
+    return threading.current_thread().name
+
+
+def unreadable(path: str) -> dict:
+    """A task that fails on a name Linux could not decode."""
+    raise FileNotFoundError(f"no file {path}\udcff")
+
+
 class LookupArgs(BaseModel):
     q: str
 
 
 class Service:
-    """A tool service's client: answers each call, keeps its keys."""
+    """A tool service's client, as ``flowgentic.tools.service`` answers: a
+    repeated key joins its call, running or ended, and gets its answer; each
+    call's key is kept. ``gate``, set, holds every call until it is set."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict]] = []
+        self.answers: dict[str, asyncio.Future] = {}
+        self.runs = 0
+        self.gate: asyncio.Event | None = None
 
     async def call(self, key, name, args, *, idempotent=False):
         self.calls.append((key, name, args))
+        if key not in self.answers:
+            self.answers[key] = asyncio.ensure_future(self._run(args))
+        return await asyncio.shield(self.answers[key])
+
+    async def _run(self, args):
+        self.runs += 1
+        if self.gate is not None:
+            await self.gate.wait()
         if args["q"] == "boom":
             raise RuntimeError("the service broke")
         if args["q"] == "unset":
@@ -179,7 +204,8 @@ async def test_an_agent_in_an_engine_runs_a_task_tool_and_an_inline_tool_and_rea
         assert record.info.agent_id == "a"
         assert record.info.key == f"a/{key_part(event.key)}/{record.info.call_id}"
     assert by_tool["simulate"].outcome == "ok" and by_tool["broken"].outcome == "error"
-    assert {r.info.call_id for r in records} <= {"0", "1", "2"}
+    # Out of a campaign, its calls' ids hold this process's token.
+    assert {r.info.call_id for r in records} <= {f"{_PROCESS}.{n}" for n in range(3)}
     assert stats(bridge, "calls", "ok", "errors", "task_calls", "inline_calls", "refused", "active") == {
         "calls": 3,
         "ok": 2,
@@ -239,7 +265,7 @@ async def test_mcp_tools_go_through_the_tool_service_keyed_by_the_turn(engine, s
     assert unset["error"] and unset["text"].startswith("lookup failed: it is set up wrong:")
     (event,) = events
     turn = key_part(event.key)
-    assert sorted(key for key, _, _ in service.calls) == [f"a/{turn}/0", f"a/{turn}/1", f"a/{turn}/2"]
+    assert sorted(key for key, _, _ in service.calls) == [f"a/{turn}/{_PROCESS}.{n}" for n in range(3)]
     assert stats(bridge, "service_calls", "ok", "errors", "setup_errors") == {
         "service_calls": 3,
         "ok": 1,
@@ -342,11 +368,13 @@ async def test_server_gives_the_agents_mcp_server_with_the_bridges_token(engine,
 # --- a turn sent again ----------------------------------------------------------------------
 
 
-async def test_a_turn_sent_again_after_its_session_ended_takes_its_running_tasks(engine, session, tasks, gate):
-    """The engine's worker dies as the turn's tasks run: the agent starts again
-    from its conversation, and its turn, sent again, makes its calls again.
-    Each takes the task an earlier call of the same tool and arguments
-    started, identical calls one each: no task runs twice."""
+@pytest.mark.parametrize("tasks_are", ["running", "ended"])
+async def test_a_turn_sent_again_after_its_session_ended_takes_its_tasks(engine, session, tasks, gate, tasks_are):
+    """The engine's worker dies as the turn's tasks run, or once they have
+    ended: the agent starts again from its conversation, and its turn, sent
+    again, makes its calls again. Each takes the task an earlier call of the
+    same tool and arguments started, identical calls one each: no task runs
+    twice."""
     runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(slow), note])
     prompt = tools_prompt(
         ("slow", {"x": 1.0}),
@@ -363,6 +391,9 @@ async def test_a_turn_sent_again_after_its_session_ended_takes_its_running_tasks
         await host.start()
         future = host.submit(Agent("a", prompt))
         await until(lambda: RUNS.get("slow", 0) == runs + 3)
+        if tasks_are == "ended":
+            gate.set()
+            await until(lambda: bridge.stats()["ok"] == 4)  # every call returned
         engine.cut_gate.set()  # the worker dies: the calls go
         await until(lambda: bridge.stats()["matched"] == 3)
         gate.set()
@@ -388,8 +419,193 @@ async def test_a_turn_sent_again_after_its_session_ended_takes_its_running_tasks
     }
 
 
+async def test_the_end_of_a_send_cancels_its_calls_that_the_engine_left_open(engine, session, tasks, gate):
+    """An engine whose worker died may leave its requests open: the send's end
+    cancels its calls, which answer with an error no turn reads, and the turn
+    sent again takes their tasks."""
+    runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(slow)])
+    prompt = tools_prompt(("slow", {"x": 1.0}))
+    engine.cut_open[prompt] = 1
+    runs = RUNS.get("slow", 0)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("a", prompt))
+        await until(lambda: RUNS.get("slow", 0) == runs + 1)
+        engine.cut_gate.set()
+        await until(lambda: engine.left_open)
+        (left_open,) = engine.left_open
+        assert await asyncio.wait_for(left_open, LONG) == [
+            {"error": True, "text": "Error: the call was cancelled: its turn is over."}
+        ]
+        await until(lambda: bridge.stats()["matched"] == 1)
+        gate.set()
+        result, output = await future
+        await host.stop()
+        await runner.aclose()
+    assert result.status == "done"
+    assert answer(output) == [{"error": False, "text": '{"y": 2.0}'}]
+    assert RUNS["slow"] == runs + 1
+    assert bridge.stats()["active"] == 0
+
+
+async def test_mcp_calls_of_a_turn_sent_again_take_the_services_calls(engine, session):
+    """The tool service answers a repeated key from its call, running or
+    ended: a turn sent again repeats its MCP calls' keys, by tool and
+    arguments, so that no tool runs twice."""
+    service = Service()
+    service.gate = asyncio.Event()
+    lookup = mcp_tool("lookup", description="Look a query up.", args_schema=LookupArgs)
+    runner, bridge = bridged(session, ToolRuntime(service=service), [lookup])
+    prompt = tools_prompt(("lookup", {"q": "x"}), ("lookup", {"q": "y"}))
+    engine.cut[prompt] = 1
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("a", prompt))
+        await until(lambda: service.runs == 2)
+        engine.cut_gate.set()
+        await until(lambda: bridge.stats()["matched"] == 2)
+        service.gate.set()
+        result, output = await future
+        await host.stop()
+        await runner.aclose()
+    assert result.status == "done"
+    assert answer(output) == [
+        {"error": False, "text": '{"hits": ["x"]}'},
+        {"error": False, "text": '{"hits": ["y"]}'},
+    ]
+    assert service.runs == 2
+    by_query = {}
+    for key, _, args in service.calls:
+        by_query.setdefault(args["q"], set()).add(key)
+    assert all(len(keys) == 1 for keys in by_query.values())  # each sent twice, one key
+
+
+@pytest.mark.parametrize("again_on", ["the same session", "a new session"])
+async def test_a_turn_sent_again_in_a_later_run_in_this_process_takes_its_calls_by_tool_and_arguments(
+    tmp_path, tasks, again_on
+):
+    """An agent leaves while its turn's calls have returned, then runs again in
+    the same process, through the same RHAPSODY session or a new one, whose
+    first send of the turn has the first send's uid again. Its turn, sent
+    again, makes the same calls in the other order: each call takes its own
+    earlier call's task or answer, by tool and arguments, not by number."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    campaign = Campaign(store, "c")
+    service = Service()
+    lookup = mcp_tool("lookup", description="Look a query up.", args_schema=LookupArgs)
+    runtime = ToolRuntime(tasks, service, campaign=campaign)
+    tools = [task_tool(simulate), lookup]
+    prompt = tools_prompt(
+        ("simulate", {"x": 1.0}),
+        ("simulate", {"x": 2.0}),
+        ("lookup", {"q": "x"}),
+        ("lookup", {"q": "y"}),
+    )
+
+    def then(agent_id, record):
+        return prompt if record.n == 0 else None
+
+    engine = ToolEngine()
+    engine.one_by_one[prompt] = 1  # in order, then in the reverse order
+    session = session_on(engine, tmp_path / "1")
+    runner, bridge = bridged(session, runtime, tools, store=campaign.store, then=then)
+    held = engine.hold(prompt)
+    runs = RUNS.get("simulate", 0)
+    again, outputs = bridge, {}  # the bridge that serves the turn sent again
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        assert bridge.stats()["ok"] == 4
+        report = await host.stop(leave=True)
+        assert report.outcomes == {"left": 1} and not held.is_set()
+        del engine.gates[prompt]
+        if again_on == "the same session":
+            report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
+        await runner.aclose()
+    if again_on == "a new session":
+        engine = ToolEngine()
+        engine.one_by_one[prompt] = 0  # in the reverse order
+        later = session_on(engine, tmp_path / "2")
+        runner, again = bridged(later, runtime, tools, store=campaign.store, then=then)
+        async with again:
+            report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
+            await runner.aclose()
+        await later.close()
+    await session.close()
+    assert report.outcomes == {"done": 1}
+    assert answer(outputs["a"][1]) == [
+        {"error": False, "text": '{"y": 2.0}'},
+        {"error": False, "text": '{"y": 4.0}'},
+        {"error": False, "text": '{"hits": ["x"]}'},
+        {"error": False, "text": '{"hits": ["y"]}'},
+    ]
+    assert RUNS["simulate"] == runs + 2 and service.runs == 2
+    assert again.stats()["matched"] == 4
+
+
+async def test_a_campaigns_host_keeps_a_runtime_without_one_apart_across_processes(tmp_path):
+    """The host records the agent in a campaign; the runtime has none. The
+    turn's key is the same in the next process, and the tool service
+    outlives both: each process's calls have keys of their own, so that the
+    service answers each from its own call."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    service = Service()
+    lookup = mcp_tool("lookup", description="Look a query up.", args_schema=LookupArgs)
+    prompt = tools_prompt(("lookup", {"q": "x"}), ("lookup", {"q": "y"}))
+
+    def then(agent_id, record):
+        return prompt if record.n == 0 else None
+
+    def process(reverse):
+        new_process()
+        campaign = Campaign(store, "c")
+        engine = ToolEngine()
+        engine.one_by_one[prompt] = 0 if reverse else 1
+        session = session_on(engine, tmp_path)
+        runner, bridge = bridged(session, ToolRuntime(service=service), [lookup], store=campaign.store, then=then)
+        return campaign, engine, session, runner, bridge
+
+    campaign, engine, session, runner, bridge = process(reverse=False)
+    engine.hold(prompt)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        assert bridge.stats()["ok"] == 2
+        await host.stop(leave=True)
+        await runner.aclose()
+    await session.close()
+    first = {key for key, _, _ in service.calls}
+    assert {key.rsplit("/", 1)[1] for key in first} == {f"{campaign.epoch}.0", f"{campaign.epoch}.1"}
+
+    campaign, engine, session, runner, bridge = process(reverse=True)
+    async with bridge:
+        report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
+        await runner.aclose()
+    await session.close()
+    assert report.outcomes == {"done": 1}
+    assert answer(outputs["a"][1]) == [
+        {"error": False, "text": '{"hits": ["x"]}'},
+        {"error": False, "text": '{"hits": ["y"]}'},
+    ]
+    later = {key for key, _, _ in service.calls} - first
+    assert {key.rsplit("/", 1)[1] for key in later} == {f"{campaign.epoch}.0", f"{campaign.epoch}.1"}
+    assert service.runs == 4  # no campaign keeps them: they ran again
+
+
+def new_process() -> None:
+    """What a new process starts without: the turns' calls this one made."""
+    _bridge._TURNS.clear()
+
+
 async def allocation(store, tmp_path, tasks, tools, *, name="c", then=None):
     """One process's campaign, engine, session, runtime, runner and bridge."""
+    new_process()
     campaign = Campaign(store, name)
     engine = ToolEngine()
     session = session_on(engine, tmp_path)
@@ -418,7 +634,8 @@ async def test_a_campaigns_later_process_takes_the_outcomes_of_its_turns_tasks(t
         host = AgentHost(runner, stagger=FAST, campaign=campaign)
         await host.start()
         future = host.submit(Agent("a", "go"))
-        await until(lambda: ("a", prompt) in engine.started and bridge.stats()["ok"] + bridge.stats()["errors"] == 3)
+        await until(lambda: ("a", prompt) in engine.gated)
+        assert bridge.stats()["ok"] + bridge.stats()["errors"] == 3
         key = runner.turn_in_flight("a")
         assert key is not None
         report = await host.stop(leave=True)
@@ -452,11 +669,135 @@ async def test_a_campaigns_later_process_takes_the_outcomes_of_its_turns_tasks(t
     assert runtime.recalled == 3
 
 
+async def test_a_call_cut_while_it_reads_the_campaign_leaves_its_kept_outcome_for_the_next_send(tmp_path, tasks):
+    """In a campaign's later process, the engine's worker dies while the
+    turn's call waits on the campaign's listing: the call sent again still
+    takes the outcome the campaign kept, and runs nothing."""
+    store = FileStore(tmp_path / "store", fsync=False)
+    tools = [task_tool(simulate)]
+    prompt = tools_prompt(("simulate", {"x": 5.0}))
+
+    def then(agent_id, record):
+        return prompt if record.n == 0 else None
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    engine.hold(prompt)
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST, campaign=campaign)
+        await host.start()
+        host.submit(Agent("a", "go"))
+        await until(lambda: ("a", prompt) in engine.gated)
+        assert bridge.stats()["ok"] == 1
+        await host.stop(leave=True)
+        await runner.aclose()
+    await session.close()
+
+    campaign, engine, session, runtime, runner, bridge = await allocation(store, tmp_path, tasks, tools, then=then)
+    listing = asyncio.Event()
+    keys_of = campaign.task_keys
+
+    async def slow_keys(prefix):
+        listing.set()
+        await asyncio.sleep(0.3)  # a store that lists slowly
+        return await keys_of(prefix)
+
+    campaign.task_keys = slow_keys
+    engine.cut[prompt] = 1
+
+    async def cut_while_listing():
+        await listing.wait()
+        engine.cut_gate.set()
+
+    cutting = asyncio.ensure_future(cut_while_listing())
+    runs = RUNS.get("simulate", 0)
+    async with bridge:
+        report, outputs = await run_agents(runner, [Agent("a", "go")], campaign=campaign)
+        await runner.aclose()
+    await session.close()
+    await cutting
+    assert report.outcomes == {"done": 1} and runner.stats()["restarts"] == 1
+    assert answer(outputs["a"][1]) == [{"error": False, "text": '{"y": 10.0}'}]
+    assert RUNS.get("simulate", 0) == runs  # the kept outcome answered it
+    assert stats(bridge, "task_calls", "matched", "recalled") == {"task_calls": 2, "matched": 0, "recalled": 1}
+
+
+# --- what a call runs as, and where -----------------------------------------------------
+
+
+async def test_a_task_placed_wrong_and_an_error_utf8_cannot_carry_reach_the_model(engine, session, tasks):
+    def place(info):
+        if info.tool == "simulate":
+            raise RuntimeError("no node for it")
+        return None
+
+    runner, bridge = bridged(session, ToolRuntime(tasks, place=place), [task_tool(simulate), task_tool(unreadable)])
+    prompt = tools_prompt(("simulate", {"x": 1.0}), ("unreadable", {"path": "/data/"}))
+    async with bridge:
+        report, outputs = await run_agents(runner, [Agent("a", prompt)])
+        await runner.aclose()
+    assert report.outcomes == {"done": 1}
+    placed, unread = answer(outputs["a"][1])
+    assert placed["error"] and placed["text"].startswith("simulate failed: it is set up wrong:")
+    assert "no node for it" in placed["text"]
+    # The lone surrogate is escaped, as LoopRunner sends it.
+    assert unread == {"error": True, "text": "unreadable failed: FileNotFoundError: no file /data/\\udcff"}
+    assert stats(bridge, "setup_errors", "errors") == {"setup_errors": 1, "errors": 2}
+
+
+async def test_a_sync_inline_tool_runs_on_the_bridges_threads_and_an_async_one_on_the_loop(engine, session):
+    async def where_async() -> str:
+        """The thread the tool runs on."""
+        return threading.current_thread().name
+
+    runner, bridge = bridged(session, None, [where, where_async])
+    async with bridge:
+        report, outputs = await run_agents(runner, [Agent("a", tools_prompt(("where", {}), ("where_async", {})))])
+        await runner.aclose()
+    assert report.outcomes == {"done": 1}
+    on_thread, on_loop = answer(outputs["a"][1])
+    assert on_thread["text"].startswith("flowgentic-bridge")
+    assert on_loop["text"] == threading.current_thread().name
+
+
+async def test_a_calls_spans_are_children_of_its_turns(engine, session, tasks, span_exporter):
+    runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(simulate), note])
+    async with bridge:
+        await run_agents(runner, [Agent("a", tools_prompt(("simulate", {"x": 1.0}), ("note", {"text": "x"})))])
+        await runner.aclose()
+    spans = span_exporter.get_finished_spans()
+    (turn,) = [s for s in spans if s.name == "flowgentic.turn"]
+    tools = {s.name: s for s in spans if s.name.startswith("execute_tool ")}
+    assert set(tools) == {"execute_tool simulate", "execute_tool note"}
+    for span in tools.values():
+        assert span.parent is not None and span.parent.span_id == turn.context.span_id
+
+
+async def test_a_legacy_mcp_client_calls_as_its_urls_agent(engine, session):
+    """An engine whose MCP client uses the initialize handshake, as the MCP
+    SDK 1.x does, reaches its agent's tools as well."""
+    runner, bridge = bridged(session, None, [whoami])
+    held = engine.hold("wait")
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("x/y", "wait"))
+        await until(lambda: runner.turn_in_flight("x/y") is not None)
+        called = await mcp_calls(bridge.url("x/y"), bridge.token, [["whoami", {}]], mode="legacy")
+        held.set()
+        await future
+        await host.stop()
+        await runner.aclose()
+    assert called == [{"error": False, "text": "I am x/y"}]
+
+
 # --- serving and stopping ---------------------------------------------------------------
 
 
-async def test_stop_answers_the_calls_in_flight_with_an_error(engine, session, tasks, gate):
-    runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(slow)], bridge_kwargs={"stop_timeout": 2.0})
+async def test_stop_answers_the_calls_in_flight_with_an_error_and_their_tasks_run_on(engine, session, tasks, gate):
+    runtime = ToolRuntime(tasks)
+    records = []
+    runtime.add_listener(records.append)
+    runner, bridge = bridged(session, runtime, [task_tool(slow)], bridge_kwargs={"stop_timeout": 2.0})
     runs = RUNS.get("slow", 0)
     host = AgentHost(runner, stagger=FAST)
     await host.start()
@@ -471,7 +812,47 @@ async def test_stop_answers_the_calls_in_flight_with_an_error(engine, session, t
     assert result.status == "done"
     assert answer(output) == [{"error": True, "text": "Error: the call was cancelled: the tool bridge stopped."}]
     assert bridge.stats()["active"] == 0
+    gate.set()
+    await until(lambda: [r.outcome for r in records] == ["ok"])  # it ran on
     await bridge.stop()  # again: nothing more to do
+    with pytest.raises(RuntimeError, match="serves once"):
+        await bridge.start()
+
+
+async def refused(port: int) -> bool:
+    try:
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+    except OSError:
+        return True
+    writer.close()
+    return False
+
+
+async def test_a_stop_whose_caller_is_cancelled_still_stops_the_server(engine, session):
+    runner, bridge = bridged(session, None, [note])
+    await bridge.start()
+    port = bridge.port
+    assert port is not None and not await refused(port)
+    stopping = asyncio.ensure_future(bridge.stop())
+    await asyncio.sleep(0)
+    stopping.cancel()
+    await asyncio.gather(stopping, return_exceptions=True)
+    await until(lambda: bridge._serving is not None and bridge._serving.done())
+    assert await refused(port)
+
+
+async def test_a_start_cancelled_leaves_nothing_serving(engine, session):
+    runner, bridge = bridged(session, None, [note])
+    starting = asyncio.ensure_future(bridge.start())
+    await asyncio.sleep(0)  # bound, and waiting for the server to start
+    port = bridge.port
+    assert port is not None
+    starting.cancel()
+    await asyncio.gather(starting, return_exceptions=True)
+    assert starting.cancelled() and bridge.port is None
+    await until(lambda: bridge._serving is not None and bridge._serving.done())
+    assert await refused(port)
+    await bridge.stop()  # nothing to do
     with pytest.raises(RuntimeError, match="serves once"):
         await bridge.start()
 
@@ -527,3 +908,21 @@ async def test_a_bridge_set_up_wrong_fails_when_it_is_made(session, tasks):
     bridge = ToolBridge(None, [note], runner=runner)
     with pytest.raises(ValueError, match="non-empty"):
         bridge.url("")
+    for dots in (".", ".."):
+        with pytest.raises(ValueError, match="path segment"):
+            bridge.url(dots)
+
+
+async def test_a_bridge_on_every_ipv6_address_takes_ipv4_too(engine, session):
+    if not socket.has_dualstack_ipv6():
+        pytest.skip("no dual-stack IPv6 here")
+    runner, bridge = bridged(session, None, [note], bridge_kwargs={"host": "::"})
+    try:
+        await bridge.start()
+    except OSError as exc:
+        pytest.skip(f"cannot listen on IPv6 here: {exc}")
+    try:
+        assert bridge.advertise == socket.gethostname()
+        assert bridge.port is not None and not await refused(bridge.port)
+    finally:
+        await bridge.stop()

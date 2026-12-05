@@ -207,7 +207,7 @@ bridge = ToolBridge(
     runtime,
     [task_tool(simulate), note],  # a task tool and an inline tool
     runner=runner,
-    host="0.0.0.0",  # an address the engine's workers reach
+    host="10.0.0.12",  # this machine's address on the workers' network
 )
 async with bridge:
     report = await AgentHost(runner, max_live_agents=1000).run(agents)
@@ -227,36 +227,45 @@ async with bridge:
   for are the agent's, and its spans are children of the turn's
   `flowgentic.turn` span. A call for an agent with no turn in flight is
   refused.
-- **Keys.** A call is keyed by its agent, its turn's key, and n, which
-  numbers the turn's calls in the process, as `<epoch>.<n>` in a campaign,
-  so that no two processes share a key (`ToolRuntime.key`). A turn sent again after its agent's session ended
-  makes its calls again: a task call with the tool and the arguments of an
-  earlier send's call takes that call's task, running or ended, rather than
-  run another. In a campaign's later process, it takes the outcome a task of
-  the same tool and arguments had in an earlier process, as `LoopRunner`'s
-  model calls made again do (`ToolRuntime.recall_turn`). Each earlier task
-  answers one call of a send at most.
+- **Keys.** A call is keyed by its agent, its turn's key and an id,
+  `<epoch>.<n>` in a campaign (the runtime's, or the host's), else
+  `<process>.<n>` with a token of this process, so that no two processes
+  share a key (`ToolRuntime.key`); n numbers the turn's calls in the
+  process, across its sends and its agent's runs. A turn sent again, after
+  its agent's session ended or in a later run, makes its calls again: a
+  task or MCP call with the tool and the arguments of an earlier send's call
+  takes that call's id, and so its task, running or ended, or the tool
+  service's answer, rather than run again. In a campaign's later process, a
+  task call takes the outcome a task of the same tool and arguments had in
+  an earlier process, as `LoopRunner`'s model calls made again do
+  (`ToolRuntime.recall_turn`). Each earlier call answers one call of a send
+  at most.
 - **Errors go to the model.** A tool that raises, arguments its schema
   refuses, a tool that does not exist, a failed task or MCP call: each
   returns an MCP result with `isError`, and the turn goes on. A runtime set
   up wrong cannot fail an agent whose turn runs in an engine: its calls
   return an error too, logged, and counted in `stats()`'s `setup_errors`.
 - **A task tool holds its call** until its task ends, since an engine cannot
-  suspend a turn: give the engine's MCP client a timeout
-  (`MCPServer.timeout`) longer than the task takes. Agent tools are refused,
-  and an inline tool that raises `Interrupt` returns an error: a turn in an
-  engine can wait for neither.
+  suspend a turn, and the turn's clock runs meanwhile: give the agent's
+  `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks.
+  A call whose send ends first, as when the turn times out or the agent
+  stops, is cancelled: its task runs on if it was admitted, and a send of
+  the turn again takes it. Agent tools are refused, and an inline tool that
+  raises `Interrupt` returns an error: a turn in an engine can wait for
+  neither.
 - **Security.** Every request needs the bridge's bearer token, made fresh
-  for each bridge (`bridge.token`); others get HTTP 401. Listen on an
-  address only the engine's workers reach.
+  for each bridge (`bridge.token`); others get HTTP 401. The bridge serves
+  plain HTTP, so the token crosses the network in the clear: listen on an
+  address only the engine's workers reach, on a network you trust.
 - **Stop.** `await bridge.stop()`, or the end of `async with`, answers the
   calls in flight with an error, within `stop_timeout` (5 s), and stops
   serving. Their tasks run on.
 
 `bridge.stats()` counts the calls: those that returned a result and those
-that returned an error, those refused, by kind, the task calls that took an
-earlier send's task or a campaign's kept outcome, the setup errors, and the
-requests without the token.
+that returned an error, those refused, by kind, the task and MCP calls that
+took an earlier send's call or a campaign's kept outcome, the setup
+errors, the requests without the token, and the calls whose request went
+before they returned, as when an engine's worker dies.
 
 ## Not yet
 

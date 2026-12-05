@@ -13,6 +13,7 @@ import contextvars
 import functools
 import hmac
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -63,6 +64,9 @@ _AGENT = "flowgentic.agent_id"
 _WILDCARDS = frozenset({"", "0.0.0.0", "::", "[::]"})
 # The SDK's modules that a missing install names.
 _STACK = ("mcp", "mcp_types", "uvicorn", "starlette", "anyio")
+# What a call's id starts with out of a campaign: this process's own, so that
+# no two processes share a key, in a tool service that outlives them.
+_PROCESS = secrets.token_hex(4)
 
 
 # --- what the runner keeps of a turn's calls ----------------------------------------
@@ -70,8 +74,9 @@ _STACK = ("mcp", "mcp_types", "uvicorn", "starlette", "anyio")
 
 @dataclass(frozen=True, slots=True)
 class _Made:
-	"""A task tool's call of a turn in this process: its call id, its tool and
-	its arguments as JSON (``None``: they have none, and match nothing)."""
+	"""A task or MCP tool's call of a turn in this process, once it reached the
+	runtime: its call id, its tool and its arguments as JSON (``None``: they
+	have none, and match nothing)."""
 
 	call_id: str
 	tool: str
@@ -80,19 +85,22 @@ class _Made:
 
 @dataclass(slots=True, eq=False)
 class _TurnCalls:
-	"""The tool calls of one turn of an agent, in this process, across the
-	turn's sends: the runner keeps them until its run of the agent ends.
+	"""The tool calls of one turn of an agent in this process, across its
+	sends and the agent's runs (``turn_calls``): kept until the turn is saved,
+	or a run of the agent ends that no run goes on from, as the runner keeps
+	the count of the turn's sends.
 
-	``count`` numbers the turn's calls. ``made``: its task tools' calls.
-	``send``: the uid of the send that ``free`` serves: the task calls of the
-	earlier sends that no call of this send has taken. ``kept``: the tasks of
-	the turn that the campaign keeps from earlier processes, that no call in
-	this process has taken, read once (``listing``)."""
+	``count`` numbers the turn's calls. ``made``: its task and MCP tools'
+	calls. ``send``: the send (``_InFlight.n``) that ``free`` serves: the
+	calls of the earlier sends that no call of this send has taken.
+	``kept``: the tasks of the turn that the campaign keeps from earlier
+	processes, that no call in this process has taken, read once
+	(``listing``)."""
 
 	key: str
 	count: int = 0
 	made: list[_Made] = field(default_factory=list)
-	send: str | None = None
+	send: int | None = None
 	free: list[_Made] = field(default_factory=list)
 	kept: list[tuple[TaskOutcome, str | None]] | None = None
 	listing: asyncio.Future | None = None
@@ -101,12 +109,47 @@ class _TurnCalls:
 @dataclass(frozen=True, slots=True)
 class _InFlight:
 	"""An agent's send in flight: its turn's key, its uid, the agent's
-	context, and its turn's calls."""
+	context, its turn's calls, the bridge's calls of the send that have not
+	returned (``active``), which its end cancels (``end_send``), and its
+	number in this process (``n``): a send's uid may repeat, in a new
+	``Session``."""
 
 	key: str
 	uid: str
 	context: contextvars.Context
 	calls: _TurnCalls
+	active: set[asyncio.Task] = field(default_factory=set)
+	n: int = field(default_factory=lambda: next(_SEND_NUMBERS))
+
+
+_SEND_NUMBERS = itertools.count()
+
+
+# Each turn's calls in this process, by agent and turn key.
+_TURNS: dict[tuple[str, str], _TurnCalls] = {}
+
+
+def turn_calls(agent_id: str, key: str) -> _TurnCalls:
+	"""The calls of the agent's turn ``key`` in this process: a turn sent
+	again, in this run or a later one, numbers its calls on, and its calls
+	take the earlier sends' tasks."""
+	calls = _TURNS.get((agent_id, key))
+	if calls is None:
+		calls = _TURNS[agent_id, key] = _TurnCalls(key)
+	return calls
+
+
+def drop_turn_calls(agent_id: str, key: str) -> None:
+	"""Forget the calls of a turn no run sends again."""
+	_TURNS.pop((agent_id, key), None)
+
+
+def end_send(flight: _InFlight) -> None:
+	"""The send has ended: its calls that have not returned are cancelled,
+	since no turn reads them, so that their tasks not yet admitted are
+	withdrawn, as an agent's are when it stops."""
+	for call in list(flight.active):
+		call.cancel()
 
 
 # --- the bridge ---------------------------------------------------------------------
@@ -143,13 +186,17 @@ class ToolBridge:
 	- **MCP tools** go through the runtime's tool service; **inline tools** run
 		in this process, an ``async`` one on the event loop, any other on the
 		bridge's threads, in a copy of the agent's context.
-	- **Keys.** A call's key is ``<turn key>/<n>``, by the agent: n numbers the
-		turn's calls in this process, as ``<epoch>.<count>`` with a campaign, so
-		that no two processes share one. A turn sent again, after its agent's
-		session ended, makes its calls again: a task call with the tool and the
-		arguments of an earlier send's call takes that call's task, running or
-		ended, rather than run another. In a campaign's later process, it takes
-		the outcome of a task the same turn ran in an earlier one
+	- **Keys.** A call's key is ``<turn key>/<id>``, by the agent. Its id is
+		``<epoch>.<n>`` in a campaign (the runtime's, or the host's), else
+		``<process>.<n>`` with a token of this process, so that no two
+		processes share a key; n numbers the turn's calls in this process,
+		across its sends and its agent's runs. A turn sent again, after its
+		agent's session ended or in a later run, makes its calls again: a task
+		or MCP call with the tool and the arguments of an earlier send's call
+		takes that call's id, and so its task, running or ended, or the tool
+		service's answer, rather than run again. In a campaign's later
+		process, a task call takes the outcome of a task of the same tool and
+		arguments that the turn ran in an earlier one
 		(``ToolRuntime.recall_turn``), as ``LoopRunner``'s model calls made
 		again do. Each earlier call goes to one call of a send at most.
 	- **Errors go to the model**: a tool that raises, arguments its schema
@@ -158,11 +205,15 @@ class ToolBridge:
 		become tool results. A runtime set up wrong cannot fail an agent whose
 		turn runs in an engine: its call returns an error too, logged, and
 		counted in ``stats()``'s ``setup_errors``.
+	- **The call's end.** A call whose send ends before it returns, as when
+		the agent's session ends or the agent stops, is cancelled: its task
+		runs on if its order admitted it, else it is withdrawn.
 	- **Security.** Every request needs the bridge's bearer token, made fresh
-		for each bridge (``token``); others get HTTP 401. Listen (``host``) on
-		an address the engine's workers reach, and name it in the URLs
-		(``advertise``): by default the host, or the machine's name for a host
-		that listens on every address.
+		for each bridge (``token``); others get HTTP 401. The bridge serves
+		plain HTTP, so the token crosses the network in the clear: listen
+		(``host``) on an address only the engine's workers reach, and name it
+		in the URLs (``advertise``): by default the host, or the machine's name
+		for a host that listens on every address.
 
 	``port`` 0 takes a free port, known once the bridge serves. ``name`` is
 	the MCP server's name. ``stop_timeout``: the seconds ``stop`` gives the
@@ -267,6 +318,7 @@ class ToolBridge:
 		self.matched = 0
 		self.recalled = 0
 		self.setup_errors = 0
+		self.dropped = 0
 
 	# --- where agents reach it ------------------------------------------------------
 
@@ -282,9 +334,15 @@ class ToolBridge:
 
 	def url(self, agent_id: str) -> str:
 		"""The agent's URL: ``http://<advertise>:<port>/agents/<agent id>/mcp``,
-		with the id URL-quoted. Known once the bridge serves."""
+		with the id URL-quoted. Known once the bridge serves. An id ``.`` or
+		``..`` is refused: clients resolve it as a path segment."""
 		if not isinstance(agent_id, str) or not agent_id:
 			raise ValueError(f"an agent id is a non-empty string, not {agent_id!r}")
+		if agent_id in (".", ".."):
+			raise ValueError(
+				f"agent id {agent_id!r} cannot be in a URL's path: HTTP clients "
+				"resolve it as a path segment"
+			)
 		if self._port is None:
 			raise RuntimeError(
 				"the tool bridge does not serve yet: its URLs are known once it "
@@ -299,7 +357,7 @@ class ToolBridge:
 		"""The agent's MCP server, for its ``AgentSpec.mcp_servers``: RHAPSODY's
 		``MCPServer`` with the agent's URL and the bridge's token. ``alias``
 		scopes the tools' names in the engine; ``fields`` are ``MCPServer``'s
-		others, such as ``timeout``."""
+		others, such as ``max_retries``."""
 		return _rhapsody.mcp_server(
 			url=self.url(agent_id), alias=alias, token=self._token, **fields
 		)
@@ -315,11 +373,11 @@ class ToolBridge:
 
 	async def start(self) -> None:
 		"""Listen, and serve MCP over streamable HTTP until ``stop``. Raises
-		``OSError`` if the address cannot be bound."""
+		``OSError`` if the address cannot be bound. A start cancelled, or
+		that fails, leaves nothing serving."""
 		if self._serving is not None or self._stopping:
 			raise RuntimeError("a tool bridge serves once: make a new one")
 		Server, Manager, Http = _server_stack()  # noqa: N806  # classes
-		sock = _bind(self.host, self._asked_port)
 		server = Server(
 			self.name, on_list_tools=self._list_tools, on_call_tool=self._call_tool
 		)
@@ -327,19 +385,25 @@ class ToolBridge:
 		# short-lived, leave none open. Responses stream as SSE, whose pings
 		# keep a long task's call open.
 		manager = Manager(app=server, stateless=True)
-		self._http = Http(self._asgi(manager), self.stop_timeout)
+		http = Http(self._asgi(manager), self.stop_timeout)
+		sock = _bind(self.host, self._asked_port)  # last: nothing left to fail
+		self._http = http
 		self._port = sock.getsockname()[1]
-		self._serving = asyncio.ensure_future(self._serve(manager, sock))
-		ready = asyncio.ensure_future(self._http.ready.wait())
+		serving = self._serving = asyncio.ensure_future(self._serve(manager, sock))
+		ready = asyncio.ensure_future(http.ready.wait())
 		try:
-			await asyncio.wait(
-				{ready, self._serving}, return_when=asyncio.FIRST_COMPLETED
-			)
+			await asyncio.wait({ready, serving}, return_when=asyncio.FIRST_COMPLETED)
+		except BaseException:  # cancelled: serve nothing
+			self._stopping = True
+			self._port = None
+			http.should_exit = True
+			serving.cancel()  # its socket closes as it ends
+			raise
 		finally:
 			ready.cancel()
-		if self._serving.done():
+		if serving.done():
 			self._port = None
-			self._serving.result()  # its error
+			serving.result()  # its error
 			raise RuntimeError("the tool bridge's server ended as it started")
 
 	async def _serve(self, manager: Any, sock: socket.socket) -> None:  # noqa: ANN401  # the SDK's
@@ -360,15 +424,15 @@ class ToolBridge:
 		if serving is None:
 			return
 		try:
-			if first:
-				calls = list(self._active)
-				for call in calls:
-					call.cancel()  # each returns an error: no request is left to cut
-				if calls:
-					await asyncio.wait(calls, timeout=self.stop_timeout)
-		finally:
-			self._http.should_exit = True  # cancelled too: the server stops
-		try:
+			try:
+				if first:
+					calls = list(self._active)
+					for call in calls:
+						call.cancel()  # each returns an error: its request stays
+					if calls:
+						await asyncio.wait(calls, timeout=self.stop_timeout)
+			finally:
+				self._http.should_exit = True  # cancelled too: the server stops
 			await asyncio.wait({serving})
 		finally:
 			executor, self._executor = self._executor, None
@@ -432,16 +496,21 @@ class ToolBridge:
 		)
 		self._active.add(call)
 		call.add_done_callback(self._active.discard)
+		flight.active.add(call)
+		call.add_done_callback(flight.active.discard)
 		try:
 			await asyncio.wait({call})
 		except asyncio.CancelledError:
+			self.dropped += 1
 			call.cancel()  # the request went: its client left, or the server stops
 			raise
 		if call.cancelled():
-			text, error = (
-				"Error: the call was cancelled: the tool bridge stopped.",
-				True,
+			text = (
+				"Error: the call was cancelled: the tool bridge stopped."
+				if self._stopping
+				else "Error: the call was cancelled: its turn is over."
 			)
+			error = True
 		else:
 			try:
 				text, error = call.result()
@@ -466,8 +535,7 @@ class ToolBridge:
 		calls = flight.calls
 		n = calls.count
 		calls.count += 1
-		epoch = self._epoch()
-		call_id = str(n) if epoch is None else f"{epoch}.{n}"
+		call_id = f"{self._prefix()}.{n}"
 		tool = self._tools.get(name)
 		if tool is None:
 			return NOT_A_TOOL.format(name=name, names=", ".join(self._tools)), True
@@ -484,11 +552,31 @@ class ToolBridge:
 		self.inline_calls += 1
 		return await self._run_inline(f"{flight.key}/{call_id}", tool, args)
 
-	def _epoch(self) -> int | None:
-		"""The campaign's epoch of this process, which a call's id holds: None
-		without a campaign, whose keys outlive no process."""
-		campaign = getattr(self.runtime, "campaign", None)
-		return None if campaign is None else campaign.epoch
+	def _prefix(self) -> str:
+		"""What this process's call ids start with: its epoch of the campaign,
+		the runtime's or else the host's, read in the agent's context; out of a
+		campaign, this process's token. The turn's key is the same in every
+		process that sends it again: the prefix keeps their calls apart, in
+		the campaign and in a tool service that outlives them."""
+		campaign = getattr(self.runtime, "campaign", None) or _agents.campaign()
+		epoch = getattr(campaign, "epoch", 0)
+		return str(epoch) if isinstance(epoch, int) and epoch > 0 else _PROCESS
+
+	def _take(self, flight: _InFlight, name: str, args_json: str | None) -> str | None:
+		"""The id of an earlier send's call of the turn with this tool and these
+		arguments, which no call of this send has taken; else None."""
+		calls = flight.calls
+		if calls.send != flight.n:  # this send's first call to take one
+			calls.send = flight.n
+			calls.free = list(calls.made)
+		if args_json is None:
+			return None
+		for i, made in enumerate(calls.free):
+			if made.tool == name and made.args == args_json:
+				del calls.free[i]
+				self.matched += 1
+				return made.call_id
+		return None
 
 	async def _task(
 		self,
@@ -499,13 +587,22 @@ class ToolBridge:
 		args: dict,
 	) -> tuple[str, bool]:
 		runtime = cast("ToolRuntime", self.runtime)  # a task tool's: checked when made
-		call_id = await self._match(agent_id, flight, call_id, tool, args)
+		args_json = _canonical(args)
+		taken = self._take(flight, tool.name, args_json)
+		if taken is not None:
+			call_id = taken
+		else:
+			await self._recall(agent_id, flight, call_id, tool, args, args_json)
 		try:
 			job = runtime.submit(tool, agent_id, call_id, args, scope=flight.key)
 		except ToolSetupError as exc:
 			return self._setup_error(tool.name, exc)
 		except Exception as exc:  # a prepare that raises: the model reads it
 			return ERROR.format(error=repr(exc)), True
+		if taken is None:
+			# Once submitted, with no await since its recall: a call cut before
+			# leaves nothing for a later send to take.
+			flight.calls.made.append(_Made(call_id, tool.name, args_json))
 		if not job.done():
 			with _agents.activity(AgentState.TOOL_WAIT):
 				# A task not admitted yet is withdrawn if the call goes.
@@ -525,46 +622,36 @@ class ToolBridge:
 			return ERROR.format(error=repr(exc)), True
 		return _text(value), False
 
-	async def _match(
+	async def _recall(
 		self,
 		agent_id: str,
 		flight: _InFlight,
 		call_id: str,
 		tool: TaskTool,
 		args: dict,
-	) -> str:
-		"""The call id a task call runs under: an earlier send's call with the
-		same tool and arguments, which this send has not taken, so that its
-		task, running or ended, answers this call too; else ``call_id``, after
-		the runtime has read back, in a campaign's later process, the outcome
+		args_json: str | None,
+	) -> None:
+		"""In a campaign's later process, read back for this call the outcome
 		of a task of the same tool and arguments that the turn ran in an
-		earlier one."""
-		calls = flight.calls
-		args_json = _canonical(args)
-		if calls.send != flight.uid:  # this send's first task call
-			calls.send = flight.uid
-			calls.free = list(calls.made)
-		if args_json is not None:
-			for i, made in enumerate(calls.free):
-				if made.tool == tool.name and made.args == args_json:
-					del calls.free[i]
-					self.matched += 1
-					return made.call_id
-		calls.made.append(_Made(call_id, tool.name, args_json))
-		campaign = getattr(self.runtime, "campaign", None)
+		earlier one, which no call in this process has taken, so that
+		``submit`` returns it and runs nothing."""
+		runtime = cast("ToolRuntime", self.runtime)
+		campaign = runtime.campaign
 		if args_json is None or campaign is None or campaign.epoch <= 1:
-			return call_id
-		kept = await self._kept(calls, agent_id, flight.key, campaign)
+			return
+		kept = await self._kept(flight.calls, agent_id, flight.key, campaign)
 		for i, (outcome, kept_json) in enumerate(kept):
 			if outcome.tool == tool.name and kept_json == args_json:
 				del kept[i]
-				runtime = cast("ToolRuntime", self.runtime)
-				if await runtime.recall_turn(
-					agent_id, flight.key, [(tool, call_id, args)], [outcome.key]
-				):
-					self.recalled += 1
-				break
-		return call_id
+				try:
+					recalled = await runtime.recall_turn(
+						agent_id, flight.key, [(tool, call_id, args)], [outcome.key]
+					)
+				except BaseException:
+					kept.insert(i, (outcome, kept_json))  # read back nothing
+					raise
+				self.recalled += recalled
+				return
 
 	async def _kept(
 		self, calls: _TurnCalls, agent_id: str, scope: str, campaign: Campaign
@@ -590,6 +677,14 @@ class ToolBridge:
 		args: dict,
 	) -> tuple[str, bool]:
 		runtime = cast("ToolRuntime", self.runtime)  # an MCP tool's: checked when made
+		args_json = _canonical(args)
+		taken = self._take(flight, tool.name, args_json)
+		if taken is not None:
+			# The service answers a repeated key from the earlier call, running
+			# or ended, rather than call the tool again.
+			call_id = taken
+		else:
+			flight.calls.made.append(_Made(call_id, tool.name, args_json))
 		with _agents.activity(AgentState.TOOL_CALL):
 			try:
 				value = await runtime.call_service(
@@ -677,10 +772,12 @@ class ToolBridge:
 		"""The calls served: in all, ``ok`` and ``errors`` (``isError``
 		results); ``refused``, for an agent with no turn in flight or while
 		stopping; by kind (``task_calls``, ``service_calls``,
-		``inline_calls``); task calls ``matched`` to an earlier send's task in
-		this process, and outcomes ``recalled`` from a campaign;
+		``inline_calls``); task and MCP calls ``matched`` to an earlier send's
+		call in this process, and outcomes ``recalled`` from a campaign;
 		``setup_errors``; requests refused without the token
-		(``unauthorized``); and the calls ``active`` now."""
+		(``unauthorized``); calls whose request went before they returned
+		(``dropped``), as when the engine's worker died; and the calls
+		``active`` now."""
 		return {
 			"calls": self.calls,
 			"ok": self.ok,
@@ -693,6 +790,7 @@ class ToolBridge:
 			"recalled": self.recalled,
 			"setup_errors": self.setup_errors,
 			"unauthorized": self.unauthorized,
+			"dropped": self.dropped,
 			"active": len(self._active),
 		}
 
@@ -745,17 +843,16 @@ async def _kept_of(
 
 def _text(value: object) -> str:
 	"""A tool's value as the model reads it, as ``LoopRunner`` gives it."""
-	text = (
-		value
-		if isinstance(value, str)
-		else json.dumps(value, default=str, ensure_ascii=False)
-	)
-	return _sendable(text)
+	if isinstance(value, str):
+		return value
+	return json.dumps(value, default=str, ensure_ascii=False)
 
 
 def _result(text: str, error: bool) -> Any:  # noqa: ANN401  # the SDK's CallToolResult
 	from mcp_types import CallToolResult, TextContent
 
+	# As UTF-8 can carry it: an error's text may hold a lone surrogate too.
+	text = _sendable(text)
 	return CallToolResult(content=[TextContent(type="text", text=text)], is_error=error)
 
 
@@ -792,8 +889,14 @@ async def _respond(
 def _bind(host: str, port: int) -> socket.socket:
 	"""A listening socket on ``host`` and ``port``; ``OSError`` if it cannot."""
 	address = host.strip("[]")
-	family = socket.AF_INET6 if ":" in address else socket.AF_INET
-	return socket.create_server((address, port), family=family)
+	if ":" not in address:
+		return socket.create_server((address, port))
+	# Every address, IPv4's too, where the system can: the URLs name the
+	# machine, which may resolve to either.
+	both = address == "::" and socket.has_dualstack_ipv6()
+	return socket.create_server(
+		(address, port), family=socket.AF_INET6, dualstack_ipv6=both
+	)
 
 
 @functools.cache

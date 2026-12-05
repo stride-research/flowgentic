@@ -214,7 +214,17 @@ class ToolEngine(Engine):
       calls, wait for ``cut_gate`` (set by the test once the calls reached
       their tasks), then drop the calls and end the agent's session: the turn
       fails with ``session_ended``, as an engine whose worker died.
-    - ``hold(prompt)`` holds a tools turn once its calls have returned.
+    - ``cut_open[prompt] = k`` does the same, but leaves the calls open, as
+      an engine whose stop leaves its requests open: ``left_open`` keeps
+      them, to await.
+    - ``one_by_one[prompt] = k``: that prompt's turns make their calls one
+      at a time, in order for its first k sends in this engine, then in the
+      reverse order.
+    - ``hold(prompt)`` holds a tools turn once its calls have returned, and
+      adds its ``(agent_id, prompt)`` to ``gated``: a test that stops a held
+      turn waits for it there, since a stop that reaches the turn while the
+      MCP client reads its answers may be taken by the client's task group
+      for its own, and the turn then goes on.
     - ``answers``: each tools turn's results, in order.
     - ``servers``: each agent's MCP servers, from its last spec.
     """
@@ -224,7 +234,12 @@ class ToolEngine(Engine):
         self.servers: dict[str, list] = {}
         self.cut: dict[str, int] = {}
         self.cut_gate = asyncio.Event()
+        self.cut_open: dict[str, int] = {}
+        self.left_open: list[asyncio.Future] = []
+        self.one_by_one: dict[str, int] = {}
+        self.tools_sends: dict[str, int] = {}
         self.answers: list[list[dict]] = []
+        self.gated: set[tuple[str, str]] = set()
 
     async def start_agents(self, specs):
         specs = self._check_specs(specs)
@@ -245,17 +260,37 @@ class ToolEngine(Engine):
         calls = json.loads(prompt[len(TOOLS) :])
         agent_id = agent.spec.agent_id
         self.started.add((agent_id, prompt))
+        sends = self.tools_sends[prompt] = self.tools_sends.get(prompt, 0) + 1
         try:
-            if self.cut.get(prompt, 0) > 0:
-                self.cut[prompt] -= 1
+            if self.cut.get(prompt, 0) > 0 or self.cut_open.get(prompt, 0) > 0:
+                left_open = self.cut_open.get(prompt, 0) > 0
+                cuts = self.cut_open if left_open else self.cut
+                cuts[prompt] -= 1
                 made = asyncio.ensure_future(self.call_tools(agent_id, calls))
                 await self.cut_gate.wait()
-                made.cancel()
-                await asyncio.gather(made, return_exceptions=True)
+                if left_open:
+                    self.left_open.append(made)
+                else:
+                    made.cancel()
+                    await asyncio.gather(made, return_exceptions=True)
                 self._end_session(agent, task)
                 return
-            results = await self.call_tools(agent_id, calls)
+            if prompt in self.one_by_one:
+                order = list(range(len(calls)))
+                if sends > self.one_by_one[prompt]:
+                    order.reverse()
+                server = self.servers[agent_id][0]
+                got = {}
+                for i in order:
+                    (got[i],) = await mcp_calls(server.url, server.token, [calls[i]])
+                results = [got[i] for i in range(len(calls))]
+            else:
+                results = await self.call_tools(agent_id, calls)
             if prompt in self.gates:  # held once its calls have returned
+                self.gated.add((agent_id, prompt))
+                task_now = asyncio.current_task()
+                if task_now is not None and task_now.cancelling():
+                    raise asyncio.CancelledError  # a stop the MCP client swallowed
                 await self.gates[prompt].wait()
         except asyncio.CancelledError:
             self._fail(task, "agent stopped")
@@ -296,14 +331,17 @@ def _http(token: str | None) -> httpx2.AsyncClient:
     return httpx2.AsyncClient(headers=headers, follow_redirects=True, timeout=httpx2.Timeout(30.0, read=300.0))
 
 
-async def mcp_calls(url: str, token: str | None, calls) -> list[dict]:
+async def mcp_calls(url: str, token: str | None, calls, *, mode: str | None = None) -> list[dict]:
     """Call each ``[tool, arguments]`` at once, at ``url`` over streamable
-    HTTP, with ``token``: one ``{"error": bool, "text": str}`` per call."""
+    HTTP, with ``token``: one ``{"error": bool, "text": str}`` per call.
+    ``mode="legacy"`` makes the client use the initialize handshake, as an
+    engine's MCP SDK 1.x client does."""
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
 
+    options: dict = {} if mode is None else {"mode": mode}
     async with _http(token) as http:
-        async with Client(streamable_http_client(url, http_client=http)) as client:
+        async with Client(streamable_http_client(url, http_client=http), **options) as client:
             results = await asyncio.gather(*(client.call_tool(name, args) for name, args in calls))
     return [{"error": bool(r.is_error), "text": getattr(r.content[0], "text", None)} for r in results]
 
