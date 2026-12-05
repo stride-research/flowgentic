@@ -17,6 +17,8 @@ import ipaddress
 import itertools
 import json
 import logging
+import math
+import numbers
 import os
 import secrets
 import socket
@@ -207,6 +209,16 @@ class ToolBridge:
 	- **The call's end.** A call whose send ends before it returns, as when
 		the agent's session ends or the agent stops, is cancelled: its task
 		runs on if its order admitted it, else it is withdrawn.
+	- **The engine's timeout.** ``server()`` gives each agent's
+		``MCPServer`` a ``timeout`` of ``server_timeout`` seconds, 600 by
+		default, as ``AgentSpec.turn_timeout``'s default: a timeout as long as
+		the turn's cuts no call before the turn's own would. RHAPSODY documents
+		the field as one connection attempt's, but an engine may apply it to
+		every request, tool calls included, as Dragon's does: one shorter than
+		a task cuts the task's call short. Give each agent its spec's
+		``turn_timeout`` (``server(agent_id, timeout=...)``), or, for a turn
+		with no limit, a bound longer than any of its tasks. The bridge itself
+		ends no call at this timeout.
 	- **Security.** Every request needs the bridge's bearer token, made fresh
 		for each bridge (``token``); others get HTTP 401. The bridge serves
 		plain HTTP, so the token crosses the network in the clear: listen
@@ -215,8 +227,10 @@ class ToolBridge:
 		for a host that listens on every address.
 
 	``port`` 0 takes a free port, known once the bridge serves. ``name`` is
-	the MCP server's name. ``stop_timeout``: the seconds ``stop`` gives the
-	calls in flight, and then the server's connections, to end.
+	the MCP server's name. ``server_timeout``: the seconds ``server()`` gives
+	an agent's ``MCPServer.timeout``, unless its call says otherwise.
+	``stop_timeout``: the seconds ``stop`` gives the calls in flight, and then
+	the server's connections, to end.
 	"""
 
 	def __init__(
@@ -229,6 +243,7 @@ class ToolBridge:
 		port: int = 0,
 		advertise: str | None = None,
 		name: str = "flowgentic-tools",
+		server_timeout: float = 600.0,
 		stop_timeout: float = 5.0,
 	) -> None:
 		if not callable(getattr(runner, "_send_in_flight", None)):
@@ -240,6 +255,7 @@ class ToolBridge:
 			raise ValueError(f"port is 0 (any free port) to 65535, not {port!r}")
 		if stop_timeout < 0:
 			raise ValueError("stop_timeout must be 0 or more")
+		self.server_timeout = _seconds("server_timeout", server_timeout)
 		_server_stack()  # the MCP SDK and its web stack, or how to install them
 		self.runtime = runtime
 		self.runner = runner
@@ -352,13 +368,37 @@ class ToolBridge:
 			host = f"[{host}]"  # an IPv6 address
 		return f"http://{host}:{self._port}/agents/{quote(agent_id, safe='')}/mcp"
 
-	def server(self, agent_id: str, *, alias: str = "flowgentic", **fields: Any) -> Any:  # noqa: ANN401  # RHAPSODY's MCPServer
+	def server(
+		self,
+		agent_id: str,
+		*,
+		alias: str = "flowgentic",
+		timeout: float | None = None,
+		**fields: Any,  # noqa: ANN401  # MCPServer's other fields
+	) -> Any:  # noqa: ANN401  # RHAPSODY's MCPServer
 		"""The agent's MCP server, for its ``AgentSpec.mcp_servers``: RHAPSODY's
 		``MCPServer`` with the agent's URL and the bridge's token. ``alias``
 		scopes the tools' names in the engine; ``fields`` are ``MCPServer``'s
-		others, such as ``max_retries``."""
+		others, such as ``max_retries``.
+
+		``timeout``: the seconds the engine's MCP client may give a request,
+		which an engine may apply to each tool call, as Dragon's does, and not
+		only to connecting, as RHAPSODY documents it: give the agent's
+		``AgentSpec.turn_timeout``, so that no task's call is cut short before
+		its turn is. ``None`` is the bridge's ``server_timeout``, not "no
+		limit" as for ``turn_timeout``: for a turn with no limit, give a bound
+		longer than any of its tasks. An engine may also wait up to
+		``max_retries`` times this timeout to find a bridge it cannot reach."""
+		if timeout is None:
+			timeout = _seconds("server_timeout", self.server_timeout)
+		else:
+			timeout = _seconds("timeout", timeout)
 		return _rhapsody.mcp_server(
-			url=self.url(agent_id), alias=alias, token=self._token, **fields
+			url=self.url(agent_id),
+			alias=alias,
+			token=self._token,
+			timeout=timeout,
+			**fields,
 		)
 
 	# --- serving --------------------------------------------------------------------
@@ -883,6 +923,21 @@ async def _respond(
 		headers.append((b"www-authenticate", authenticate))
 	await send({"type": "http.response.start", "status": status, "headers": headers})
 	await send({"type": "http.response.body", "body": body})
+
+
+def _seconds(name: str, value: object) -> float:
+	"""``value`` as seconds an engine's MCP client may wait: a positive finite
+	number; else ``ValueError``."""
+	if (
+		isinstance(value, bool)
+		or not isinstance(value, numbers.Real)
+		or not math.isfinite(value)
+		or value <= 0
+	):
+		raise ValueError(
+			f"{name} is a positive finite number of seconds, not {value!r}"
+		)
+	return float(value)
 
 
 def _everywhere(host: str) -> bool:

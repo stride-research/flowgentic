@@ -229,7 +229,10 @@ class ToolEngine(Engine):
       MCP client reads its answers may be taken by the client's task group
       for its own, and the turn then goes on.
     - ``answers``: each tools turn's results, in order.
-    - ``servers``: each agent's MCP servers, from its last spec.
+    - ``servers``: each agent's MCP servers, from its last spec. A tools
+      turn gives each call the server's ``timeout``, as Dragon's MCP client
+      does; here a call that takes longer fails the turn (an engine might
+      instead give the model an error).
     """
 
     def __init__(self, name: str = "agents", **kwargs) -> None:
@@ -330,14 +333,15 @@ class ToolEngine(Engine):
         server = self.servers[agent_id][0]
         got = {}
         for i in order:
-            (got[i],) = await mcp_calls(server.url, server.token, [calls[i]])
+            (got[i],) = await mcp_calls(server.url, server.token, [calls[i]], timeout=server.timeout)
         return [got[i] for i in range(len(calls))]
 
     async def call_tools(self, agent_id: str, calls) -> list[dict]:
         """Call each ``[tool, arguments]`` at once, through the agent's first
-        MCP server, as its engine would."""
+        MCP server, as its engine would, each within the server's
+        ``timeout``."""
         server = self.servers[agent_id][0]
-        return await mcp_calls(server.url, server.token, calls)
+        return await mcp_calls(server.url, server.token, calls, timeout=server.timeout)
 
 
 def _http(token: str | None) -> httpx2.AsyncClient:
@@ -349,15 +353,20 @@ def _http(token: str | None) -> httpx2.AsyncClient:
     return httpx2.AsyncClient(headers=headers, follow_redirects=True, timeout=httpx2.Timeout(30.0, read=300.0))
 
 
-async def mcp_calls(url: str, token: str | None, calls, *, mode: str | None = None) -> list[dict]:
+async def mcp_calls(
+    url: str, token: str | None, calls, *, mode: str | None = None, timeout: float | None = None
+) -> list[dict]:
     """Call each ``[tool, arguments]`` at once, at ``url`` over streamable
     HTTP, with ``token``: one ``{"error": bool, "text": str}`` per call.
     ``mode="legacy"`` makes the client use the initialize handshake, as an
-    engine's MCP SDK 1.x client does."""
+    engine's MCP SDK 1.x client does. ``timeout``: the seconds each call
+    may take."""
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
 
     options: dict = {} if mode is None else {"mode": mode}
+    if timeout is not None:
+        options["read_timeout_seconds"] = timeout
     async with _http(token) as http:
         async with Client(streamable_http_client(url, http_client=http), **options) as client:
             results = await asyncio.gather(*(client.call_tool(name, args) for name, args in calls))

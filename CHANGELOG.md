@@ -33,7 +33,11 @@ predate this changelog, so their changes are not listed here.
   the agent's turn in flight: a turn sent again, after its agent's session
   ended, in a later run or in a campaign's later process, takes the tasks
   its earlier calls ran rather than run them again. Errors go to the model
-  as MCP results with `isError`.
+  as MCP results with `isError`. `server()` gives each agent's `MCPServer` a
+  `timeout` as long as a turn (the bridge's `server_timeout`, 600 s by
+  default, or the one its caller passes, such as the agent's
+  `turn_timeout`), since an engine may apply it to each tool call, as
+  Dragon's does, and RHAPSODY's 5 s default would cut a task's call short.
 - **The front door: a campaign as an MCP server** (`flowgentic.door`, the
   `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
   `LoopRunner` to a harness such as Claude Code: tools to start agents, read

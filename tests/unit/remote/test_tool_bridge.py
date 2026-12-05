@@ -8,6 +8,7 @@ import json
 import signal
 import socket
 import threading
+from fractions import Fraction
 
 import httpx
 import pytest
@@ -138,13 +139,13 @@ def gate():
     GATE.set()  # whatever the test did: no thread waits on
 
 
-def bridged(session, runtime, tools, *, bridge_kwargs=None, spec_kwargs=None, **runner_kwargs):
+def bridged(session, runtime, tools, *, bridge_kwargs=None, spec_kwargs=None, server_kwargs=None, **runner_kwargs):
     """A runner whose agents' specs name their URLs on a bridge of ``tools``,
     and the bridge."""
     made: list[ToolBridge] = []
 
     def spec(agent):
-        servers = [made[0].server(agent.id)]
+        servers = [made[0].server(agent.id, **(server_kwargs or {}))]
         return AgentSpec(agent_id=agent.id, role="a test agent", mcp_servers=servers, **(spec_kwargs or {}))
 
     runner = RemoteRunner(session, spec, **runner_kwargs)
@@ -359,11 +360,59 @@ async def test_server_gives_the_agents_mcp_server_with_the_bridges_token(engine,
     with pytest.raises(RuntimeError, match="does not serve yet"):
         bridge.url("a")
     async with bridge:
-        server = bridge.server("a/1", alias="app", timeout=12.0)
+        server = bridge.server("a/1", alias="app", timeout=12.0, max_retries=5)
         default = bridge.server("b")
+        for bad in (0, -1.0, float("inf"), float("nan"), True, "5"):
+            with pytest.raises(ValueError, match="timeout is a positive finite number"):
+                bridge.server("b", timeout=bad)  # pyright: ignore[reportArgumentType]
     assert server.url == bridge.url("a/1") and server.token == bridge.token
-    assert server.alias == "app" and server.timeout == 12.0
-    assert default.alias == "flowgentic"
+    assert server.alias == "app" and server.timeout == 12.0 and server.max_retries == 5
+    # Not RHAPSODY's 5 s: as long as a turn, AgentSpec.turn_timeout's default.
+    assert default.alias == "flowgentic" and default.timeout == 600.0 == AgentSpec("x").turn_timeout
+    longer = ToolBridge(None, [note], runner=runner, server_timeout=Fraction(3600))  # pyright: ignore[reportArgumentType]
+    async with longer:
+        assert longer.server("b").timeout == 3600.0 and longer.server("b", timeout=60).timeout == 60.0
+        longer.server_timeout = 0  # set wrong after it was made
+        with pytest.raises(ValueError, match="server_timeout is a positive finite number"):
+            longer.server("b")
+
+
+async def test_an_engine_that_bounds_each_call_by_its_servers_timeout_cuts_a_longer_task_short(
+    engine, session, tasks, gate, tmp_path
+):
+    """An engine may apply ``MCPServer.timeout`` to every request, tool
+    calls included, as Dragon's does: under a bridge whose ``server_timeout``
+    is shorter than a task, the task's call fails the turn. The same call
+    under the bridge's default holds until its task ends."""
+    runner, bridge = bridged(session, ToolRuntime(tasks), [task_tool(slow)], bridge_kwargs={"server_timeout": 0.3})
+    prompt = tools_prompt(("slow", {"x": 1.0}))
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        result, _ = await asyncio.wait_for(host.submit(Agent("a", prompt)), LONG)
+        gate.set()
+        await host.stop()
+        await runner.aclose()
+    assert result.status == "failed" and engine.answers == []
+    assert "Request 'tools/call' timed out" in str(result.error)
+    assert engine.servers["a"][0].timeout == 0.3
+
+    gate.clear()
+    engine = ToolEngine()
+    later = session_on(engine, tmp_path / "later")
+    runner, bridge = bridged(later, ToolRuntime(tasks), [task_tool(slow)])
+    async with bridge:
+        host = AgentHost(runner, stagger=FAST)
+        await host.start()
+        future = host.submit(Agent("a", prompt))
+        await asyncio.sleep(0.6)  # twice the short timeout
+        gate.set()
+        result, output = await asyncio.wait_for(future, LONG)
+        await host.stop()
+        await runner.aclose()
+    await later.close()
+    assert result.status == "done" and answer(output) == [{"error": False, "text": '{"y": 2.0}'}]
+    assert engine.servers["a"][0].timeout == bridge.server_timeout == 600.0
 
 
 # --- a turn sent again ----------------------------------------------------------------------
@@ -942,6 +991,8 @@ async def test_a_bridge_set_up_wrong_fails_when_it_is_made(session, tasks):
         ToolBridge(None, [note], runner=runner, port=70_000)
     with pytest.raises(ValueError, match="stop_timeout"):
         ToolBridge(None, [note], runner=runner, stop_timeout=-1)
+    with pytest.raises(ValueError, match="server_timeout is a positive finite number"):
+        ToolBridge(None, [note], runner=runner, server_timeout=0)
     bridge = ToolBridge(None, [note], runner=runner)
     with pytest.raises(ValueError, match="non-empty"):
         bridge.url("")

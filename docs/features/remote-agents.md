@@ -192,13 +192,15 @@ from flowgentic.remote import RemoteRunner, ToolBridge
 from flowgentic.tools import ToolRuntime, task_tool
 
 runtime = ToolRuntime(tasks)  # the RHAPSODY session that runs the task tools
+TURN = 3600.0  # seconds: the longest turn, its tasks included
 
 
 def spec(agent):
     return AgentSpec(
         agent_id=agent.id,
         role="You screen materials.",
-        mcp_servers=[bridge.server(agent.id, alias="lab")],
+        turn_timeout=TURN,
+        mcp_servers=[bridge.server(agent.id, alias="lab", timeout=TURN)],
     )
 
 
@@ -247,7 +249,18 @@ async with bridge:
   return an error too, logged, and counted in `stats()`'s `setup_errors`.
 - **A task tool holds its call** until its task ends, since an engine cannot
   suspend a turn, and the turn's clock runs meanwhile: give the agent's
-  `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks.
+  `AgentSpec.turn_timeout` (600 s by default) room for its longest tasks,
+  and give its `MCPServer` the same timeout:
+  `bridge.server(agent.id, timeout=...)`. RHAPSODY documents
+  `MCPServer.timeout` as one connection attempt's, but an engine may apply
+  it to every request, tool calls included, as Dragon's does: a timeout
+  shorter than a task cuts its call short. `server()` gives the bridge's
+  `server_timeout`, 600 s by default (as `turn_timeout`'s), unless told
+  otherwise; RHAPSODY's own default is 5 s. A `timeout` of `None` means
+  that default, not "no limit" as for `turn_timeout`: for a turn with no
+  limit, give a bound longer than any of its tasks. An engine may wait up
+  to `max_retries` times the timeout to report a bridge it cannot reach, so
+  check `advertise` first, or lower `max_retries`.
   A task tool's `suspend` is ignored: its call holds as any other's, and the
   agent keeps its engine's slot while it waits.
   A call whose send ends first, as when the turn times out or the agent
