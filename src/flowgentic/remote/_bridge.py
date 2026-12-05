@@ -13,6 +13,7 @@ import contextvars
 import functools
 import hmac
 import inspect
+import ipaddress
 import itertools
 import json
 import logging
@@ -60,8 +61,6 @@ log = logging.getLogger("flowgentic.remote")
 
 # Where the agent's id, read from the request's path, goes in its ASGI scope.
 _AGENT = "flowgentic.agent_id"
-# Hosts that listen on every address: their URLs name the machine instead.
-_WILDCARDS = frozenset({"", "0.0.0.0", "::", "[::]"})
 # The SDK's modules that a missing install names.
 _STACK = ("mcp", "mcp_types", "uvicorn", "starlette", "anyio")
 # What a call's id starts with out of a campaign: this process's own, so that
@@ -246,7 +245,7 @@ class ToolBridge:
 		self.runner = runner
 		self.host = host
 		self.advertise = advertise or (
-			socket.gethostname() if host in _WILDCARDS else host
+			socket.gethostname() if _everywhere(host) else host
 		)
 		self.name = name
 		self.stop_timeout = stop_timeout
@@ -884,6 +883,18 @@ async def _respond(
 		headers.append((b"www-authenticate", authenticate))
 	await send({"type": "http.response.start", "status": status, "headers": headers})
 	await send({"type": "http.response.body", "body": body})
+
+
+def _everywhere(host: str) -> bool:
+	"""Whether ``host`` listens on every address, as the IPv4 and IPv6
+	unspecified addresses and the empty host do: its URLs name the machine
+	instead."""
+	if not host:
+		return True
+	try:
+		return ipaddress.ip_address(host.strip("[]")).is_unspecified
+	except ValueError:
+		return False  # a name
 
 
 def _bind(host: str, port: int) -> socket.socket:

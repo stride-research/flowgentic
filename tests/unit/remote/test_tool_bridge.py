@@ -874,8 +874,11 @@ async def test_a_port_in_use_raises_and_the_bridge_names_its_host(engine, sessio
         with pytest.raises(OSError):
             await taken.start()
         assert taken.port is None
-    anywhere = ToolBridge(None, [note], runner=runner, host="0.0.0.0")
-    assert anywhere.advertise == socket.gethostname()
+    for host in ("0.0.0.0", "", "::", "[::]", "0:0::0"):  # every address
+        anywhere = ToolBridge(None, [note], runner=runner, host=host)
+        assert anywhere.advertise == socket.gethostname(), host
+    for host in ("10.0.0.12", "localhost", "::1"):
+        assert ToolBridge(None, [note], runner=runner, host=host).advertise == host
     named = ToolBridge(None, [note], runner=runner, advertise="fe80::1")
     async with named:
         assert named.url("a") == f"http://[fe80::1]:{named.port}/agents/a/mcp"
