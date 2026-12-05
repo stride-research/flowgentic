@@ -4,12 +4,13 @@
 #
 # No RHAPSODY release has the contract yet: it is on RHAPSODY's
 # experimental/dragon-agents branch, and this is the branch's commit that
-# merges radical-cybertools/rhapsody#192, which adds the echo engine the tests
-# run on (rhapsody.testing.echo_agent). Install it beside Flowgentic:
+# merges radical-cybertools/rhapsody#196, which defines D3's suspended turns.
+# It has #192, which adds the echo engine the tests run on
+# (rhapsody.testing.echo_agent). Install it beside Flowgentic:
 #   pip install "flowgentic[rhapsody]" -r requirements-rhapsody-agents.txt
 # It replaces the RHAPSODY release the extra would install. CI tests it in the
 # tests_rhapsody_agents job (.github/workflows/continuous_integration.yml).
 #
 # Once a RHAPSODY release has the contract, this file goes and the rhapsody
 # extra's range names that release.
-rhapsody-py @ git+https://github.com/radical-cybertools/rhapsody@cdf06717afa4a78aa99dae05a1f9886204f5db7b
+rhapsody-py @ git+https://github.com/radical-cybertools/rhapsody@1ba6ffd61db5eb9cbbb3f1511792bceaf8ca0c3d
