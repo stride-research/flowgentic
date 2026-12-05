@@ -35,7 +35,7 @@ class Engine(echo_agent.EchoAgentBackend):
 
     - ``specs``: every spec ``start_agents`` took, in order; ``stops``: every
       ``stop_agents`` call, as (ids, timeout).
-    - ``history=False`` refuses a spec with ``initial_messages``, as Dragon's
+    - ``takes_history=False`` refuses a spec with ``initial_messages``, as Dragon's
       engine does until its ``AgentSpec`` takes one (D5).
     - ``end[prompt] = k``: the next k turns with that prompt end their agent's
       session: the agent is DEAD, and the turn FAILED with ``session_ended``.
@@ -46,17 +46,19 @@ class Engine(echo_agent.EchoAgentBackend):
       agent goes on.
     - ``no_usage``: prompts whose turn reports no usage; ``partial``: prompts
       whose turn reports partial usage.
-    - ``prompt_in_new=False``: ``new_messages`` start after the prompt, as the
-      contract asks since radical-cybertools/rhapsody#195.
+    - A turn's ``new_messages`` start after its prompt, as the contract asks
+      since radical-cybertools/rhapsody#195; ``prompt_in_new=True`` puts the
+      prompt first, as engines did before, which the runner also takes.
+      Either holds whatever form the echo engine gives.
     - ``start_gate``, set, holds every start until it is set.
     - ``refuse_stop``: ids whose stop reports a failure; ``stop_gate``, set,
       holds every stop until it is set.
     - ``max_alive``: the most agents alive at once, after a start.
     """
 
-    def __init__(self, name: str = "agents", *, history: bool = True, prompt_in_new: bool = True) -> None:
+    def __init__(self, name: str = "agents", *, takes_history: bool = True, prompt_in_new: bool = False) -> None:
         super().__init__(name)
-        self.history = history
+        self.takes_history = takes_history
         self.prompt_in_new = prompt_in_new
         self.quiet_end: dict[str, int] = {}
         self.end_done: dict[str, int] = {}
@@ -85,7 +87,7 @@ class Engine(echo_agent.EchoAgentBackend):
         if self.start_gate is not None:
             await self.start_gate.wait()
         refused = {}
-        if not self.history:
+        if not self.takes_history:
             refused = {
                 s.agent_id: NotImplementedError(
                     "this engine starts no agent from initial_messages (D5)"
@@ -142,9 +144,14 @@ class Engine(echo_agent.EchoAgentBackend):
                 self.end_done[prompt] -= 1
                 task["return_value"].session_ended = True
                 self._agents[task["agent_id"]].state = AgentState.DEAD
-            if state == "DONE" and not self.prompt_in_new:
+            if state == "DONE" and isinstance(prompt, str):
                 result = task["return_value"]
-                result.new_messages = result.new_messages[1:]
+                asked = {"role": "user", "content": prompt}
+                first = bool(result.new_messages) and result.new_messages[0] == asked
+                if self.prompt_in_new and not first:
+                    result.new_messages = [asked, *result.new_messages]
+                elif first and not self.prompt_in_new:
+                    result.new_messages = result.new_messages[1:]
             func(task, state)
 
         super().register_callback(callback)

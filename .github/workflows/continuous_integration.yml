@@ -282,7 +282,7 @@ jobs:
         env:
           FLOWGENTIC_RHAPSODY_AGENTS_REQUIRED: '1'
         run: |
-          remote/bin/python -c "import rhapsody.backends.agents, importlib.metadata as m; print('rhapsody-py', m.version('rhapsody-py'))"
+          remote/bin/python -c "import json, rhapsody.backends.agents, importlib.metadata as m; d = m.distribution('rhapsody-py'); print('rhapsody-py', d.version, 'at', json.loads(d.read_text('direct_url.json'))['vcs_info']['commit_id'])"
           remote/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/remote tests/unit/test_rhapsody_seam.py
 
       # The three deselected tests read a RHAPSODY Session's internals, which

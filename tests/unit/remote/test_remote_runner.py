@@ -82,7 +82,7 @@ async def test_an_agent_runs_its_turn_in_the_engine_and_is_stopped(engine, sessi
     token = turn.key.rsplit("/", 1)[0]
     assert (turn.n, turn.key, turn.uid) == (0, f"{token}/0", f"flowgentic.turn/{token}/0")
     assert turn.input == "hello" and turn.answer == "a re: hello"
-    # The echo engine's new_messages start with the prompt: the record drops it.
+    # new_messages start after the prompt, and the record keeps them whole.
     assert turn.new_messages == (assistant("a re: hello"),)
     assert output.messages == [user("hello"), assistant("a re: hello")]
     assert turn.usage == {
@@ -384,7 +384,7 @@ async def test_an_engine_that_starts_no_agent_from_a_history_ends_it(tmp_path):
     """As Dragon's engine until its AgentSpec takes a conversation: a session
     that ends in the first turn starts again, from nothing; one that ends
     later cannot."""
-    engine = Engine(history=False)
+    engine = Engine(takes_history=False)
     session = session_on(engine, tmp_path)
     engine.end["go"] = 1
     engine.end["turn 1"] = 1
@@ -842,8 +842,12 @@ async def test_partial_usage_is_counted(engine, session):
     assert stats["usage_partial"] == 1 and stats["model_calls"] == 1
 
 
-async def test_new_messages_that_start_after_the_prompt_are_kept_whole(tmp_path):
-    engine = Engine(prompt_in_new=False)
+# new_messages start after the prompt, as the contract asks since
+# radical-cybertools/rhapsody#195, or with it first, as engines did before:
+# the runner keeps the same turn either way.
+@pytest.mark.parametrize("prompt_in_new", [False, True])
+async def test_a_turn_is_kept_the_same_with_the_prompt_in_new_messages_or_not(tmp_path, prompt_in_new):
+    engine = Engine(prompt_in_new=prompt_in_new)
     session = session_on(engine, tmp_path)
     engine.end["turn 1"] = 1
     runner = RemoteRunner(session, spec_for(), then=turns_until(2))
@@ -853,6 +857,20 @@ async def test_new_messages_that_start_after_the_prompt_are_kept_whole(tmp_path)
     assert output.turns[0].new_messages == (assistant("a re: go"),)
     assert engine.specs[1].initial_messages == [user("go"), assistant("a re: go")]
     assert engine.conversation("a") == output.messages
+
+
+async def test_a_turn_that_suspends_on_tool_calls_fails_its_agent(engine, session):
+    # D3: the turn ends DONE with pending_tool_calls, which this runner does not run yet.
+    engine.suspend("go")
+    runner = RemoteRunner(session, spec_for())
+    report, outputs = await run_agents(runner, [Agent("a", "go")])
+    assert report.outcomes == {"failed": 1} and outputs["a"][1] is None
+    error = report.agents[0].error
+    assert error.startswith("TurnFailed: turn ") and "of agent 'a'" in error
+    assert "suspended on tool calls for the owner to run" in error
+    stats = runner.stats()
+    assert (stats["turns_failed"], stats["turns_done"], stats["restarts"]) == (1, 0, 0)
+    assert engine.agents == {"a": AgentState.STOPPED} and stats["agents_stopped"] == 1
 
 
 async def test_the_store_is_called_off_the_event_loop_unless_told(engine, session):
@@ -949,7 +967,7 @@ async def test_a_dragon_like_engine_in_a_campaign_keeps_or_deletes_by_keep_faile
     for keep_failed in (True, False):
         store = FileStore(tmp_path / f"store-{keep_failed}", fsync=False)
         campaign = Campaign(store, "c")
-        engine = Engine(history=False)
+        engine = Engine(takes_history=False)
         session = session_on(engine, tmp_path)
         engine.end["turn 1"] = 1
         runner = RemoteRunner(
