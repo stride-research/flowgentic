@@ -204,9 +204,10 @@ class ToolBridge:
 	(``dragon.ai.agent.batch``), whose turns a ``RemoteRunner`` sends
 	(experimental).
 
-	Such an engine runs an agent's tool calls inside its turn, and reaches
-	tools over MCP. An MCP call does not name its agent, so each agent has a
-	URL of its own, ``http://<advertise>:<port>/agents/<agent id>/mcp``, with
+	Such an engine runs inside its turn the tool calls it does not suspend
+	on (Dragon runs them all), and reaches tools over MCP. An MCP call does
+	not name its agent, so each agent has a URL of its own,
+	``http://<advertise>:<port>/agents/<agent id>/mcp``, with
 	the id URL-quoted (``url``), and its spec names it
 	(``server(agent_id)``: RHAPSODY's ``MCPServer``, with the bridge's
 	token). An engine's worker cannot share an MCP client among its agents,
@@ -226,8 +227,9 @@ class ToolBridge:
 		the turn's. A call for an agent with no turn in flight is refused.
 	- **Task tools** run as tasks of the runtime's session or engine, keyed,
 		admitted, placed and recorded as for any agent, and their outcomes kept
-		in the runtime's campaign. A call returns when its task ends: an engine
-		cannot suspend a turn, so a tool that suspends its agent under
+		in the runtime's campaign. A call returns when its task ends. It
+		comes over MCP from inside the agent's turn, and the bridge cannot
+		suspend that turn, so a tool that suspends its agent under
 		``LoopRunner`` holds the call here: its ``suspend`` is ignored.
 	- **MCP tools** go through the runtime's tool service; **inline tools** run
 		in this process, an ``async`` one on the event loop, any other on the
