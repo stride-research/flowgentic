@@ -401,7 +401,8 @@ agent sooner than 0.7.1 did.
   take a fraction of a second. A call made as a lane frees no longer takes it
   ahead of the call it was handed to. A call on two managers (a tensor's
   value and its metadata, or a delete) goes when both are free at once, so
-  while both have calls waiting, the later calls go first.
+  while both have calls waiting, the later calls go first: under a backlog
+  on both that lasts, it can wait until its deadline and time out.
 
 ### Fixed
 
