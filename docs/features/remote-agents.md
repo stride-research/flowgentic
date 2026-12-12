@@ -295,6 +295,19 @@ async with bridge:
   the turn again takes it. Agent tools are refused, and an inline tool that
   raises `Interrupt` returns an error: a turn in an engine can wait for
   neither.
+- **Idle connections.** The bridge keeps a connection with no request in
+  flight open `keep_alive` seconds, 75 by default, so that its clients
+  close their idle connections first. The MCP SDK's client keeps one 5 s
+  (httpx2's `keepalive_expiry`), as uvicorn, which serves the bridge, does
+  by default: with both at 5 s, a call sent as they time out can go out on
+  a connection the server is closing. The client fails the call, and with
+  the MCP SDK 2.3 its whole session; an engine that keeps one client for
+  each agent and does not replace a dead one, as Dragon's, leaves that
+  agent without its tools for the rest of its run. Give a longer
+  `keep_alive` to an engine whose client keeps an idle connection longer
+  than 75 s. Each idle connection holds one of the process's open files
+  until one side closes it. An MCP server of your own that your agents
+  call directly needs the same: with uvicorn, `timeout_keep_alive=75`.
 - **Security.** Every request needs the bridge's bearer token, made fresh
   for each bridge (`bridge.token`); others get HTTP 401. The bridge serves
   plain HTTP, so the token crosses the network in the clear: listen on an
