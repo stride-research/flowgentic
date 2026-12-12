@@ -9,7 +9,7 @@ AsyncFlow workflow tasks, and, from 0.5.0, as agents at scale whose tools run
 as RHAPSODY tasks and whose state lives in RaDEX. Agents at scale run on
 Flowgentic's own agent loop and OpenAI-compatible model servers; LangGraph is
 optional. This
-documentation describes Flowgentic 0.7.0.
+documentation describes Flowgentic 0.7.1.
 
 ## Where Flowgentic sits
 
@@ -49,13 +49,13 @@ was an implicit retry and timeout on every call and graph node, which re-ran
 scientific work; 0.4.0 removed them. New applications can bind agents with
 `bind_agent`, or run LangGraph on AsyncFlow directly.
 
-0.7.0 requires Python 3.11 or later, and installs each path's dependencies as
+0.7.1 requires Python 3.11 or later, and installs each path's dependencies as
 an extra.
 
 | Path | Agent framework | Runs tasks on | Python |
 | --- | --- | --- | --- |
 | Agents at scale | Flowgentic's agent loop; LangGraph 1.x, optional | RHAPSODY 0.7 and 0.8 | 3.11, 3.12, 3.13 |
-| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7, local backends | 3.11, 3.12, 3.13 |
+| AsyncFlow | LangGraph 1.x | RADICAL AsyncFlow 0.7 and 0.8, local backends | 3.11, 3.12, 3.13 |
 
 [Project status](status.md) lists the tested versions, the known limitations
 and the archived branches.
@@ -134,12 +134,37 @@ in three of them.
 | An external harness (Claude Code, Codex, OpenClaw) steers a run or submits a campaign | ADR, AuCaM | None |
 | A campaign of many agents, each with its tools as RHAPSODY tasks, its model on the allocation and its state in the allocation's memory | The application | `AgentHost` and the parts of agents at scale |
 
-ADR and AuCaM are not released, and Flowgentic 0.7.0 does not support ADR
+ADR and AuCaM are not released, and Flowgentic 0.7.1 does not support ADR
 mode; see [Project status](status.md).
 
 ## Install
 
-From a clone, with the locked environment:
+From PyPI, with the extra of each path you use:
+
+```bash
+pip install "flowgentic[agents]"
+```
+
+Flowgentic's core installs no agent framework and no workflow engine. Each
+path is an extra:
+
+| Extra | Installs | For |
+| --- | --- | --- |
+| `agents` | `rhapsody` and `mcp` | Agents at scale |
+| `rhapsody` | RHAPSODY | Task tools on a RHAPSODY session |
+| `mcp` | The MCP SDK | The tool service's MCP clients |
+| `langgraph` | LangGraph and LangChain | LangGraph graphs on agents at scale (`agents,langgraph`), and the LangGraph integration on AsyncFlow (`langgraph,asyncflow`) |
+| `asyncflow` | RADICAL AsyncFlow | `bind_agent`, and task tools on an AsyncFlow engine |
+| `openai` | The `openai` SDK | `OpenAITransport`, the fleet's transport over the SDK |
+| `otlp` | The OpenTelemetry SDK and its OTLP/HTTP exporter | Streaming a run's telemetry to an OpenTelemetry collector, for a live dashboard |
+
+RaDEX, which keeps agents' state in a Dragon distributed dictionary on an
+allocation, is not on PyPI, and no extra installs it: `RadexStore` needs its
+Python client, built from source with its C++ core; see
+[Checkpointer](features/checkpointer.md). A laptop needs neither RaDEX nor
+Dragon.
+
+The examples and the demos run from a clone, with the locked environment:
 
 ```bash
 git clone https://github.com/stride-research/flowgentic.git
@@ -147,21 +172,7 @@ cd flowgentic
 uv sync --locked
 ```
 
-Flowgentic's core installs no agent framework and no workflow engine. Each
-path is an extra: `agents` for agents at scale (`rhapsody` and `mcp`), with
-`langgraph` to run LangGraph graphs on them; `langgraph` and `asyncflow` for
-the LangGraph integration on AsyncFlow; `asyncflow` for `bind_agent`; `otlp`
-to stream a run's telemetry to an OpenTelemetry collector, for a live
-dashboard. The demos' `make` targets add what they need.
-
-Or build the wheel and install it into a new environment, with the extras you
-use:
-
-```bash
-uv build
-uv venv --python 3.11 flowgentic-env
-uv pip install --python flowgentic-env/bin/python "dist/flowgentic-0.7.0-py3-none-any.whl[agents]"
-```
+The demos' `make` targets add the extras they need.
 
 [Getting started](getting-started.md) runs the two offline demos of the
 AsyncFlow path, and [Agents at scale](guides/agents-at-scale.md) the example

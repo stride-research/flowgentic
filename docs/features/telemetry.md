@@ -27,6 +27,7 @@ LangChain instrumentation; see the end of this section.
 | `invoke_agent`, one per agent an agent host runs, with a `flowgentic.agent.suspend` event per suspension; see [the agent host's spans](#the-agent-hosts-spans) | Flowgentic |
 | `execute_tool <tool>`, one per call of a task or MCP tool from `flowgentic.tools`, and of an inline tool on the [agent loop](agent-loop.md); see [Tool placement](tools.md#what-it-reports) | Flowgentic |
 | `chat <model>`, one per model call through the fleet, its wait for admission, tries and outages included, or through the agent loop's transport, with the usage the server reported; see [Fleet](fleet.md#what-it-reports). With LangChain replicas and the LangChain instrumentation on, the instrumentation's `chat` span takes its place | Flowgentic |
+| `flowgentic.turn`, one per send of a turn of an agent that runs in an engine behind RHAPSODY's agent contract, with the turn's key, the send's uid and the turn's usage; see [Remote agents](remote-agents.md#what-it-reports) | Flowgentic |
 | `accept <name>`, one per call of `accept`, with an `accept.attempt <name>` span per attempt and a `gen_ai.evaluation.result` event per check that ran; see [Acceptance](acceptance.md) | Flowgentic |
 | `chat <model>`, `execute_tool <tool>`, `invoke_workflow <graph>` | OpenTelemetry's GenAI instrumentation for LangChain, with its OpenAI instrumentation |
 | `session`, `workflow`, `block`, `task` | RHAPSODY, once the application calls `flow.start_telemetry()` |
@@ -71,7 +72,25 @@ agents; the id is an attribute:
 | --- | --- |
 | `gen_ai.operation.name` | `invoke_agent` |
 | `gen_ai.agent.id` | The agent's id, its thread id for LangGraph |
+| `gen_ai.agent.name` | A called run's logical agent: the agent id its call named |
+| `gen_ai.conversation.id` | A called run's conversation, if its call continues one |
+| `flowgentic.agent.caller` | A called run's caller: the calling agent's run id |
+| `flowgentic.agent.hops` | A called run's hop count: that of the call that started it, the calls before it in its chain |
+| `flowgentic.agent.call.key` | A called run's call key: the message's id, the key of its caller's call record |
 | `error.type` | The exception's class if the agent failed, `CancelledError` if it was cancelled; the span's status is then ERROR |
+
+A run that another agent called, through an [agent
+tool](tools.md#calls-to-other-agents), is a child of its caller's
+`execute_tool` span, in the caller's trace, also across processes when the
+transport carries the call's trace context. Its span carries its lineage, as
+its `AgentResult` does: the five attributes above that name a called run,
+those the call carried. A run that no call started has none of them. A
+called run's `gen_ai.conversation.id` is the conversation its call
+continues, as A2A's context id, or the one a call that named none started.
+When its transport keeps [conversations](tools.md#conversations), the
+`chat` spans of its model calls through the
+[fleet](fleet.md#what-it-reports) carry the same id; any other run's carry
+its own id.
 
 A failed agent's span also records its exception, as an `exception` event,
 and its status description is the error. An interrupted agent's span, such as

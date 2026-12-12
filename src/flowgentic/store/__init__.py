@@ -1,9 +1,14 @@
-"""Key-value stores in the allocation's memory: RaDEX, or a dictionary in-process.
+"""Key-value stores: RaDEX or a dictionary in the allocation's memory, or files
+that outlive it.
 
 A ``KeyValueStore`` holds picklable values under string keys. The LangGraph
 checkpointer (``flowgentic.langgraph.KeyValueSaver``) keeps agents' state in
 one, and tools can share tensors through the same client.
 
+- ``FileStore``: a directory on a filesystem, one file per key. It outlives
+  the process, the batch job and the allocation, so a campaign
+  (``flowgentic.campaign``) keeps its record in one, on a directory that every
+  allocation of the machine sees.
 - ``RadexStore``: RaDEX's client on a Dragon distributed dictionary.
   ``RadexStore.attach(descriptor)`` returns this process's one client for that
   dictionary: every attach costs Dragon channels, so a process attaches once.
@@ -19,14 +24,24 @@ one, and tools can share tensors through the same client.
 - ``MemoryStore``: a dictionary in this process, for tests and local runs. It
   pickles values as RaDEX does, so callers share no objects.
 
+``MemoryStore`` and ``FileStore`` also list their keys, ``keys(prefix)``,
+which a campaign needs to find its agents; RaDEX's client cannot. Both
+``create`` a key only if it is absent, atomically, as a campaign claims its
+epochs, and ``MemoryStore``, like the service store
+(``flowgentic.store.service``), gives a view whose writes it refuses once a
+newer epoch of a campaign is claimed (``fenced``).
+
 Values are pickled: a store must be trusted by every process that reads it,
-which holds for a store inside one job's allocation.
+which holds for a store inside one job's allocation, and for a directory that
+only its owner can write.
 """
 
 from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
+import errno
 import itertools
 import logging
 import math
@@ -35,19 +50,25 @@ import os
 # Values come from processes of the same job.
 import pickle  # nosec B403
 import random
+import re
+import tempfile
 import threading
 import time
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import unquote
 
 __all__ = [
 	"MISSING",
 	"AsyncKeyValueStore",
+	"FileStore",
 	"KeyValueStore",
 	"MemoryStore",
 	"RadexStore",
+	"StaleEpoch",
 ]
 
 log = logging.getLogger(__name__)
@@ -104,16 +125,31 @@ class AsyncKeyValueStore(Protocol):
 	async def acontains(self, key: str) -> bool: ...
 
 
+class StaleEpoch(RuntimeError):  # noqa: N818  # as KeyError: what happened
+	"""A write refused: it came from a process whose epoch of a campaign a
+	newer one has replaced (``fenced``)."""
+
+
+# A campaign's claimed epochs: ``<campaign prefix>epochs/<number>``.
+_EPOCH = re.compile(r"(.*/)epochs/(\d+)$")
+
+
+def epoch_key(prefix: str, epoch: int) -> str:
+	"""The key that claims ``epoch`` of the campaign whose keys start with
+	``prefix``."""
+	return f"{prefix}epochs/{epoch:012d}"
+
+
 class MemoryStore:
 	"""A dictionary in this process, shared by its threads."""
 
 	def __init__(self) -> None:
 		self._d: dict[str, bytes] = {}
 		self._lock = threading.Lock()
+		self._newest: dict[str, int] = {}  # each campaign's newest epoch
 
 	def get(self, key: str, default: Any = MISSING) -> Any:
-		with self._lock:
-			data = self._d.get(key)
+		data = self.get_pickled(key)
 		if data is None:
 			if default is MISSING:
 				raise KeyError(key)
@@ -122,13 +158,65 @@ class MemoryStore:
 		return pickle.loads(data)  # nosec B301
 
 	def put(self, key: str, value: Any) -> None:
-		data = pickle.dumps(value, protocol=5)
-		with self._lock:
-			self._d[key] = data
+		self.put_pickled(key, pickle.dumps(value, protocol=5))
 
-	def delete(self, key: str) -> None:
+	def create(self, key: str, value: Any) -> bool:
+		"""Put ``value`` under ``key`` if it has none, at once; whether it
+		did."""
+		return self.create_pickled(key, pickle.dumps(value, protocol=5))
+
+	def get_pickled(self, key: str) -> bytes | None:
+		"""The value of ``key`` as pickled, or ``None``."""
 		with self._lock:
+			return self._d.get(key)
+
+	def put_pickled(
+		self, key: str, data: bytes, fence: tuple[str, int] | None = None
+	) -> None:
+		"""Put a value already pickled; with ``fence``, ``(campaign prefix,
+		epoch)``, only if no newer epoch is claimed (``StaleEpoch``)."""
+		with self._lock:
+			self._check(fence)
+			self._d[key] = data
+			self._claimed(key)
+
+	def create_pickled(
+		self, key: str, data: bytes, fence: tuple[str, int] | None = None
+	) -> bool:
+		with self._lock:
+			self._check(fence)
+			if key in self._d:
+				return False
+			self._d[key] = data
+			self._claimed(key)
+			return True
+
+	def delete(self, key: str, fence: tuple[str, int] | None = None) -> None:
+		with self._lock:
+			self._check(fence)
 			self._d.pop(key, None)
+
+	def fenced(self, prefix: str, epoch: int) -> _Fenced:
+		"""This store, its writes refused once an epoch newer than ``epoch``
+		is claimed for the campaign whose keys start with ``prefix``: each
+		write checks, and writes, under the store's lock."""
+		return _Fenced(self, (prefix, epoch))
+
+	def _check(self, fence: tuple[str, int] | None) -> None:
+		if fence is not None:
+			prefix, epoch = fence
+			newest = self._newest.get(prefix, 0)
+			if newest > epoch:
+				raise StaleEpoch(
+					f"epoch {epoch} of campaign {prefix!r} is stale: epoch {newest} "
+					"holds it"
+				)
+
+	def _claimed(self, key: str) -> None:
+		found = _EPOCH.match(key)
+		if found is not None:
+			prefix, n = found.group(1), int(found.group(2))
+			self._newest[prefix] = max(self._newest.get(prefix, 0), n)
 
 	def contains(self, key: str) -> bool:
 		with self._lock:
@@ -143,9 +231,273 @@ class MemoryStore:
 	def get_tensor(self, key: str) -> Any:
 		return self.get(key)
 
-	def keys(self) -> list[str]:
+	def keys(self, prefix: str = "") -> list[str]:
+		"""The keys that start with ``prefix``, sorted."""
 		with self._lock:
-			return list(self._d)
+			return sorted(k for k in self._d if k.startswith(prefix))
+
+
+class FileStore:
+	"""A directory on a filesystem: one file per key, for what must outlive the
+	process, its batch job and its allocation. Put it on a filesystem that every
+	allocation sees, such as home or project space, not on a node's own disk.
+
+	A key's parts, between its ``/``, are the directories and the name of its
+	file, with an upper-case letter written ``^`` and the letter in lower case,
+	so that keys differing in case differ on a filesystem that ignores case,
+	every other character but a lower-case letter, a digit, ``-``, ``_`` and
+	``.`` written ``%`` and its hex code, and the file's name ending in ``~``, so
+	a key and a longer key that starts with it never share a path. A part
+	written longer than 255 bytes is a ``ValueError``. A put writes the
+	value to a file of its own, flushes it to disk with ``fsync`` (unless
+	``fsync=False``, for tests), then renames it over the key's file: a reader
+	finds the old value or the new one, never part of one, and a process killed
+	during a put leaves the old value. A delete leaves the key's directories.
+
+	It is safe to call from several threads, and from several processes on
+	different keys; two processes that put the same key race, and the last
+	rename wins. Its calls wait on the filesystem: ``LoopRunner`` makes them on
+	its store threads, off the event loop."""
+
+	def __init__(self, root: str | os.PathLike[str], *, fsync: bool = True) -> None:
+		self.root = Path(root)
+		self.root.mkdir(parents=True, exist_ok=True)
+		self.fsync = fsync
+
+	def path(self, key: str) -> Path:
+		"""The file that holds ``key``'s value. ``ValueError`` for a key with a
+		part whose name would be longer than a filesystem allows (255 bytes)."""
+		*dirs, name = key.split("/")
+		names = [*map(_file_part, dirs), _file_part(name) + _VALUE]
+		for part in names:
+			if len(part) > _NAME_MAX:
+				raise ValueError(
+					f"key {key[:80]!r}...: a part written as {len(part)} bytes, more "
+					f"than the {_NAME_MAX} a file name may have"
+				)
+		return self.root.joinpath(*names)
+
+	def get(self, key: str, default: Any = MISSING) -> Any:
+		data = self.get_pickled(key)
+		if data is None:
+			if default is MISSING:
+				raise KeyError(key)
+			return default
+		# Written by a FileStore, in a directory its owner trusts.
+		return pickle.loads(data)  # nosec B301
+
+	def put(self, key: str, value: Any) -> None:
+		self.put_pickled(key, pickle.dumps(value, protocol=5))
+
+	def create(self, key: str, value: Any) -> bool:
+		"""Put ``value`` under ``key`` if it has none, at once; whether it
+		did. The value's file is written whole, then linked to the key's
+		name, which fails if the key has one: of two processes that create
+		the same key, one does. On a filesystem with no hard links, the
+		key's file is created exclusively, then written."""
+		return self.create_pickled(key, pickle.dumps(value, protocol=5))
+
+	def get_pickled(self, key: str) -> bytes | None:
+		"""The value of ``key`` as pickled, or ``None``."""
+		try:
+			return self.path(key).read_bytes()
+		except FileNotFoundError:
+			return None
+
+	def put_pickled(self, key: str, data: bytes) -> None:
+		"""Put a value already pickled."""
+		path = self.path(key)
+		tmp = self._written(path, data)
+		try:
+			os.replace(tmp, path)
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+			raise
+		if self.fsync:
+			_fsync_dir(path.parent)
+
+	def create_pickled(self, key: str, data: bytes) -> bool:
+		path = self.path(key)
+		tmp = self._written(path, data)
+		try:
+			os.link(tmp, path)
+		except FileExistsError:
+			return False
+		except OSError as exc:
+			if exc.errno not in _NO_LINKS:
+				raise
+			created = self._create_exclusive(path, data)
+		else:
+			created = True
+		finally:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+		if created and self.fsync:
+			_fsync_dir(path.parent)
+		return created
+
+	def _written(self, path: Path, data: bytes) -> str:
+		"""A file of its own beside ``path``, holding ``data``; its name."""
+		path.parent.mkdir(parents=True, exist_ok=True)
+		# A name no key has: key files never start with a dot.
+		fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
+		try:
+			with os.fdopen(fd, "wb") as f:
+				f.write(data)
+				if self.fsync:
+					f.flush()
+					os.fsync(f.fileno())
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(tmp)
+			raise
+		return tmp
+
+	def _create_exclusive(self, path: Path, data: bytes) -> bool:
+		"""``create`` on a filesystem with no hard links: the key's file made
+		only if absent, then written. A write that fails takes it away; a
+		process killed before it ends leaves it empty, which reads as no
+		value (``EOFError``) but is claimed."""
+		try:
+			fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+		except FileExistsError:
+			return False
+		try:
+			with os.fdopen(fd, "wb") as f:
+				f.write(data)
+				if self.fsync:
+					f.flush()
+					os.fsync(f.fileno())
+		except BaseException:
+			with contextlib.suppress(OSError):
+				os.unlink(path)
+			raise
+		return True
+
+	def delete(self, key: str) -> None:
+		with contextlib.suppress(FileNotFoundError):
+			self.path(key).unlink()
+
+	def contains(self, key: str) -> bool:
+		return self.path(key).is_file()
+
+	def keys(self, prefix: str = "") -> list[str]:
+		"""The keys that start with ``prefix``, sorted. It walks the directory
+		of the prefix's last whole part, so ``campaign/a/agents/`` reads that
+		campaign's agents only."""
+		*dirs, start = prefix.split("/")
+		base = self.root.joinpath(*map(_file_part, dirs))
+		found = []
+		for top, subdirs, files in os.walk(base):
+			here = Path(top)
+			parts = [_key_part_of(p) for p in here.relative_to(self.root).parts]
+			# Only the store's own directories, and below the prefix's last whole
+			# part, only those whose names could start the key.
+			subdirs[:] = [
+				d
+				for d in subdirs
+				if (part := _key_part_of(d)) is not None
+				and (here != base or part.startswith(start))
+			]
+			for name in files:
+				if name.startswith(".") or not name.endswith(_VALUE):
+					continue  # a put's file on its way, or not the store's
+				part = _key_part_of(name[: -len(_VALUE)])
+				if part is None:
+					continue  # not the store's
+				key = "/".join([*parts, part])
+				if key.startswith(prefix):
+					found.append(key)
+		return sorted(found)
+
+
+class _Fenced:
+	"""A store's view whose writes carry a campaign's epoch, refused once a
+	newer epoch is claimed (``StaleEpoch``); its reads are the store's."""
+
+	def __init__(self, store: Any, fence: tuple[str, int]) -> None:  # noqa: ANN401
+		self.store = store
+		self.fence = fence
+
+	def get(self, key: str, default: Any = MISSING) -> Any:  # noqa: ANN401
+		return self.store.get(key, default)
+
+	def contains(self, key: str) -> bool:
+		return self.store.contains(key)
+
+	def keys(self, prefix: str = "") -> list[str]:
+		return self.store.keys(prefix)
+
+	def put(self, key: str, value: Any) -> None:  # noqa: ANN401
+		self.store.put_pickled(key, pickle.dumps(value, protocol=5), self.fence)
+
+	def create(self, key: str, value: Any) -> bool:  # noqa: ANN401
+		return self.store.create_pickled(
+			key, pickle.dumps(value, protocol=5), self.fence
+		)
+
+	def delete(self, key: str) -> None:
+		self.store.delete(key, self.fence)
+
+
+# The end of a value file's name: no key's part is written with it.
+_VALUE = "~"
+_PLAIN = re.compile(r"[a-z0-9_.-]")
+_UPPER = re.compile(r"[A-Z]")
+_NAME_MAX = 255  # bytes, as most filesystems allow
+
+
+def _file_part(part: str) -> str:
+	"""One part of a key as a file or directory name: see ``FileStore``. An empty
+	part is ``%``, and a leading ``.`` is written ``%2E``, so no name is
+	``.``, ``..`` or hidden."""
+	if not part:
+		return "%"
+	out = "".join(
+		c
+		if _PLAIN.fullmatch(c)
+		else "^" + c.lower()
+		if _UPPER.fullmatch(c)
+		else "".join(f"%{b:02X}" for b in c.encode("utf-8", "surrogatepass"))
+		for c in part
+	)
+	return "%2E" + out[1:] if out.startswith(".") else out
+
+
+def _key_part_of(name: str) -> str | None:
+	"""The part of a key that ``name`` is written for; ``None`` for a name the
+	store would not write, as another program's file."""
+	if name == "%":
+		return ""
+	try:
+		part = unquote(
+			re.sub(r"\^([a-z])", lambda m: m[1].upper(), name),
+			errors="surrogatepass",
+		)
+	except UnicodeDecodeError:
+		return None
+	return part if part and _file_part(part) == name else None
+
+
+# What ``os.link`` raises on a filesystem with no hard links.
+_NO_LINKS = frozenset(
+	{errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
+)
+
+
+def _fsync_dir(path: Path) -> None:
+	"""Make a rename in ``path`` durable, where the filesystem allows it."""
+	try:
+		fd = os.open(path, os.O_RDONLY)
+	except OSError:
+		return
+	try:
+		os.fsync(fd)
+	except OSError:
+		pass  # a filesystem that cannot sync a directory
+	finally:
+		os.close(fd)
 
 
 class RadexStore:

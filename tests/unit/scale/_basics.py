@@ -16,6 +16,11 @@ from flowgentic.host import Agent, Stagger
 RUNS: dict[str, int] = {}
 _RUNS_LOCK = threading.Lock()
 
+# The limit of a wait for what a test holds with a gate, or for agents to reach
+# a point while their host makes its first collections: one only a hang
+# reaches, however loaded the machine.
+LONG = 120.0
+
 
 async def until(condition, seconds: float = 10.0) -> None:
     """Wait, without holding the event loop, until ``condition()`` holds."""

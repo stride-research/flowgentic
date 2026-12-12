@@ -109,6 +109,13 @@ finally:
 
 When the run ends, `telemetry.shutdown()` exports what is left.
 
+Whatever it exports, RHAPSODY's telemetry also keeps every event and span of
+its session in memory, for as long as its manager lives, after `stop()` too:
+a few kilobytes a task, with no bound in RHAPSODY 0.8. A session's `close()`
+stops it. An AsyncFlow engine's `shutdown()` does not: stop the manager that
+`start_telemetry()` returned once the engine has shut down, with
+`await manager.stop()`, before `telemetry.shutdown()`.
+
 The example runs a campaign long enough to watch, on a laptop. RHAPSODY's
 node panels need its `telemetry` extra, which polls each node:
 

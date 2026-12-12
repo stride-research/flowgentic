@@ -24,7 +24,10 @@ ENGINE_METHODS = {
 }
 # Modules that call a method of that name on something else, and what: their
 # other engine methods are still checked.
-NOT_THE_ENGINE = {SOURCE / "otlp.py": {"shutdown"}}  # OpenTelemetry's providers
+NOT_THE_ENGINE = {
+	SOURCE / "otlp.py": {"shutdown"},  # OpenTelemetry's providers
+	SOURCE / "remote" / "_bridge.py": {"shutdown"},  # the tool bridge's threads
+}
 
 
 def _is_type_checking(test: ast.expr) -> bool:

@@ -52,6 +52,7 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     strategy:
       matrix:
@@ -73,11 +74,11 @@ jobs:
       - name: "Install dependencies"
         run: uv sync --frozen --extra dev --python ${{ matrix.python-version }}
 
-      # The lock pins LangGraph 1.x and AsyncFlow 0.7.0; record what was tested.
+      # The lock pins LangGraph 1.x and AsyncFlow 0.8.0; record what was tested.
       - name: "Show tested versions"
         run: >-
           uv run --frozen --python ${{ matrix.python-version }} --extra dev python -c
-          "import importlib.metadata as m; print({p: m.version(p) for p in ('httpx', 'openai', 'langgraph', 'langgraph-checkpoint', 'langchain-core', 'langchain', 'radical-asyncflow', 'rhapsody-py', 'mcp')})"
+          "import importlib.metadata as m; print({p: m.version(p) for p in ('httpx', 'openai', 'langgraph', 'langgraph-checkpoint', 'langchain-core', 'langchain', 'radical-asyncflow', 'rhapsody-py', 'mcp', 'opentelemetry-api')})"
 
       - name: Run python tests with coverage
         run: |
@@ -107,6 +108,7 @@ jobs:
   # tests and the example run; LangChain's and LangGraph's skip.
   tests_without_langgraph:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     steps:
       - name: Fetch code
@@ -143,6 +145,8 @@ jobs:
         run: >-
           agents/bin/python -m pytest -q -p no:cacheprovider
           tests/unit/scale/test_loop_runner.py
+          tests/unit/scale/test_door.py
+          tests/unit/scale/test_campaigns.py
           tests/unit/scale/test_scripted_runner.py
           tests/unit/scale/test_loop_langchain.py
           tests/unit/scale/test_http_transport.py
@@ -161,10 +165,140 @@ jobs:
           uv pip install --python agents/bin/python -c constraints.txt "$(ls dist/*.whl)[agents,otlp]"
           agents/bin/python -m pytest -q -p no:cacheprovider tests/unit/scale/test_otlp.py
 
+  # flowgentic.a2a against a2a-hpc, as a user installs them: the wheel with the
+  # agents extra, and a2a-hpc at the commit requirements-a2a.txt pins. a2a-hpc
+  # is not on PyPI, so the wheel never names it (the first step checks that
+  # PyPI would take the wheel), and the publish workflow is unchanged. Its
+  # repository is private: it is cloned with its deploy key, the secret
+  # A2A_HPC_DEPLOY_KEY. Without the secret, as for a pull request from a fork,
+  # the job says so and runs nothing.
+  tests_a2a:
+    runs-on: ubuntu-latest
+    needs: lint_and_format
+    timeout-minutes: 30
+    steps:
+      - name: Fetch code
+        uses: actions/checkout@v7
+
+      - name: Set up python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Build the wheel
+        run: uv build --wheel
+
+      # PyPI refuses a package whose metadata names a direct reference.
+      - name: Check that the wheel names no direct reference
+        run: >-
+          python -c
+          "import glob, sys, zipfile; w = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); m = next(n for n in w.namelist() if n.endswith('.dist-info/METADATA')); bad = [l for l in w.read(m).decode().splitlines() if l.startswith('Requires-Dist:') and (' @ ' in l or 'a2a-hpc' in l)]; print('direct references:', bad); sys.exit(bool(bad))"
+
+      # The lock's versions as constraints, but for two that a2a-sdk needs
+      # newer than the lock has (culsans, and aiologic with it).
+      - name: Install the wheel with the agents extra, and a2a-hpc
+        id: install
+        env:
+          A2A_HPC_DEPLOY_KEY: ${{ secrets.A2A_HPC_DEPLOY_KEY }}
+        run: |
+          if [ -z "$A2A_HPC_DEPLOY_KEY" ]; then
+            msg="No A2A_HPC_DEPLOY_KEY secret: flowgentic.a2a's tests against a2a-hpc did not run."
+            echo "::warning::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          key="$RUNNER_TEMP/a2a-hpc-key"
+          printf '%s\n' "$A2A_HPC_DEPLOY_KEY" > "$key"
+          chmod 600 "$key"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          sed 's|git+https://github.com/|git+ssh://git@github.com/|' requirements-a2a.txt > "$RUNNER_TEMP/a2a.txt"
+          uv export --frozen --extra dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/lock.txt"
+          grep -vE '^(culsans|aiologic)==' "$RUNNER_TEMP/lock.txt" > constraints.txt
+          uv venv --python 3.12 a2a
+          uv pip install --python a2a/bin/python -c constraints.txt \
+            "$(ls dist/*.whl)[agents]" pytest pytest-asyncio opentelemetry-sdk \
+            -r "$RUNNER_TEMP/a2a.txt"
+          rm -f "$key"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      # With a2a-hpc required, a test that would skip for want of it fails.
+      - name: Run flowgentic.a2a's tests
+        if: steps.install.outputs.run == 'true'
+        env:
+          FLOWGENTIC_A2A_REQUIRED: '1'
+        run: |
+          a2a/bin/python -c "import a2a_hpc.api, importlib.metadata as m; print('a2a-hpc', m.version('a2a-hpc'))"
+          a2a/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/flowgentic_a2a tests/unit/test_extras.py::test_the_a2a_package_imports_without_a2a_hpc
+
+  # flowgentic.remote against RHAPSODY's agent contract, as a user installs
+  # them: the wheel, and RHAPSODY at the commit requirements-rhapsody-agents.txt
+  # pins, which no release has yet. flowgentic.remote's tests run on RHAPSODY's
+  # echo engine; the whole suite runs too, to catch what RHAPSODY's branch
+  # changes. The wheel never names the commit.
+  tests_rhapsody_agents:
+    runs-on: ubuntu-latest
+    needs: lint_and_format
+    timeout-minutes: 30
+    steps:
+      - name: Fetch code
+        uses: actions/checkout@v7
+
+      - name: Set up python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Build the wheel
+        run: uv build --wheel
+
+      # PyPI refuses a package whose metadata names a direct reference.
+      - name: Check that the wheel names no direct reference
+        run: >-
+          python -c
+          "import glob, sys, zipfile; w = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); m = next(n for n in w.namelist() if n.endswith('.dist-info/METADATA')); bad = [l for l in w.read(m).decode().splitlines() if l.startswith('Requires-Dist:') and ' @ ' in l]; print('direct references:', bad); sys.exit(bool(bad))"
+
+      # The lock's versions as constraints, but for RHAPSODY's, which the pin replaces.
+      - name: Install the wheel with the dev extra, and RHAPSODY's agent contract
+        run: |
+          uv export --frozen --extra dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/lock.txt"
+          grep -vE '^rhapsody-py==' "$RUNNER_TEMP/lock.txt" > constraints.txt
+          uv venv --python 3.12 remote
+          uv pip install --python remote/bin/python -c constraints.txt \
+            "$(ls dist/*.whl)[dev]" -r requirements-rhapsody-agents.txt
+
+      # With the contract required, a test that would skip for want of it fails.
+      - name: Run flowgentic.remote's tests
+        env:
+          FLOWGENTIC_RHAPSODY_AGENTS_REQUIRED: '1'
+        run: |
+          remote/bin/python -c "import json, rhapsody.backends.agents, importlib.metadata as m; d = m.distribution('rhapsody-py'); print('rhapsody-py', d.version, 'at', json.loads(d.read_text('direct_url.json'))['vcs_info']['commit_id'])"
+          remote/bin/python -m pytest -q -rs -p no:cacheprovider tests/unit/remote tests/unit/test_rhapsody_seam.py
+
+      # The three deselected tests read a RHAPSODY Session's internals, which
+      # RHAPSODY's branch changed: it keeps ended tasks by uid
+      # (retained_tasks) and no longer has Session._tasks.
+      - name: Run the whole suite
+        run: >-
+          remote/bin/python -m pytest -q -p no:cacheprovider tests/
+          --deselect tests/unit/scale/test_langgraph_tools.py::test_repeat_safety_and_retention
+          --deselect tests/unit/scale/test_langgraph_tools.py::test_a_task_description_keeps_no_payload_once_read
+
   # The suite on the lowest versions the dependency ranges allow, so the
   # floors in pyproject.toml stay true. The changed lock is not kept.
   tests_lowest:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: lint_and_format
     steps:
       - name: Fetch code
@@ -190,7 +324,7 @@ jobs:
       - name: "Show tested versions"
         run: >-
           uv run --frozen --python 3.11 --extra dev python -c
-          "import importlib.metadata as m; print({p: m.version(p) for p in ('httpx', 'openai', 'langgraph', 'langgraph-prebuilt', 'langchain-core', 'langchain', 'langchain-openai', 'langchain-ollama', 'pydantic', 'radical-asyncflow', 'academy-py', 'langgraph-checkpoint', 'rhapsody-py', 'mcp')})"
+          "import importlib.metadata as m; print({p: m.version(p) for p in ('httpx', 'openai', 'langgraph', 'langgraph-prebuilt', 'langchain-core', 'langchain', 'langchain-openai', 'langchain-ollama', 'pydantic', 'radical-asyncflow', 'academy-py', 'langgraph-checkpoint', 'rhapsody-py', 'mcp', 'opentelemetry-api')})"
 
       - name: Run python tests
         run: uv run --frozen --python 3.11 --extra dev pytest -q tests/

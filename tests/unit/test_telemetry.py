@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from _asyncflow_records import record_submissions
@@ -26,6 +26,9 @@ from flowgentic import _asyncflow
 from flowgentic.agent import bind_agent
 from flowgentic.langgraph import utils as langgraph_utils
 from flowgentic.langgraph.main import LangGraphIntegration
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 
 
 class Component:
@@ -177,3 +180,52 @@ def test_the_node_report_is_gone() -> None:
         importlib.import_module("flowgentic.utils.telemetry")
     assert not hasattr(LangGraphIntegration, "generate_execution_artifacts")
     assert not hasattr(langgraph_utils, "LangraphUtils")
+
+
+# --- The Logs API on every opentelemetry-api the range allows -----------------
+
+
+def test_log_records_carry_flowgentics_name_and_version(
+    log_exporter: InMemoryLogRecordExporter,
+) -> None:
+    from importlib.metadata import version
+
+    from flowgentic import _telemetry
+
+    _telemetry.logger.emit(event_name="flowgentic.test", attributes={"k": 1})
+
+    (record,) = [
+        r
+        for r in log_exporter.get_finished_logs()
+        if r.log_record.event_name == "flowgentic.test"
+    ]
+    assert record.instrumentation_scope.name == "flowgentic"
+    assert record.instrumentation_scope.version == version("flowgentic")
+
+
+def test_the_logger_takes_its_version_by_keyword_where_the_api_requires_it() -> None:
+    # opentelemetry-api 1.46.0 took get_logger's version by keyword only, and
+    # 1.46.1 takes it positionally again: a keyword-only stand-in checks the
+    # call on any 1.46.x, in a fresh process that imports Flowgentic anew. The
+    # deprecated module opentelemetry._logs stays unimported.
+    pytest.importorskip("opentelemetry.logs")
+    code = (
+        "import sys\n"
+        "import opentelemetry.logs as logs\n"
+        "real = logs.get_logger\n"
+        "calls = []\n"
+        "def get_logger(name, *, version=None, **kwargs):\n"
+        "    calls.append((name, version))\n"
+        "    return real(name, version=version, **kwargs)\n"
+        "logs.get_logger = get_logger\n"
+        "import flowgentic._telemetry\n"
+        "print(calls, 'opentelemetry._logs' in sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+    from importlib.metadata import version
+
+    assert result.stdout.strip() == f"{[('flowgentic', version('flowgentic'))]} False"

@@ -22,10 +22,13 @@ from typing import Any
 
 try:
 	from flowgentic.langgraph.runner import (
+		CAMPAIGN_KEY,
 		PENDING_KEY,
 		GraphRunner,
+		recall_pending,
 		record_interrupt,
 		route_tool_calls,
+		saved_interrupt,
 	)
 	from flowgentic.langgraph.checkpoint import KeyValueSaver
 	from flowgentic.langgraph.tools import bind_tools
@@ -45,12 +48,15 @@ except ModuleNotFoundError as exc:
 	) from exc
 
 __all__ = [
+	"CAMPAIGN_KEY",
 	"PENDING_KEY",
 	"GraphRunner",
 	"KeyValueSaver",
 	"bind_tools",
+	"recall_pending",
 	"record_interrupt",
 	"route_tool_calls",
+	"saved_interrupt",
 ]
 
 _ASYNCFLOW_PATH = {

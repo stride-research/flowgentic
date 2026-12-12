@@ -61,6 +61,17 @@ _LOG_EXPORTER = InMemoryLogRecordExporter()
 _METRIC_READER = InMemoryMetricReader()
 
 
+@pytest.fixture(autouse=True)
+def _clear_exporters() -> Iterator[None]:
+    """Empty the shared exporters after every test. Once a test has set the
+    global providers, every later test's spans and log records go to them,
+    whether it reads them or not; kept, they grow the heap that each full
+    collection walks (an ``AgentHost`` makes two as it starts)."""
+    yield
+    _EXPORTER.clear()
+    _LOG_EXPORTER.clear()
+
+
 @pytest.fixture
 def span_exporter() -> Iterator[InMemorySpanExporter]:
     """Record the spans of the global tracer provider during one test."""

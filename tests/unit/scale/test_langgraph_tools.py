@@ -10,11 +10,13 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+from _basics import LONG
 from _support import RUNS, Scripted, broken, calls_then_answer, react_graph, simulate, thread_session
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from flowgentic import _agents
@@ -437,12 +439,13 @@ async def test_a_stopped_host_withdraws_the_queued_tasks_of_its_suspended_agents
         bind_tools(runtime, [task_tool(slow_simulate, suspend=True)]),
         KeyValueSaver(MemoryStore()),
     )
-    host = AgentHost(GraphRunner(graph), stagger=FAST)
+    host = AgentHost(GraphRunner(graph), stagger=FAST, collector=None)
     run = asyncio.create_task(host.run(inputs(3)))
     # Every agent has suspended, and one task runs.
     await until(
         lambda: order.slot.locked()
-        and host.states.counts().get(AgentState.TOOL_WAIT, 0) == 3
+        and host.states.counts().get(AgentState.TOOL_WAIT, 0) == 3,
+        LONG,
     )
     run.cancel()
     await asyncio.gather(run, return_exceptions=True)
@@ -677,6 +680,7 @@ async def test_the_model_and_the_worker_see_different_things_and_budgets_refuse(
         "lost": 0,
         "retries": 0,
         "retained": 2,
+        "recalled": 0,
     }
 
 
@@ -1064,6 +1068,111 @@ def tool_node_graph(model, tools, saver):
     return g.compile(checkpointer=saver)
 
 
+GATE = threading.Event()
+
+
+def quick(x: float) -> dict:
+    """A simulation that ends at once."""
+    return {"quick": x}
+
+
+def gated(x: float) -> dict:
+    """A simulation that ends once the test opens the gate."""
+    GATE.wait(10)
+    return {"gated": x}
+
+
+async def test_a_tool_node_suspends_on_each_of_its_calls_and_frees_its_slot_meanwhile():
+    """A ``ToolNode`` runs a reply's calls in one LangGraph task, which gives
+    the task's resume values to its interrupts in order. With two calls that
+    suspend, the agent suspends on the first, then, resumed with its value,
+    on the second: the first call, its task ended, asks for its value again,
+    and the second does not take it. Holding no slot while it waits, the
+    agent lets another run."""
+    GATE.clear()
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    tools = bind_tools(runtime, [task_tool(quick, suspend=True), task_tool(gated, suspend=True)])
+    two = calls_then_answer(("quick", {"x": 1.0}), ("gated", {"x": 2.0}))
+
+    def script(messages):
+        return AIMessage("answered") if messages[0].content == "answer" else two(messages)
+
+    graph = tool_node_graph(Scripted(script=script), tools, KeyValueSaver(MemoryStore()))
+    ended = {}
+    host = AgentHost(
+        GraphRunner(graph),
+        stagger=FAST,
+        max_live_agents=1,
+        count_suspended=False,
+        on_done=lambda r, o: ended.__setitem__(r.id, (r, o)),
+    )
+    await host.start()
+    try:
+        host.submit(Agent("a", {"messages": [HumanMessage("go")]}))
+        host.submit(Agent("b", {"messages": [HumanMessage("answer")]}))
+        await until(lambda: "b" in ended, 3)  # while a waits on gated
+        assert "a" not in ended
+    finally:
+        GATE.set()
+        await host.stop()
+        await session.close()
+    result, output = ended["a"]
+    assert result.status == "done" and result.suspensions == 2
+    assert output["messages"][-1].content == '{"quick": 1.0} | {"gated": 2.0}'
+
+
+ASKED = []
+
+
+@tool
+async def ask_a_human(question: str) -> str:
+    """Ask a human."""
+    answer = interrupt({"question": question})
+    ASKED.append(answer)
+    return f"the human said {answer}"
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [("quick", "ask_a_human"), ("ask_a_human", "quick"), ("quick", "gated", "ask_a_human")],
+)
+async def test_a_question_beside_task_calls_in_a_tool_node_reaches_the_human(calls):
+    """A question to a human, as a LangChain tool's ``interrupt()``, among
+    task calls that suspend in one ``ToolNode`` task: the agent suspends on
+    each task first, and then ends interrupted on the question. The question
+    never takes a resume value meant for a task call: each task call asks for
+    its value in every run, its task ended or not, which keeps the question
+    in its place."""
+    GATE.clear()
+    ASKED.clear()
+    session = await thread_session()
+    runtime = ToolRuntime(session)
+    tools = bind_tools(runtime, [task_tool(quick, suspend=True), task_tool(gated, suspend=True), ask_a_human])
+    args = {"quick": {"x": 1.0}, "gated": {"x": 2.0}, "ask_a_human": {"question": "go on?"}}
+    script = calls_then_answer(*[(name, args[name]) for name in calls])
+    graph = tool_node_graph(Scripted(script=script), tools, KeyValueSaver(MemoryStore()))
+    runner = GraphRunner(graph)
+    resume = runner.resume
+
+    async def resumed(agent, done):
+        step = await resume(agent, done)
+        if isinstance(step, Suspended):  # on gated: it ends now, while the agent waits
+            GATE.set()
+        return step
+
+    runner.resume = resumed
+    try:
+        report = await AgentHost(runner, stagger=FAST).run(inputs(1))
+    finally:
+        GATE.set()
+        await session.close()
+    (result,) = report.agents
+    assert result.status == "interrupted" and ASKED == []
+    assert [i.value for i in result.interrupts] == [{"question": "go on?"}]
+    assert result.suspensions == (0 if calls[0] == "ask_a_human" else len(calls) - 1)
+
+
 def in_a_subgraph(model, tools, saver):
     """The react graph as a node of an outer graph, which checkpoints both."""
     g = StateGraph(MessagesState)
@@ -1221,3 +1330,211 @@ def test_task_uids_are_one_to_one_and_readable():
     assert key("agent-7", "call-0", "1f0e-77aa") == "agent-7/1f0e-77aa/call-0"
     assert ToolRuntime.uid("agent-7/1f0e-77aa/call-0") == "flowgentic.agent-7.1f0e-77aa.call-0"
     assert ToolRuntime.uid("agent-7/call_ab12") == "flowgentic.agent-7.call__ab12"
+
+
+# --- calls to other agents ---------------------------------------------------------
+
+
+async def test_an_agent_tool_suspends_and_sends_its_message_once():
+    """LangGraph runs a suspending tool again on resume: the call is keyed, so
+    the message goes once, and the interrupt holds the callee's task id."""
+    from _basics import ScriptedTransport, reply, until
+
+    from flowgentic.langgraph.tools import TASK_ID_KEY
+    from flowgentic.loop import LoopRunner
+    from flowgentic.tools import InProcessAgents, agent_tool
+
+    serving = AgentHost(None, stagger=FAST)
+    transport = InProcessAgents(serving, accepts=lambda agent_id: agent_id == "b")
+    runtime = ToolRuntime(agents=transport)
+    serving.runner = LoopRunner(
+        ScriptedTransport(lambda messages: reply("pong")), [], runtime=runtime
+    )
+    records = []
+    runtime.add_listener(records.append)
+    tools = bind_tools(runtime, [agent_tool(suspend=True)])
+    graph = react_graph(
+        Scripted(
+            script=calls_then_answer(
+                ("call_agent", {"agent_id": "b", "message": "ping"})
+            )
+        ),
+        tools,
+        KeyValueSaver(MemoryStore()),
+    )
+    outputs = {}
+    host = AgentHost(
+        GraphRunner(graph),
+        stagger=FAST,
+        on_done=lambda r, out: outputs.__setitem__(r.id, out),
+    )
+    async with serving:
+        report = await host.run(inputs(3))
+
+        # the interrupt the checkpoint keeps names the call and its task
+        runner = GraphRunner(graph)
+        step = await runner.start(Agent("solo", {"messages": [HumanMessage("go")]}))
+        assert isinstance(step, Suspended)
+        state = await graph.aget_state({"configurable": {"thread_id": "solo"}})
+        [interrupt] = state.interrupts
+        key = interrupt.value["flowgentic_pending"]
+        assert interrupt.value[TASK_ID_KEY] == transport._by_key[key]
+
+    await until(lambda: len(records) == 4)  # the solo call's reply came in
+    assert report.finished == 3
+    assert all(a.suspensions == 1 for a in report.agents)
+    assert runtime.stats()["agent_calls"] == 4  # the solo call too
+    assert runtime.stats()["agent_repeats"] == 3  # each resume found its call
+    assert transport.stats()["repeats"] == 0  # no key reached the transport twice
+    assert outputs["agent-0"]["messages"][-1].content == "pong"
+    assert [r.outcome for r in records] == ["completed"] * 4
+
+
+async def test_an_agent_tool_resumed_in_a_fresh_runtime_fetches_by_task_id():
+    """The graph suspends on its call in one runtime and resumes in another,
+    as in another process: the runtime does not know the call, so the tool
+    reads the task id and the seconds left from the checkpoint, and the
+    runtime fetches the reply. The message is sent once."""
+    from _basics import ScriptedTransport, reply, until
+
+    from flowgentic.langgraph.tools import DEADLINE_KEY
+    from flowgentic.loop import LoopRunner
+    from flowgentic.tools import InProcessAgents, agent_tool
+
+    class Counting(InProcessAgents):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.sends = 0
+
+        async def send(self, call):
+            self.sends += 1
+            return await super().send(call)
+
+    serving = AgentHost(None, stagger=FAST)
+    transport = Counting(serving)
+    serving.runner = LoopRunner(
+        ScriptedTransport(lambda messages: reply("pong")),
+        [],
+        runtime=ToolRuntime(agents=transport),
+    )
+    saver = KeyValueSaver(MemoryStore())
+
+    def build(deadline_s):
+        runtime = ToolRuntime(agents=transport)
+        records = []
+        runtime.add_listener(records.append)
+        tools = bind_tools(runtime, [agent_tool(suspend=True, deadline_s=deadline_s)])
+        script = calls_then_answer(("call_agent", {"agent_id": "b", "message": "ping"}))
+        return runtime, records, react_graph(Scripted(script=script), tools, saver)
+
+    agent = Agent("solo", {"messages": [HumanMessage("go")]})
+    async with serving:
+        first, _, graph = build(600.0)
+        step = await GraphRunner(graph).start(agent)
+        assert isinstance(step, Suspended)
+        state = await graph.aget_state({"configurable": {"thread_id": "solo"}})
+        assert 500.0 < state.interrupts[0].value[DEADLINE_KEY] <= 600.0
+        await until(lambda: transport.stats()["retained"] == 1)  # its reply is in
+
+        # The fresh runtime's tool has a deadline of its own: the saved one wins.
+        runtime, records, graph = build(5.0)
+        done = {rid: {"flowgentic_done": key} for rid, key in step.waits}
+        final = await GraphRunner(graph).resume(agent, done)
+
+    assert final.output["messages"][-1].content == "pong"
+    assert transport.sends == 1  # never sent again
+    [record] = records
+    assert record.outcome == "completed" and record.t_send is None
+    assert record.task_id == transport._by_key[step.waits[0][1]]
+    assert record.deadline_s > 500.0
+
+
+async def test_an_agent_tool_calls_a_langgraph_agent():
+    """InProcessAgents(input=...) makes a LangGraph state of a call, so a
+    GraphRunner can serve calls."""
+    from flowgentic.tools import InProcessAgents, agent_tool
+
+    serving = AgentHost(None, stagger=FAST)
+    transport = InProcessAgents(
+        serving, input=lambda call: {"messages": [HumanMessage(call.message)]}
+    )
+    callee = react_graph(
+        Scripted(script=lambda messages: AIMessage(f"heard {messages[0].content}")),
+        [],
+        KeyValueSaver(MemoryStore()),
+    )
+    serving.runner = GraphRunner(callee)
+    runtime = ToolRuntime(agents=transport)
+    async with serving:
+        out = await runtime.call_agent(
+            agent_tool(), "a", "c1", {"agent_id": "b", "message": "ping"}
+        )
+    assert out.ok and out.text == "heard ping"
+
+
+async def test_an_agent_tool_failure_reaches_the_model():
+    from flowgentic.tools import InProcessAgents, agent_tool
+
+    serving = AgentHost(None, stagger=FAST)
+    transport = InProcessAgents(serving, accepts=lambda agent_id: False)
+    runtime = ToolRuntime(agents=transport)
+    tools = bind_tools(runtime, [agent_tool()])
+    graph = react_graph(
+        Scripted(
+            script=calls_then_answer(
+                ("call_agent", {"agent_id": "b", "message": "ping"})
+            )
+        ),
+        tools,
+        KeyValueSaver(MemoryStore()),
+    )
+    outputs = {}
+    host = AgentHost(
+        GraphRunner(graph),
+        stagger=FAST,
+        on_done=lambda r, out: outputs.__setitem__(r.id, out),
+    )
+    async with serving:
+        report = await host.run(inputs(1))
+    assert report.finished == 1
+    assert (
+        "call_agent failed: rejected: agent 'b' cannot be called here"
+        in outputs["agent-0"]["messages"][-1].content
+    )
+    with pytest.raises(ValueError, match="transport"):
+        bind_tools(ToolRuntime(), [agent_tool()])
+
+
+async def test_an_agent_tool_whose_suspend_raises_sends_nothing():
+    from flowgentic.tools import InProcessAgents, agent_tool
+
+    def suspend(agent_id, args):
+        raise RuntimeError("cannot decide")
+
+    serving = AgentHost(None, stagger=FAST)
+    transport = InProcessAgents(serving)
+    runtime = ToolRuntime(agents=transport)
+    tools = bind_tools(runtime, [agent_tool(suspend=suspend)])
+    graph = react_graph(
+        Scripted(
+            script=calls_then_answer(
+                ("call_agent", {"agent_id": "b", "message": "ping"})
+            )
+        ),
+        tools,
+        KeyValueSaver(MemoryStore()),
+    )
+    outputs = {}
+    host = AgentHost(
+        GraphRunner(graph),
+        stagger=FAST,
+        on_done=lambda r, out: outputs.__setitem__(r.id, out),
+    )
+    async with serving:
+        report = await host.run(inputs(1))
+    assert report.finished == 1
+    assert (
+        "call_agent failed: RuntimeError: cannot decide"
+        in outputs["agent-0"]["messages"][-1].content
+    )
+    assert transport.stats()["sent"] == 0

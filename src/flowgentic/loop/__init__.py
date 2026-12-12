@@ -44,11 +44,42 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   when the agent was cancelled: it goes on, and its delete follows in the
   background. A new run of the same agent id waits until what an earlier run
   left on its way has ended, and a process that ends meanwhile awaits
-  ``runner.aclose()``.
+  ``runner.aclose()``. An agent that leaves its process
+  (``AgentHost.stop(leave=True)``) keeps its state, to resume in another;
+  with a durable store, as a campaign's (``flowgentic.campaign``), so does an
+  agent whose process is killed.
+- **Resuming elsewhere.** A runner resumes an agent another runner saved, in
+  this process or one that has ended: ``rebuild``, if given, first rebuilds
+  its messages, once; then its pending calls are made again under their
+  saved keys, after the runtime recalls those whose tasks ended
+  (``ToolRuntime.recall``); and the turns after them take a token of this
+  run's.
+- **Ids across processes.** An agent whose host records it in a campaign,
+  on the runtime's own ``Campaign`` object, has its turns keyed by the
+  campaign's token for the agent and the process's epoch
+  (``Campaign.take_token``), rather than by a token of the runner's. An agent
+  that starts again from its input in a later process, or resumes from an
+  earlier state than the process before reached, makes its model calls again
+  under the same turn numbers: each reply's task calls find the tasks the
+  same turn ran in any earlier process, by tool and arguments
+  (``ToolRuntime.recall_turn``), whatever ids the model server gives the
+  calls this time, and run only those it does not find. The epoch keeps a
+  key from naming two calls of different processes, as one server's call
+  ids, numbered per reply, would. The runner lists the agent's kept tasks
+  once per run, from the campaign's second process on. A second run of an
+  agent id in one process, as one resubmitted after it left a host, takes a
+  token of its own, as does a conversation's turn: its calls never meet
+  another run's, and find nothing kept.
 - **Repeat safety.** A task or MCP call is keyed by the agent, the turn (the
   number of the model call that made it) and the call's id. On resume the
   suspended task is found again, not run again; a later turn that reuses a call
   id, as a server that numbers its calls per reply does, makes a new call.
+- **Calls to other agents.** An agent tool (``flowgentic.tools.agent_tool``)
+  sends a message to another agent through the runtime's transport, keyed in
+  the same way, so a resume never sends it again. One that suspends waits
+  until its call is sent, then suspends: the state it saves holds the
+  callee's task id and the seconds the call has left, under ``agent_tasks``,
+  and a resume that finds no reply in the runtime fetches it by that id.
 - **Errors go to the model.** A tool that raises, arguments its schema
   refuses, a tool that does not exist, arguments that are not valid JSON, a
   failed task or MCP call: each becomes a tool result that says so. A runtime
@@ -66,14 +97,58 @@ LangGraph adds: streaming, middleware, human-in-the-loop resumes.
   called before each model call. What it returns is the agent's history from
   then on: what the model sees, what a suspension saves, what the output
   holds. It must keep each tool call with its result.
+- **Rebuilding.** ``rebuild(messages)``, a function or a coroutine function,
+  is called once when the runner resumes an agent from a state another
+  runner saved, in an earlier process or in this one: after a wait across
+  processes no KV cache survives, so the first model call pays its whole
+  prompt again. What it returns is the agent's history from then on: what
+  the model sees, what a suspension saves, what the output holds. It must
+  keep each tool call with its result, and the last reply's calls, which the
+  agent resumes on. None by default: the history stays whole.
+  ``prune_results`` keeps the task, every reply and the last reply's
+  results, and drops the content of older tool results; a tool the model
+  calls again for a dropped result runs again, under its new turn.
 - **Each call's arguments.** ``model_kwargs`` is a dict that goes with every
   model call, or a function, or a coroutine function, of the agent's id and
   its messages that returns one call's: as a thinking budget for an agent's
   decision calls. It is called once per model call, after ``trim``, with the
   history the call sends without the system prompt, which it must not change.
+- **An inbox.** ``inbox``, a function or a coroutine function of the agent's
+  id, is called before each model call, before ``trim``. The messages it
+  returns, strings as user messages, join the agent's history there: how a
+  person steers an agent while it runs. It returns each message once; one
+  that raises fails the agent's run. An inbox that may give a message again,
+  as one that gives its messages at least once across processes, gives it as
+  ``InboxMessage(key, message)``: the agent takes each key once. The keys it
+  has taken go with its history: in its saved state, in its output
+  (``LoopOutput.read``) and in each ``Interruption``, and an input
+  ``{"messages": [...], "read": [...]}`` starts a run with them. A message
+  whose key the history holds already is left out.
 - **Interrupts.** An inline tool that raises ``Interrupt(value)`` stops its
   agent: the host ends it as interrupted, with an ``Interruption`` that holds
-  the value, the call and the history. The store keeps nothing of it.
+  the value, the call and the history. The store keeps nothing of it, but in
+  a conversation. When
+  the same reply's task tools suspend, the agent suspends first; once the
+  tasks have ended, the interrupting tool is called again, and stops it then,
+  with the tasks' results in the history.
+- **Conversations.** An agent whose input is a ``Turn``
+  (``flowgentic.tools.conversations``), as a transport that keeps
+  conversations gives a called run, runs one message of a conversation. The
+  loop reads the conversation's state, its messages, from the store with one
+  get, under ``conversation_key(agent, conversation)``; it goes on from there
+  with the message as a user message, or from the start with none saved. When
+  the turn ends, finished or interrupted, it puts the state back with one put,
+  before the run ends. A turn that fails or is cancelled leaves the state as
+  the last turn left it. A turn that suspends saves its own state, as any
+  agent does, between. If the last turn was interrupted, the message is the
+  answer: it becomes the result of the tool call that raised ``Interrupt``,
+  and the agent goes on from there, rather than from a new user message,
+  which a server would refuse while a call has no result. The reply's other
+  calls all have their results by then, as an agent suspends on its tasks
+  before an interrupt stops it; another call that raised ``Interrupt`` runs
+  again, and asks again. ``max_model_calls`` counts the calls of each
+  message, an answer included, on its own.
+  ``forget(agent, conversation)`` deletes the state.
 - **Accounting and telemetry.** The agent's states are counted as the host's
   other parts count them: model calls (through the fleet, or around a
   transport's call), waits on tasks, calls to the tool service, inline tools
@@ -104,7 +179,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields
 from functools import partial
 from typing import Any
 
@@ -112,19 +187,30 @@ from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel, ValidationError, create_model
 
 from flowgentic import _agents, _telemetry
-from flowgentic._agents import AgentState, ToolSetupError
+from flowgentic._agents import AgentState, ModelCallLimitExceeded, ToolSetupError
 from flowgentic.fleet import Fleet, Reply, _as_transport, _complete
 from flowgentic.fleet._transport import _sendable
-from flowgentic.host import Agent, Finished, Interrupted, Step, Suspended
+from flowgentic.host import (
+	Agent,
+	Finished,
+	Interrupted,
+	StateNotSaved,
+	Step,
+	Suspended,
+)
 from flowgentic.store import KeyValueStore, MemoryStore
-from flowgentic.tools import McpTool, TaskTool, ToolRuntime
+from flowgentic.tools import AgentTool, McpTool, TaskTool, ToolRuntime, Turn
+from flowgentic.tools.conversations import TurnOrder, conversation_key
 
 __all__ = [
+	"DROPPED",
+	"InboxMessage",
 	"Interrupt",
 	"Interruption",
 	"LoopOutput",
 	"LoopRunner",
 	"ModelCallLimitExceeded",
+	"prune_results",
 ]
 
 log = logging.getLogger(__name__)
@@ -136,31 +222,95 @@ ANSWERED = "Answer recorded."
 NOT_RUN = "Error: this call was not run: the conversation went on without its result."
 
 Trim = Callable[[list[dict]], Sequence[dict] | Awaitable[Sequence[dict]]]
+Rebuild = Trim
+
+DROPPED = (
+	"[This result was left out when the agent resumed in a new process; your "
+	"replies after it used it.]"
+)
+"""What ``prune_results`` leaves of an older tool result."""
+
+
+def prune_results(messages: list[dict]) -> list[dict]:
+	"""A ``rebuild`` for ``LoopRunner``: ``messages`` with the content of
+	each tool result before the last model reply replaced by ``DROPPED``. The
+	task, every reply, and the results of the last reply's calls, which the
+	agent resumes on, are kept whole, and each tool call keeps a result."""
+	last = max(
+		(i for i, m in enumerate(messages) if m.get("role") == "assistant"),
+		default=-1,
+	)
+	return [
+		{**m, "content": DROPPED}
+		if i < last and m.get("role") == "tool" and m.get("content") != DROPPED
+		else m
+		for i, m in enumerate(messages)
+	]
+
+
+Inbox = Callable[[str], Sequence[Any] | Awaitable[Sequence[Any]]]
 ModelKwargs = Callable[
 	[str, list[dict]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]
 ]
 
 
 @dataclass(frozen=True, slots=True)
+class InboxMessage:
+	"""A message an inbox gives with a key of its own, such as the command
+	that sent it: the agent takes it once, however often the inbox gives it.
+	``message`` is any message the inbox could give alone: a string, as a user
+	message, or a message."""
+
+	key: str
+	message: Any
+
+
+@dataclass(frozen=True, slots=True)
 class LoopOutput:
 	"""A finished agent's output: its messages, the validated answer when the
-	runner has a ``response_format``, and its model calls."""
+	runner has a ``response_format``, its model calls, and the keys of the
+	inbox's messages its history holds (``InboxMessage``)."""
 
 	messages: list[dict]
 	structured_response: Any = None
 	model_calls: int = 0
+	read: tuple[str, ...] = ()
+
+	def __setstate__(self, state: Sequence[Any]) -> None:
+		_set_state(self, state)
 
 
 @dataclass(frozen=True, slots=True)
 class Interruption:
 	"""Why an agent stopped: the value its tool raised ``Interrupt`` with, the
-	tool call (in the reply's ``tool_calls`` format), and the agent's messages
-	then, in which that call has no result."""
+	tool call (in the reply's ``tool_calls`` format), the agent's messages
+	then, in which that call has no result, and the keys of the inbox's
+	messages they hold (``InboxMessage``)."""
 
 	value: Any
 	tool_call: dict
 	messages: list[dict]
 	model_calls: int
+	read: tuple[str, ...] = ()
+
+	def __setstate__(self, state: Sequence[Any]) -> None:
+		_set_state(self, state)
+
+
+def _set_state(obj: object, state: Sequence[Any]) -> None:
+	"""Set a frozen dataclass's fields from its pickled ``state``, their
+	values in order: the fields a pickle made before they were added lacks
+	take their defaults."""
+	for i, f in enumerate(fields(obj)):
+		if i < len(state):
+			value = state[i]
+		elif f.default is not MISSING:
+			value = f.default
+		elif f.default_factory is not MISSING:
+			value = f.default_factory()
+		else:
+			raise TypeError(f"a pickled {type(obj).__name__} lacks {f.name}")
+		object.__setattr__(obj, f.name, value)
 
 
 class Interrupt(Exception):  # noqa: N818  # a signal, as LangGraph's interrupt
@@ -170,10 +320,6 @@ class Interrupt(Exception):  # noqa: N818  # a signal, as LangGraph's interrupt
 	def __init__(self, value: object = None) -> None:
 		super().__init__(value)
 		self.value = value
-
-
-class ModelCallLimitExceeded(RuntimeError):  # noqa: N818
-	"""An agent needed more model calls than its runner's ``max_model_calls``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +350,7 @@ class _Result:
 	"""What one tool call gave: a result for the model (an error or not), a task
 	to wait on, an interrupt, or a structured answer."""
 
-	__slots__ = ("message", "error", "wait", "interrupt", "answer")
+	__slots__ = ("message", "error", "wait", "interrupt", "answer", "call")
 
 	def __init__(
 		self,
@@ -213,12 +359,22 @@ class _Result:
 		wait: tuple[str, str] | None = None,
 		interrupt: Interrupt | None = None,
 		answer: BaseModel | None = None,
+		call: dict | None = None,
 	) -> None:
 		self.message = message
 		self.error = error
 		self.wait = wait
 		self.interrupt = interrupt
 		self.answer = answer
+		self.call = call  # a call to another agent that suspends: what to save
+
+
+# The state ``LoopRunner.saved`` read, for the resume that follows it in the
+# same task: (runner, task, agent id, state). A task started meanwhile copies
+# the context, but is not the task that read it.
+_READ: contextvars.ContextVar[tuple[Any, Any, str, dict] | None] = (
+	contextvars.ContextVar("flowgentic_loop_read", default=None)
+)
 
 
 class LoopRunner:
@@ -233,11 +389,14 @@ class LoopRunner:
 	``max_tokens``; given as a function of the agent's id and its messages,
 	they are that function's for each call. With a fleet, ``reserve`` and
 	``meta`` among them are the fleet's (``Fleet.ainvoke``). ``response_format``,
-	``max_model_calls`` and ``trim``: see the module's docstring.
+	``max_model_calls``, ``trim``, ``rebuild`` and ``inbox``: see the module's
+	docstring.
 	``store_threads``: the threads that call a store without async calls, off
 	the event loop, up to that many calls at once: such a store must be safe to
 	call from several threads (``KeyValueStore``). 0 calls it on the event loop,
 	one call at a time, as for a store whose calls never wait.
+	``conversation_prefix``: the start of the keys of conversations' states
+	(``conversation_key``).
 	"""
 
 	def __init__(
@@ -251,9 +410,12 @@ class LoopRunner:
 		response_format: type[BaseModel] | None = None,
 		max_model_calls: int = 25,
 		trim: Trim | None = None,
+		rebuild: Rebuild | None = None,
 		model_kwargs: Mapping[str, Any] | ModelKwargs | None = None,
 		key_prefix: str = "loop/",
 		store_threads: int = 8,
+		inbox: Inbox | None = None,
+		conversation_prefix: str = "conversation/",
 	) -> None:
 		if max_model_calls < 1:
 			raise ValueError("max_model_calls must be at least 1")
@@ -277,17 +439,23 @@ class LoopRunner:
 		self.response_format = response_format
 		self.max_model_calls = max_model_calls
 		self.trim = trim
+		self.rebuild = rebuild
+		self.inbox = inbox
 		self.model_kwargs: dict | ModelKwargs = (
 			model_kwargs
 			if callable(model_kwargs) and not isinstance(model_kwargs, Mapping)
 			else dict(model_kwargs or {})
 		)
 		self.key_prefix = key_prefix
+		self.conversation_prefix = conversation_prefix
+		self._turns = TurnOrder()
 		# In each task's turn, with the number of the agent's run, so that two
 		# runners in one process, whose agents may share ids and call ids, never
 		# share a task, through a runtime or the host's registrations; nor two
-		# runs of one agent id, as a server's for two messages.
-		self._token = uuid.uuid4().hex[:8]
+		# runs of one agent id, as a server's for two messages. In full: an agent
+		# call's key is its message's id at a callee that many processes reach,
+		# whose agents may share ids too.
+		self._token = uuid.uuid4().hex
 		self._runs = itertools.count()
 		self._system = (
 			None
@@ -295,17 +463,17 @@ class LoopRunner:
 			else {"role": "system", "content": system_prompt}
 		)
 
-		self._tools: dict[str, TaskTool | McpTool | _Inline] = {}
+		self._tools: dict[str, TaskTool | McpTool | AgentTool | _Inline] = {}
 		self._arg_schemas: dict[str, Any] = {}
 		schemas: list[dict] = []
 		for tool in tools:
-			if isinstance(tool, (TaskTool, McpTool)):
+			if isinstance(tool, (TaskTool, McpTool, AgentTool)):
 				if runtime is None:
 					raise ValueError(
-						f"{tool.name} is a task or MCP tool: the runner needs a "
-						"ToolRuntime (runtime=...)"
+						f"{tool.name} is a task, MCP or agent tool: the runner needs "
+						"a ToolRuntime (runtime=...)"
 					)
-				if isinstance(tool, TaskTool):
+				if isinstance(tool, (TaskTool, AgentTool)):
 					runtime.check(tool)  # set up wrong: fails here, not in an agent
 				schema = tool.args_schema
 				if schema is None and isinstance(tool, TaskTool):
@@ -362,20 +530,101 @@ class LoopRunner:
 		"""The store key of an agent's saved state."""
 		return f"{self.key_prefix}{agent_id}"
 
+	def conversation_key(self, agent_id: str, conversation: str) -> str:
+		"""The store key of a conversation's state: ``conversation_prefix``,
+		the agent's id and the conversation's, with ``/`` between them, and
+		each ``/`` or ``%`` in them written ``%2F`` or ``%25``."""
+		return conversation_key(self.conversation_prefix, agent_id, conversation)
+
 	# --- the Runner protocol ---------------------------------------------------------
 
 	async def start(self, agent: Agent) -> Step:
-		"""Run the agent from its input until it ends, suspends or stops."""
+		"""Run the agent from its input until it ends, suspends or stops; a
+		``Turn`` from its conversation's state."""
+		self._take_read(agent.id)
 		await self._settled(agent.id)
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
+			return await self._turn(agent.id, agent.input)
 		messages = _answer_skipped(_messages(agent.input))
+		stable = self._stable_token(agent.id)
+		token = stable or f"{self._token}-{next(self._runs)}"
+		return await self._run(
+			agent.id, messages, 0, token, replay=stable, read=_read_of(agent.input)
+		)
+
+	def _stable_token(self, agent_id: str) -> str | None:
+		"""The campaign's token for the agent's turns in this run
+		(``Campaign.take_token``): only if its host records it in the campaign
+		the runtime keeps, and no earlier run of the agent in this process
+		took it."""
+		campaign = _agents.campaign()
+		if campaign is None or campaign is not getattr(self.runtime, "campaign", None):
+			return None
+		return campaign.take_token(agent_id)
+
+	async def _turn(self, agent_id: str, turn: Turn) -> Step:
+		"""One message of a conversation: its state read back, the message
+		added, or given as the answer the last turn asked for, and the loop
+		run on."""
+		key = self.conversation_key(turn.agent_id, turn.conversation)
+		await self._turns.enter(key, agent_id)  # a cancelled turn's run ends first
+		await self._settled(_conversation(key))  # and a put it left on its way
+		state = None
+		if turn.last != "new":  # a new one has nothing saved
+			state = await self._stored("get", key, None)
+			self.store_gets += 1
+		said = turn.message if turn.input is None else turn.input
 		token = f"{self._token}-{next(self._runs)}"
-		return await self._run(agent.id, messages, 0, token)
+		if state is None:
+			return await self._run(
+				agent_id, _answer_skipped(_messages(said)), 0, token, turn=turn
+			)
+		messages = state["messages"]
+		read = list(state.get("read") or ())
+		asking = state.get("asking") or ()
+		if asking and not turn.answers:
+			# A new request, not the answer: each question goes unanswered.
+			messages.extend(
+				{"role": "tool", "tool_call_id": call_id, "content": NOT_ANSWERED}
+				for call_id in asking
+			)
+			asking = ()
+		if not asking:
+			messages.extend(_answer_skipped(_messages(said)))
+			return await self._run(agent_id, messages, 0, token, turn=turn, read=read)
+		# The answer: the result of the call that asked, and the agent goes on
+		# from there, with the model calls of a message of its own. The reply's
+		# other calls have their results, but those that asked too, which run
+		# again and ask.
+		messages.append(
+			{"role": "tool", "tool_call_id": asking[0], "content": _text(turn.message)}
+		)
+		i, made, _ = _pending(messages)
+		_order(messages, i, made)
+		return await self._run(agent_id, messages, 0, token, turn=turn, read=read)
+
+	async def forget(self, agent_id: str, conversation: str) -> None:
+		"""Delete a conversation's state, once its last turn's run has ended,
+		and a put a cancelled turn left on its way; nothing if it has none."""
+		key = self.conversation_key(agent_id, conversation)
+		await self._turns.ended(key)
+		await self._settled(_conversation(key))
+		await self._stored("delete", key)
+		self.store_deletes += 1
 
 	async def resume(self, agent: Agent, done: dict[str, Any]) -> Step:
 		"""Read the agent's state back and run it on; its tasks have ended."""
-		await self._settled(agent.id)
-		state = await self._stored("get", self.key(agent.id), None)
-		self.store_gets += 1
+		if isinstance(agent.input, Turn):
+			_agents.set_conversation(agent.input.conversation)
+		state = self._take_read(agent.id)
+		# A state ``saved`` read starts a run of its own; any other resume goes
+		# on with the run that suspended.
+		new_run = state is not None
+		if state is None:
+			await self._settled(agent.id)
+			state = await self._stored("get", self.key(agent.id), None)
+			self.store_gets += 1
 		if state is None:
 			raise RuntimeError(
 				f"agent {agent.id!r} has no saved state under {self.key(agent.id)!r}: "
@@ -383,10 +632,70 @@ class LoopRunner:
 				"same ids, give each runner its own key_prefix"
 			)
 		# Its state is in the store, whichever runner saved it; its tasks are
-		# keyed by that runner's token, saved with it.
+		# keyed by the token saved with it.
 		self._saved.add(agent.id)
 		token = state.get("token", self._token)
-		return await self._run(agent.id, state["messages"], state["model_calls"], token)
+		# A state saved without its runner's token: the run's token begins with it.
+		other = state.get("runner", token.split("-", 1)[0]) != self._token
+		fresh = replay = None
+		if other or new_run:
+			# Saved by another runner, maybe in a process that has ended, or by an
+			# earlier run of this one: what its pending tasks gave may be in the
+			# runtime's campaign, and the turns from here on take this run's
+			# token, so that their keys never meet those of turns an earlier run
+			# in this process made after it saved this state. In a campaign it
+			# is the agent's own, and the turns find the tasks they ran before.
+			if not isinstance(agent.input, Turn):
+				replay = self._stable_token(agent.id)
+			fresh = replay or f"{self._token}-{next(self._runs)}"
+		return await self._run(
+			agent.id,
+			state["messages"],
+			state["model_calls"],
+			token,
+			state.get("agent_tasks") or {},
+			agent.input if isinstance(agent.input, Turn) else None,
+			fresh=fresh,
+			other=other,
+			replay=replay,
+			read=list(state.get("read") or ()),
+		)
+
+	async def discard(self, agent_id: str) -> None:
+		"""Delete the agent's saved state, if the store holds one, so that it
+		starts from its input: a host with a campaign does so for an agent
+		reopened to start again (``AgentRecord.restart``)."""
+		_READ.set(None)
+		await self._settled(agent_id)
+		await self._stored("delete", self.key(agent_id))
+		self.store_deletes += 1
+
+	async def saved(self, agent_id: str) -> bool:
+		"""Whether the store holds the agent's state, saved at its last
+		suspension, by this runner or by another on the same store: a host
+		with a campaign resumes the agent if so, and starts it if not. It
+		reads the state, and the ``resume`` or ``start`` that follows it in
+		the same task takes it: a store that fails, fails here, before the
+		agent runs. The state read stays in the task's context, for that
+		call only."""
+		_READ.set(None)
+		await self._settled(agent_id)
+		state = await self._stored("get", self.key(agent_id), None)
+		self.store_gets += 1
+		if state is None:
+			return False
+		_READ.set((self, asyncio.current_task(), agent_id, state))
+		return True
+
+	def _take_read(self, agent_id: str) -> dict | None:
+		"""The state ``saved`` read for this agent in this task, once."""
+		read = _READ.get()
+		if read is None:
+			return None
+		_READ.set(None)
+		runner, task, read_id, state = read
+		mine = runner is self and task is asyncio.current_task() and read_id == agent_id
+		return state if mine else None
 
 	def close(self) -> None:
 		"""End the threads that run sync inline tools and call the store, once
@@ -522,10 +831,54 @@ class LoopRunner:
 	# --- the loop --------------------------------------------------------------------
 
 	async def _run(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		tasks: Mapping[str, dict] | None = None,
+		turn: Turn | None = None,
+		*,
+		fresh: str | None = None,
+		other: bool = False,
+		replay: str | None = None,
+		read: list[str] | None = None,
 	) -> Step:
+		"""Run the agent from its messages. ``turn``: a conversation's, whose
+		state is put as the run ends (``_keep``). ``fresh``: for a new run of
+		a saved state, the token of the turns after its pending calls.
+		``other``: another runner saved the state: ``rebuild`` rebuilds it, and
+		the runtime recalls its pending calls (``ToolRuntime.recall``).
+		``replay``: the campaign's token for the agent and this process's
+		epoch, which its turns take: its model calls find the tasks the same
+		turns ran in earlier processes. ``read``: the keys of the inbox's
+		messages the history holds (``InboxMessage``), which the run adds to."""
+		read = [] if read is None else read
 		try:
-			step = await self._loop(agent_id, messages, calls, token)
+			if other:
+				if self.rebuild is not None:
+					messages = await self._rebuilt(messages)
+				await self._recall(agent_id, messages, calls, token)
+			kept = None
+			if replay is not None:
+				campaign = getattr(self.runtime, "campaign", None)
+				if campaign is not None and campaign.epoch > 1:
+					kept = (
+						await self.runtime.kept_turns(
+							agent_id, replay.rsplit(".", 1)[0]
+						)
+						or None
+					)
+			step = await self._loop(
+				agent_id, messages, calls, token, tasks or {}, read, fresh, kept
+			)
+			if turn is not None and not isinstance(step, Suspended):
+				await self._keep(turn, step)
+		except StateNotSaved:
+			# Its last saved state stays, for the process it resumes in.
+			self._saved.discard(agent_id)
+			self._tell_fleet(agent_id)
+			raise
 		except Exception:
 			await self._finish(agent_id)
 			raise
@@ -538,21 +891,40 @@ class LoopRunner:
 		return step
 
 	async def _loop(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		tasks: Mapping[str, dict],
+		read: list[str],
+		fresh: str | None = None,
+		kept: dict[int, list[str]] | None = None,
 	) -> Step:
+		"""Run the agent's turns. ``read``: the keys of the inbox's messages
+		the history holds, which the inbox adds to. ``fresh``: the token of the
+		turns after the pending calls, for a new run of a saved state.
+		``kept``: the keys of the tasks the campaign keeps of the turns to
+		come, by turn, which their calls may find again
+		(``ToolRuntime.recall_turn``)."""
 		i, made, pending = _pending(messages)
 		while True:
 			if pending:
 				step = await self._tools_turn(
-					agent_id, messages, calls, token, i, made, pending
+					agent_id, messages, calls, token, i, made, pending, tasks, read
 				)
+				tasks = {}  # the task ids saved for the calls that suspended
 				if step is not None:
 					return step
+			if fresh is not None:
+				token, fresh = fresh, None
 			if calls >= self.max_model_calls:
 				raise ModelCallLimitExceeded(
 					f"agent {agent_id!r} reached its limit of {calls} model calls "
 					"without an answer"
 				)
+			if self.inbox is not None:
+				messages.extend(await self._inboxed(agent_id, read))
 			if self.trim is not None:
 				messages = await self._trimmed(messages)
 			reply = await self._ask(agent_id, messages)
@@ -561,15 +933,67 @@ class LoopRunner:
 			messages.append(reply.message())
 			i, made = len(messages) - 1, _calls_of(reply, messages[-1])
 			pending = made
+			if kept:
+				# This turn's kept tasks, if any; earlier turns' will not come again.
+				here = kept.pop(calls, None)
+				for n in [n for n in kept if n < calls]:
+					del kept[n]
+				if here and made:
+					await self._found_again(agent_id, f"{token}-{calls}", made, here)
 			if made:
 				continue
 			if self._answer is None:
-				return Finished(LoopOutput(messages, None, calls))
+				return Finished(LoopOutput(messages, None, calls, tuple(read)))
 			answer = self._parse(reply)
 			if answer is not None:
-				return Finished(LoopOutput(messages, answer, calls))
+				return Finished(LoopOutput(messages, answer, calls, tuple(read)))
 			nudge = f"Answer by calling the {self._answer} tool, on its own."
 			messages.append({"role": "user", "content": nudge})
+
+	async def _inboxed(self, agent_id: str, read: list[str]) -> list[dict]:
+		"""The messages the inbox holds for the agent, as OpenAI-format
+		messages, but those whose key ``read`` holds (``InboxMessage``): the
+		others' keys join it."""
+		out = self.inbox(agent_id)
+		if inspect.isawaitable(out):
+			out = await out
+		if isinstance(out, (str, InboxMessage)):  # one message
+			out = [out]
+		if not out:
+			return []
+		taken = []
+		for item in out:
+			if not isinstance(item, InboxMessage):
+				taken.append(item)
+			elif item.key not in read:
+				read.append(item.key)
+				taken.append(item.message)
+		return _messages(taken) if taken else []
+
+	async def _rebuilt(self, messages: list[dict]) -> list[dict]:
+		out = self.rebuild(messages)
+		if inspect.isawaitable(out):
+			out = await out
+		return list(out)
+
+	async def _found_again(
+		self, agent_id: str, scope: str, made: list[_Call], kept: list[str]
+	) -> None:
+		"""Have the runtime read back, for a model call made again, what the
+		campaign kept of the tasks the same turn made before: its task calls
+		with the same tool and arguments run nothing."""
+		calls = []
+		for call in made:
+			tool = self._tools.get(call.name)
+			if not isinstance(tool, TaskTool) or call.args is None:
+				continue
+			try:
+				args = _validate(self._arg_schemas[call.name], call.args)
+			except ValidationError:
+				continue  # the call fails, without a task
+			calls.append((tool, call.id, args))
+		if calls:
+			await self.runtime.recall_turn(agent_id, scope, calls, kept)
 
 	async def _trimmed(self, messages: list[dict]) -> list[dict]:
 		out = self.trim(messages)
@@ -622,14 +1046,16 @@ class LoopRunner:
 		i: int,
 		made: list[_Call],
 		pending: list[_Call],
+		saved: Mapping[str, dict],
+		read: list[str],
 	) -> Step | None:
 		scope = f"{token}-{calls}"  # the same when the agent resumes
 		alone = len(made) == 1
 		if len(pending) == 1:
-			results = [await self._call(agent_id, scope, pending[0], alone)]
+			results = [await self._call(agent_id, scope, pending[0], alone, saved)]
 		else:
 			tasks = [
-				asyncio.ensure_future(self._call(agent_id, scope, call, alone))
+				asyncio.ensure_future(self._call(agent_id, scope, call, alone, saved))
 				for call in pending
 			]
 			try:
@@ -641,6 +1067,7 @@ class LoopRunner:
 				await asyncio.gather(*tasks, return_exceptions=True)
 				raise
 		waits: list[tuple[str, str]] = []
+		sent: dict[str, dict] = {}  # the calls to other agents that wait
 		stops: list[Interruption] = []
 		answer = None
 		for call, result in zip(pending, results, strict=True):
@@ -651,27 +1078,39 @@ class LoopRunner:
 					self.tool_errors += 1
 			if result.wait is not None:
 				waits.append(result.wait)
+				if result.call is not None:
+					sent[result.wait[1]] = result.call
 			if result.interrupt is not None:
 				stops.append(
-					Interruption(result.interrupt.value, call.raw, messages, calls)
+					Interruption(
+						result.interrupt.value, call.raw, messages, calls, tuple(read)
+					)
 				)
 			if result.answer is not None:
 				answer = result.answer
 		_order(messages, i, made)
+		if waits:
+			# Tasks first: an agent never ends interrupted with tasks in flight.
+			# Its interrupted calls have no result yet, so they run again once
+			# the tasks have ended, and stop it then.
+			await self._save(agent_id, messages, calls, token, sent, read)
+			return Suspended(tuple(waits))
 		if stops:
 			self.interrupts += 1
 			return Interrupted(tuple(stops))
-		if waits:
-			await self._save(agent_id, messages, calls, token)
-			return Suspended(tuple(waits))
 		if answer is not None:
-			return Finished(LoopOutput(messages, answer, calls))
+			return Finished(LoopOutput(messages, answer, calls, tuple(read)))
 		return None
 
 	# --- one tool call ---------------------------------------------------------------
 
 	async def _call(
-		self, agent_id: str, scope: str, call: _Call, alone: bool
+		self,
+		agent_id: str,
+		scope: str,
+		call: _Call,
+		alone: bool,
+		saved: Mapping[str, dict],
 	) -> _Result:
 		if call.args is None:
 			error = call.error or "not valid JSON"
@@ -695,6 +1134,8 @@ class LoopRunner:
 			return await self._task(agent_id, scope, call, tool, args)
 		if isinstance(tool, McpTool):
 			return await self._service(agent_id, scope, call, tool, args)
+		if isinstance(tool, AgentTool):
+			return await self._agent_call(agent_id, scope, call, tool, args, saved)
 		return await self._inline(call, tool, args)
 
 	async def _inline(self, call: _Call, tool: _Inline, args: dict) -> _Result:
@@ -804,6 +1245,64 @@ class LoopRunner:
 				)
 		return _ok(call, value)
 
+	async def _agent_call(
+		self,
+		agent_id: str,
+		scope: str,
+		call: _Call,
+		tool: AgentTool,
+		args: dict,
+		saved: Mapping[str, dict],
+	) -> _Result:
+		"""A call to another agent. Suspending, the agent waits until the call is
+		sent, then suspends with the callee's task id and the seconds the call
+		has left, which its saved state keeps; resumed, it reads the reply, or
+		the runtime fetches it by that task id. Held, it waits for the reply in
+		memory."""
+		key = self.runtime.key(agent_id, call.id, scope)
+		kept = saved.get(key) or {}
+		try:
+			suspends = tool.suspends(agent_id, args)
+			job = self.runtime.call_agent(
+				tool,
+				agent_id,
+				call.id,
+				args,
+				scope=scope,
+				task_id=kept.get("task_id"),
+				deadline_s=kept.get("deadline_s"),
+			)
+		except ToolSetupError:
+			raise  # no transport: the agent fails
+		except Exception as exc:  # a suspend that raises: the model reads it
+			return _error(call, ERROR.format(error=repr(exc)))
+		if not job.done():
+			with _agents.activity(AgentState.TOOL_WAIT):
+				if suspends:
+					sent = self.runtime.sent(key)
+					await _agents.wait((job,), until=sent)
+					if not job.done():
+						out = {
+							"task_id": sent.result(),
+							"deadline_s": self.runtime.left(key),
+						}
+						return _Result(wait=(call.id, key), call=out)
+				else:
+					# Withdraws a call not admitted yet if the agent is stopped.
+					await _agents.wait((job,))
+		if job.cancelled():
+			return _error(call, f"{tool.name} failed: its call was cancelled")
+		error = job.exception()
+		if isinstance(error, ToolSetupError):  # the transport set up wrong
+			raise ToolSetupError(str(error)) from error
+		if error is not None:  # pragma: no cover - a call ends with a reply
+			return _error(call, f"{tool.name} failed: {type(error).__name__}: {error}")
+		try:
+			ok, value = tool.reads(job.result(), args)
+		except Exception as exc:
+			return _error(call, ERROR.format(error=repr(exc)))
+		return _ok(call, value) if ok else _error(call, value)
+
 	def _answer_call(self, call: _Call, alone: bool) -> _Result:
 		if not alone:
 			return _error(
@@ -822,11 +1321,102 @@ class LoopRunner:
 	# --- state -----------------------------------------------------------------------
 
 	async def _save(
-		self, agent_id: str, messages: list[dict], calls: int, token: str
+		self,
+		agent_id: str,
+		messages: list[dict],
+		calls: int,
+		token: str,
+		sent: Mapping[str, dict] | None = None,
+		read: list[str] | None = None,
 	) -> None:
 		await self._settled(agent_id)
-		state = {"messages": messages, "model_calls": calls, "token": token}
+		_READ.set(None)  # a state ``saved`` read is older than this one
+		state = {
+			"messages": messages,
+			"model_calls": calls,
+			"token": token,
+			"runner": self._token,
+		}
+		if read:
+			# The keys of the inbox's messages the history holds: a resume that
+			# is given one again leaves it out.
+			state["read"] = list(read)
+		if sent:
+			# The calls to other agents, by key: the callee's task id and the
+			# seconds left. A resume that finds no reply in the runtime fetches
+			# it by its task id, rather than send again.
+			state["agent_tasks"] = dict(sent)
 		key = self.key(agent_id)
+		try:
+			if not self._store_waits("put"):
+				self.store.put(key, state)
+			else:
+				put = self._store_call("put", key, state)
+				try:
+					await asyncio.shield(put)
+				except asyncio.CancelledError:
+					# Ended while its state went in: the state goes once it is in,
+					# and a new run of this id waits until it has (``_settled``).
+					# One that leaves the process keeps it, to resume elsewhere.
+					then = self._put_kept if _agents.leaving() else self._put_after_end
+					self._track(agent_id, put, then)
+					raise
+		except Exception as exc:
+			if not _agents.durable():
+				raise
+			# In a campaign, the state saved before stands: the agent leaves,
+			# to resume from it, rather than fail for the store's error.
+			raise StateNotSaved(
+				f"could not save agent {agent_id}'s state ({type(exc).__name__}: {exc})"
+			) from exc
+		self.store_puts += 1
+		self.suspensions += 1
+		self._saved.add(agent_id)
+		# An agent the host cancels or fails while it waits never comes back
+		# here: its state goes when the host ends it.
+		_agents.at_agent_end(agent_id, partial(self._abandoned, agent_id))
+
+	async def _recall(
+		self, agent_id: str, messages: list[dict], calls: int, token: str
+	) -> None:
+		"""Have the runtime read back what its campaign kept of the agent's
+		pending task calls (``ToolRuntime.recall``): a task that ended in the
+		process that saved the agent is then found, not run again."""
+		if self.runtime is None or getattr(self.runtime, "campaign", None) is None:
+			return
+		scope = f"{token}-{calls}"
+		recalls = []
+		for call in _pending(messages)[2]:
+			tool = self._tools.get(call.name)
+			if not isinstance(tool, TaskTool) or call.args is None:
+				continue
+			try:
+				args = _validate(self._arg_schemas[call.name], call.args)
+			except ValidationError:
+				continue  # the call fails again, without a task
+			recalls.append(
+				self.runtime.recall(tool, agent_id, call.id, args, scope=scope)
+			)
+		await asyncio.gather(*recalls)
+
+	async def _keep(self, turn: Turn, step: Step) -> None:
+		"""Put a conversation's state as its turn ended: its messages, and, for
+		a turn interrupted, the calls that asked, which the next message
+		answers. A put left on its way by a cancel lands: a later turn, and
+		``forget``, wait for it."""
+		if isinstance(step, Interrupted):
+			stops = step.interrupts
+			state = {
+				"messages": stops[0].messages,
+				"asking": [stop.tool_call.get("id") for stop in stops],
+			}
+			read = stops[0].read
+		else:
+			state = {"messages": step.output.messages}
+			read = step.output.read
+		if read:
+			state["read"] = list(read)
+		key = self.conversation_key(turn.agent_id, turn.conversation)
 		if not self._store_waits("put"):
 			self.store.put(key, state)
 		else:
@@ -834,16 +1424,9 @@ class LoopRunner:
 			try:
 				await asyncio.shield(put)
 			except asyncio.CancelledError:
-				# Ended while its state went in: the state goes once it is in, and
-				# a new run of this id waits until it has (``_settled``).
-				self._track(agent_id, put, self._put_after_end)
+				self._track(_conversation(key), put, _taken)
 				raise
 		self.store_puts += 1
-		self.suspensions += 1
-		self._saved.add(agent_id)
-		# An agent the host cancels or fails while it waits never comes back
-		# here: its state goes when the host ends it.
-		_agents.at_agent_end(agent_id, partial(self._abandoned, agent_id))
 
 	def _abandoned(self, agent_id: str) -> None:
 		if agent_id in self._saved:
@@ -862,10 +1445,19 @@ class LoopRunner:
 		the state in the store when the host returned, and a process that ended
 		next would lose the delete.
 		A put that is still on its way is not this state: ``_save`` follows it with
-		a delete of its own, in the background."""
+		a delete of its own, in the background. In a campaign the state goes once
+		its host has recorded the end, as in ``_finish``."""
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
+				if _agents.leaving():
+					# Not ended: its host stopped it to resume in another process,
+					# which reads this state back.
+					return
+				if _agents.durable() and _agents.at_agent_end(
+					agent_id, partial(self._delete, agent_id)
+				):
+					return  # once its host has recorded the end
 				try:
 					self.store.delete(self.key(agent_id))
 					self.store_deletes += 1
@@ -877,15 +1469,27 @@ class LoopRunner:
 	async def _finish(self, agent_id: str) -> None:
 		"""The agent ended by itself, finished or failed: delete its state off the
 		event loop, then tell the fleet. If this task is cancelled meanwhile, the
-		delete goes on all the same, and the fleet is told once."""
+		delete goes on all the same, and the fleet is told once. An agent that
+		leaves its host meanwhile has ended all the same: its end stands, and
+		the cancel is not raised, so that its host records the end rather than
+		a leave that its deleted state could not resume from. In a campaign the
+		state goes once its host has recorded the end (``_agents.durable``)."""
 		try:
 			if agent_id in self._saved:
 				self._saved.discard(agent_id)
+				if _agents.durable() and _agents.at_agent_end(
+					agent_id, partial(self._delete, agent_id)
+				):
+					return
 				call = self._delete(agent_id)
 				if call is not None:
 					# ``wait`` neither cancels the call with this task, nor raises its
 					# error: ``_deleted`` takes it.
-					await asyncio.wait({call})
+					try:
+						await asyncio.wait({call})
+					except asyncio.CancelledError:
+						if not _agents.leaving():
+							raise
 		finally:
 			self._tell_fleet(agent_id)
 
@@ -980,6 +1584,21 @@ class LoopRunner:
 		elif put.exception() is None:
 			self._delete(agent_id)
 
+	def _put_kept(self, agent_id: str, put: asyncio.Future, left: bool) -> None:
+		"""A put its agent left running when it left the process has ended: the
+		state stays, for the process the agent resumes in."""
+		if put.cancelled():
+			return  # with its loop: whether it went in is not known
+		error = put.exception()
+		if error is not None:
+			log.warning(
+				"could not save agent %s's state as it left the process (%s: %s): "
+				"it resumes from the state saved before, if any",
+				agent_id,
+				type(error).__name__,
+				error,
+			)
+
 	def _delete_failed(self, agent_id: str, exc: BaseException) -> None:
 		# The agent's own outcome stands; only its state stays behind.
 		self.delete_failures += 1
@@ -990,6 +1609,31 @@ class LoopRunner:
 			type(exc).__name__,
 			exc,
 		)
+
+
+NOT_ANSWERED = (
+	"not answered: the caller sent a new request in this conversation instead"
+)
+
+
+def _conversation(key: str) -> Any:
+	"""A conversation's key, as the runner tracks the puts its turns leave on
+	their way, beside agents' ids: never equal to one."""
+	return ("conversation", key)
+
+
+def _taken(_key: str, call: asyncio.Future, _left: bool) -> None:
+	"""A conversation's put that its turn left on its way has ended: take its
+	error, which nobody awaits."""
+	if not call.cancelled():
+		call.exception()
+
+
+def _text(value: object) -> str:
+	"""A message's content as text: a string as it is, anything else as JSON."""
+	if isinstance(value, str):
+		return value
+	return json.dumps(value, default=str, ensure_ascii=False)
 
 
 # --- messages ------------------------------------------------------------------------
@@ -1023,6 +1667,16 @@ def _messages(value: object) -> list[dict]:
 		else:
 			raise TypeError(f"not a message: {m!r}")
 	return out
+
+
+def _read_of(value: object) -> list[str]:
+	"""The keys of the inbox's messages an input history holds: its
+	``read``, for an input ``{"messages": [...], "read": [...]}``."""
+	if isinstance(value, dict) and "messages" in value:
+		read = value.get("read")
+		if isinstance(read, (list, tuple)):
+			return [k for k in read if isinstance(k, str)]
+	return []
 
 
 def _answer_skipped(messages: list[dict]) -> list[dict]:

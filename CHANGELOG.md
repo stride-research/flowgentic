@@ -9,24 +9,471 @@ predate this changelog, so their changes are not listed here.
 
 ## [Unreleased]
 
-One slow node no longer stalls every agent of a process: the store's calls wait
-off the event loop, and `RadexStore`'s async calls wait only for the manager
-of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
+### Added
+
+- **Remote agents, on RHAPSODY's agent contract** (`flowgentic.remote`,
+  experimental). `RemoteRunner(session, spec)` is an `AgentHost` runner whose
+  agents run in an engine behind RHAPSODY's engine-neutral agent contract
+  (`rhapsody.backends.agents`), such as Dragon's agents: the engine runs each
+  agent's model and tool calls, and Flowgentic owns the agent. The runner
+  starts each agent from its `AgentSpec`, sends each turn as an
+  `AITask(agent_id=...)` through the RHAPSODY `Session`, with a key that is
+  the same for every send of the turn, keeps the agent's turns in a store
+  (a campaign's, across processes), starts the agent again from its
+  conversation when its session ends, and stops it however it ends. Each
+  turn's usage is summed, and its model calls count towards the host's and
+  the campaign's. No RHAPSODY release has the contract yet: install it with
+  `pip install "flowgentic[rhapsody]" -r requirements-rhapsody-agents.txt`,
+  which pins RHAPSODY at a commit. See "Remote agents" in the docs.
+- **The tool bridge** (`flowgentic.remote.ToolBridge`, experimental, the
+  `mcp` extra). It serves a `ToolRuntime`'s task tools, MCP tools and inline
+  tools over MCP to the agents a `RemoteRunner` runs in an engine, one URL
+  per agent, which the agent's `AgentSpec.mcp_servers` names, with a bearer
+  token made fresh for each bridge. Each call runs as its agent, keyed by
+  the agent's turn in flight: a turn sent again, after its agent's session
+  ended, in a later run or in a campaign's later process, takes the tasks
+  its earlier calls ran rather than run them again, as does a call made
+  again in its turn after the engine's client gave up on it. Inline tools
+  run again. Errors go to the model as MCP results with `isError`.
+  `server()` gives each agent's `MCPServer` a `timeout` as long as a turn
+  (the bridge's `server_timeout`, 600 s by default, or the one its caller
+  passes, such as the agent's `turn_timeout`), since an engine may apply it
+  to each tool call, as Dragon's does, and RHAPSODY's 5 s default would cut
+  a task's call short.
+- **The front door: a campaign as an MCP server** (`flowgentic.door`, the
+  `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
+  `LoopRunner` to a harness such as Claude Code: tools to start agents, read
+  their status and results, message them, change the cap on live agents
+  within a ceiling, decide their escalations, and wait for the campaign's
+  events; resources that publish updates when they change; and a prompt on
+  how to drive the campaign. An agent escalates with `request_approval`, or any
+  inline tool that raises `Interrupt`; it holds no slot while it waits, and
+  goes on with the decision as its tool's result. An agent's model calls are
+  bounded across all its runs (`Door(..., max_model_calls=...)`, the
+  runner's limit by default), and an agent that should go on when the host's
+  queue is full waits in the door for room. Every command is an event, with
+  its actor. `examples/campaign-door/campaign.py` is a demo that Claude Code
+  can drive.
+- **A campaign's commands, its log and its holder**
+  (`flowgentic.campaign`). Any process that reaches a campaign's store
+  sends it a command, `Campaign.send(kind, actor=..., ...)`: `add` agents,
+  `message` an agent, `answer` one of its escalations, change `limits`
+  within the ceilings its author set, `cancel` an agent, or `wake` those
+  that have not ended. The process that runs the agents holds the campaign
+  with `Holder(campaign, host)`. It applies each command once, in the
+  order sent, even across a holder killed while it closes one, and logs its
+  outcome, or why it refused it. It gives each agent its messages through
+  its `LoopRunner`'s inbox, keeps them until the agent's next suspension or
+  end is recorded, and reopens an agent that has ended when a message, a
+  wake or the last decision of its escalations calls for it: the agent
+  starts again from what it goes on from (`AgentRecord.restart`), its
+  runner's saved state deleted (`LoopRunner.discard`,
+  `GraphRunner.discard`). A command whose store calls fail is tried again,
+  and refused at the third. With no host, a holder applies commands to the
+  records and keeps messages for the next host. The log (`Campaign.log`),
+  which only the holder writes, numbers its entries, writes them a few at a
+  time, and is read without listing; an entry it could not write is written
+  as `lost`. It also notes when agents start, resume, end, escalate and read
+  their messages. `AgentRecord.escalations()` gives an interrupted agent's
+  escalations by id (`escalation_id`), and `AgentRecord.decisions` their
+  answers until it goes on. A message reaches its agent at least once and
+  takes effect once: the holder gives it keyed by its command, the agent
+  takes each key once, and the keys its history holds go with it. A graph's
+  question, LangGraph's `interrupt()`, is an escalation by its interrupt's
+  id; once each is decided, the agent resumes its kept thread with
+  `Command(resume=...)` (`AgentRecord.answers`). Documented in "Commands,
+  the log and the holder" on the Campaigns page.
+- **One process holds a campaign at a time.** Each `Campaign.open` claims
+  the next epoch once, by a key the store creates only if it is absent
+  (`create`, now on `FileStore` and `MemoryStore`). A `Holder` keeps a lease
+  on the campaign (`ttl`, 60 s by default, renewed every third of it), and
+  `open` refuses another process while it is live (`CampaignHeld`), unless
+  told to take over (`Holder.start(take_over=True)`, `open(take_over=True)`).
+  A process taken over is stale: its writes raise `StaleEpoch`, at once on a
+  store that fences them, at its next renewal on a `FileStore`; its holder
+  stops and its agents leave. Of two processes that open at once, the later
+  claim wins, and the other mostly gets `CampaignHeld` before it writes. A
+  process that renews no lease for its `ttl` is stale too. `stop()` ends the
+  lease, even when the host fails to stop, and leaves the campaign to its
+  caller, who closes it (`Campaign.close()`, the last step of an
+  allocation's end) to end its threads. Documented in "Holding a
+  campaign, one process at a time" on the Campaigns page.
+- **A store on a service** (`flowgentic.store.service`).
+  `python -m flowgentic.store.service --root DIR` serves a `FileStore` to the
+  jobs of many machines; `ServiceStore(address, token_file=...)` is its
+  client, a `KeyValueStore` that creates keys only if absent and fences a
+  campaign's writes. A token guards it; values travel pickled and the
+  service never unpickles them. Nothing is encrypted: it listens on a
+  loopback address or a socket file (mode 0600), reached through an SSH
+  tunnel, and refuses any other address unless given `--allow-network`
+  (`allow_network=True`). The token comes only from its file. A client has
+  10 s to send the token, and the service keeps 1,024 connections at most.
+- `FileStore.create` on a filesystem with no hard links makes the key's file
+  only if absent, and takes it away if its write fails.
+- **The watcher** (`flowgentic.campaign.watch`).
+  `python -m flowgentic.campaign.watch --root DIR --campaign NAME job.sbatch
+  [sbatch's options]` submits a campaign's resume job with `sbatch` when
+  commands wait or agents have not ended, no process holds the campaign and
+  no job of it is queued or on its way; `--once` looks once, for `scrontab`
+  or cron. It applies the commands waiting first, with a `Holder` that has
+  no host, and logs `resume_job`. A job under whose epoch no agent's record
+  is written is lost (`resume_job_lost`); after three in a row the watcher
+  logs `resume_jobs_stopped` and submits no more until a `wake` command. The
+  job gets `FLOWGENTIC_CAMPAIGN`, `FLOWGENTIC_EPOCH` and `FLOWGENTIC_JOB_DIR`
+  in its environment. `examples/campaign-watch` has a resume job that leaves
+  before its time limit, and a script that sends commands. A holder with a
+  host keeps in the meta whether its runner reads messages and its cap on
+  live agents: a holder with no host refuses a message the last host's
+  runner would not read, and takes that cap as the ceiling of
+  `max_live_agents`. Each look closes the campaign objects it makes, so their
+  threads end with it.
+- A campaign's `max_model_calls` limit bounds each agent's model calls over
+  all its runs: the host stops the agent at its next model request with
+  `ModelCallLimitExceeded` (still `flowgentic.loop.ModelCallLimitExceeded`),
+  before it waits for a fleet's admission and not as the fleet's error.
+  `Campaign.limit(name)` gives a limit in force:
+  the value a `limits` command set, kept in the meta's `settings`, within
+  its ceiling.
+- `AgentHost.cancel(agent_id)` cancels a submitted agent by its id;
+  `AgentHost.holds(agent_id)` says whether the host holds it, live or
+  waiting; `AgentHost.running` says whether the host runs.
+- `LoopRunner(inbox=...)`: a function of the agent's id whose messages join
+  the agent's history before its next model call. An inbox that may give a
+  message again gives it as `InboxMessage(key, message)`: the agent takes
+  each key once. The keys it took are in `LoopOutput.read`,
+  `Interruption.read` and its saved state, and an input
+  `{"messages": [...], "read": [...]}` starts a run with them.
+- `AgentHost.max_live_agents` may change while the host runs, on its event
+  loop.
+- **Calls to other agents, as a tool kind.** `agent_tool()` declares a tool
+  the model calls as `call_agent(agent_id, message)`. It runs on
+  `ToolRuntime(agents=transport)`, beside task and MCP tools, on the agent
+  loop and on LangGraph. A call is keyed as a task call is, and the key is the
+  message's id, so a resume or a retry never sends it twice. With
+  `suspend=True` the caller suspends once its call is sent, and its saved
+  state holds the callee's task id, by which a resume fetches the reply, and
+  the seconds the call has left. Each call carries a hop count (0 from an
+  agent that no call started), refused at the runtime's `max_hops`, and the
+  seconds left of its caller's deadline. A sent call is cancelled at the
+  callee only when its caller gives it up: at its deadline, when its
+  transport fails it after the send, or when its caller's run is given up by
+  its own caller, so a cancel passes down a chain; a suspension, a host's
+  stop or the end of the event loop leave it running. A key is sent once
+  while the callee keeps its task: delivery is at least once. Calls are
+  admitted by the runtime's `TaskOrder`, end in an `AgentCallRecord` for its
+  listeners, and are `execute_tool` spans whose trace context goes with the
+  call. The transport is a protocol of three calls (`send`, `fetch`,
+  `cancel`); Flowgentic ships `InProcessAgents`, which runs each call as an
+  agent of a host in the same process, in a group of its slots if given
+  (`group="called"`), and a called run reads the call that started it with
+  `incoming()`. Chains of calls among one host's agents end when the callers
+  suspend, on a host with a group for called runs and `count_suspended=False`,
+  under its `max_suspended`; called runs that wait for their own calls in
+  place are not covered.
+- **Conversations: a called agent goes on from one message to the next.** A
+  call may name a conversation (`AgentCall.conversation`, A2A's context id),
+  and its reply names the one it went on with or started
+  (`AgentReply.conversation`). A serving transport keeps conversations with a
+  `Conversations(runner, idle_s=..., max_saved=...)` registry
+  (`InProcessAgents(host, conversations=...)`): each message runs as a turn
+  whose input is a `Turn`, and the runner reads the conversation's state from
+  its store, runs the turn and saves the state before the run ends. The agent
+  loop keeps the messages under `conversation/<agent>/<conversation>`, one get
+  and one put a message; `GraphRunner` keeps a LangGraph thread of that name.
+  - An agent that asks a question mid-tool-call (`Interrupt`, or
+    LangGraph's `interrupt()`) ends its turn as `input_required`; the next
+    message of the conversation is the answer, given to the tool call that
+    asked as its result, not as a new user message, with a count of model
+    calls of its own. On LangGraph, a task or call of the reply that asked is
+    found by its key, still running or ended, and not made again.
+  - One message at a time per conversation: a second one while a turn runs
+    gets `busy`, and nothing runs. The next turn after a cancelled one waits
+    for the cancelled run to end.
+  - A conversation idle for `idle_s` seconds is deleted, and `aclose()`
+    deletes them all at the campaign's end; a message that names a
+    conversation not kept gets `lost`. At most `max_saved` conversations are
+    kept, every call with a registry being one: past the bound, once the
+    expired ones are deleted, a new conversation gets `busy`.
+  - `agent_tool(conversations=True)` lets the model name a conversation
+    (`ConversationArgs`), and what it reads of a reply names the reply's.
+  - A turn's model calls through a fleet name the conversation as their
+    `chat` spans' `gen_ai.conversation.id`, the same over its turns; other
+    calls still name the agent.
+  - A transport without a registry runs every call afresh, as before: a
+    conversation the call names labels its lineage only, and the reply names
+    no conversation; a model that named one reads that the agent started
+    afresh.
+  - A transport across processes uses the registry: `begin` (with
+    `new=True`, under a conversation id of its own, as A2A's context id),
+    `turn` for the run's `Turn`, which says how the last turn ended, `end`
+    and `release`. A new conversation's turn reads nothing from the store;
+    on LangGraph, a turn reads the thread itself only after a question or a
+    turn that stopped. A `Turn` with `answers=False`, a new request rather
+    than the answer, closes a pending question as not answered.
+- `ToolRuntime.submit` and `call_agent`: a run that finds a task or call by
+  its key, running or ended, made by another run, registers it, so that it
+  can suspend on it or take its result.
+- **`saved_interrupt(key)`** in `flowgentic.langgraph`: a resumed run's
+  saved interrupt value, read from its checkpoint. An agent tool reads its
+  callee's task id from it when its runtime does not know the call.
+- **`ToolRuntime.knows(key)`**: whether the runtime has a task or an agent
+  call under a key.
+- **The lineage of called runs.** A run that an agent tool's call started
+  carries its caller's run id, the agent id the call named (its logical
+  agent, as distinct from its run id), its conversation, the call's hop
+  count and the call's key into its `AgentResult` (`caller`, `callee`,
+  `conversation`, `hops`, `call_key`), which its future and `on_done`
+  receive, and onto its `invoke_agent` span (`flowgentic.agent.caller`,
+  `gen_ai.agent.name`, `gen_ai.conversation.id`, `flowgentic.agent.hops`,
+  `flowgentic.agent.call.key`), which joins the caller's trace. The result
+  joins the caller's `AgentCallRecord` on the key. A run that no call
+  started has `None` and 0, and its span none of them; so has an agent that
+  a called run submits to a host itself. `Incoming` gains `agent_id`,
+  `conversation` and `key`, which `Incoming.of(call)` copies from the call,
+  so a transport across processes sets them from its message, as A2A's
+  agent id, context id and message id. `Incoming` now checks its fields: a
+  hop count that is not an `int` of 0 or more is a `ValueError`, an id that
+  is not a string a `TypeError`, an empty id is `None`, and the trace is
+  kept as a dict. `write_trace()` and `read_trace(carrier)` in
+  `flowgentic.tools` write the current trace context into the dict a
+  transport carries and read it back.
+- **Agents that call agents in one host.** When a host's agents call
+  other agents of the same host and wait for them, as a server's batch and
+  its A2A called runs do, two new `AgentHost` options keep callers from
+  holding every slot while their calls wait to start:
+  - **Groups of slots.** `groups={"called": 64}` gives the agents submitted
+    with `submit(agent, group="called")` 64 slots and a queue of their own,
+    beside the default group's `max_live_agents`. They never wait for the
+    default group's slots, behind its queue, or behind its stagger, which is
+    the default group's alone. `max_queued` bounds each group on its own.
+    This fixes calls one level deep, held or suspended.
+  - **Suspended agents give back their slots.** With
+    `count_suspended=False`, an agent holds no slot while it is suspended.
+    Once its tasks have ended, it takes its group's next free slot, before
+    any agent of the group starts. This fixes calls that call in turn, as
+    long as the callers suspend. An agent that waits for its call in place
+    keeps its slot. `max_suspended` bounds the agents that hold no slot at
+    once. Past it, an agent keeps its slot when it suspends, so calls can
+    deadlock again, and the host logs a warning, once each run or `start`.
+- `AgentHost.slots(group)` returns a `Slots`: the group's cap, and its
+  agents live, suspended with no slot, waiting to resume, and waiting to
+  start. A server reads it to refuse work when a group is busy.
+- `AgentResult.group` names the group an agent ran in (`None` for the
+  default group), so `on_done` can tell called runs from the batch.
+
+The defaults are unchanged: no groups, and a suspended agent keeps its slot,
+so at most `max_live_agents` agents are live, suspended ones included. A test
+runs the defaults through runs, indexed runs and started hosts, and compares
+every start, resume and end, and the event-loop pass it happened in, with a
+trace recorded from 0.7.1 (`tests/unit/scale/test_host_defaults.py`). One
+exception: under an eager task factory, an agent counts as live from its
+first, eager step, so `max_queued` can refuse an agent submitted there one
+agent sooner than 0.7.1 did.
+
+- **Campaigns: agents that outlive the batch job.** `flowgentic.campaign.Campaign`
+  keeps a small, durable record of a campaign's agents: for each, its last
+  suspension or how it ended, the tasks it waits on and its output; for each
+  task, its outcome. `AgentHost(campaign=...)` reads an agent's record before
+  it runs, so that in the next allocation an agent that ended is not run
+  again, one whose runner saved its state resumes from it, and any other
+  starts. `ToolRuntime(campaign=...)` keeps each task's outcome before its
+  agent is told, and `LoopRunner` has the runtime recall a resumed agent's
+  pending tasks (`ToolRuntime.recall`), so a task that ended is not run
+  again. Docs: "Campaigns".
+- **`FileStore`**, a key-value store on a directory, one file per key, written
+  with an atomic rename: it outlives the process and the allocation.
+  `FileStore.keys(prefix)` and `MemoryStore.keys(prefix)` list keys, sorted.
+- **`AgentHost.stop(leave=True)`** ends the host without ending its agents:
+  each leaves as `left`, its runner keeps its state, and its tasks run on,
+  so it can resume in another process. It ends a `run` too. In a campaign,
+  any cancel nobody asked for makes the agents leave as well (a host that
+  fails, a `run` cancelled from outside, an `async with` block that raises,
+  an event loop that ends with the host running); only `stop(drain=False)`
+  and a caller that cancels an agent's future end them as `cancelled`, and
+  the campaign records that end, for agents still waiting for a slot too.
+  `InProcessAgents` replies `lost` for a called run that left its host.
+- `AgentResult.recorded`: the result came from a campaign's record, and
+  nothing ran. `ToolRuntime.stats()` has `recalled`, the outcomes read back
+  from a campaign. `LoopRunner.saved(agent_id)`: whether the store holds an
+  agent's state; a runner may have one, and a host with a campaign resumes
+  an agent only when it says so.
+- **LangGraph agents resume across processes.** `GraphRunner.saved(agent_id)`
+  says whether the graph's checkpointer keeps the agent's thread, and a
+  campaign's host then resumes the agent from it: with a checkpointer on the
+  campaign's store (`KeyValueSaver(campaign.store)`), an agent suspended or
+  left in one process goes on in the next from its last checkpoint, rather
+  than start again from its input. Its task tools that interrupted run again
+  under the same keys, and have the runtime recall what the campaign kept of
+  their tasks (`recall_pending`): one that ended is not run again, and its
+  tool returns without suspending. A task tool's call still asks LangGraph
+  for its resume value in each run, which keeps the task's later interrupts
+  in their places; one whose task runs asks until LangGraph has no value
+  left for it, so a value meant for another call of a `ToolNode`, or kept
+  from another process, never makes it wait with its agent's slot. A thread whose
+  run finished, or stopped on another interrupt, ends its agent so without
+  running. Each checkpoint names its campaign (`CAMPAIGN_KEY` in its
+  metadata; both exported from `flowgentic.langgraph`), and `KeyValueSaver`
+  carries the name forward over a write with a plain config, and over a
+  fork (`as_node="__copy__"`), which takes the name of the checkpoint
+  it copies, the newest or an older kept one; either at no store call
+  after LangGraph's read of the checkpoint: a thread whose last
+  checkpoint names another campaign, or on `KeyValueSaver` none (a
+  thread made again outside the campaign), is deleted with a warning, and
+  the agent starts from its input. On another
+  checkpointer, a thread that names none is the campaign's if the campaign
+  records the agent as run and not ended. A checkpointer that cannot delete
+  threads fails the agent instead, naming itself and the thread. With
+  `delete_finished`, a campaign's thread goes once the host has recorded the
+  agent's end.
+- **Ids that outlive the process.** `Campaign.open()` gives a campaign a uid,
+  and `Campaign.token(agent_id)` a token for the agent, the same in every
+  process. The agent loop keys the turns of an agent its host records in the
+  campaign by that token and the process's epoch (`Campaign.take_token`):
+  a model call made again in a later process, as by an agent restarted from
+  its input, or resumed from an earlier state than the process before
+  reached, finds the tasks the same turn ran in earlier processes, matched
+  by tool and arguments (as JSON with sorted keys and sets; each kept task
+  answers one call, in the order they ended; a kept error is returned),
+  whatever ids
+  the model server gives the calls this time (`ToolRuntime.recall_turn`,
+  `ToolRuntime.kept_turns`, `Campaign.task_keys`); a key never names two
+  calls. A second run of an
+  agent id in one process, and a conversation's turn, key their turns by a
+  token of their own. The host warns when its campaign and its runtime's
+  are two objects.
+- **`LoopRunner(rebuild=...)`**: called once when the runner resumes an agent
+  from a state another runner saved, as in an earlier process, to rebuild
+  the history the first model call pays for in full; none by default.
+  `prune_results` drops the content of tool results older than the last
+  reply's (`DROPPED`).
+- **Model calls in the record.** `AgentRecord.model_calls` and
+  `AgentResult.model_calls` count an agent's model requests, one per
+  `MODEL_REQUEST` its runner reports (the agent loop and a fleet do): in a
+  campaign over every run and process, written with each record, and when
+  the agent leaves its process (`Campaign.left`).
+  `Campaign.open(limits=...)` keeps the campaign's limits in its meta, such
+  as a bound on each agent's model calls, for what steers it to check.
+- **`StateNotSaved`** (`flowgentic.host`): in a campaign, `LoopRunner` raises
+  it when its store fails to save an agent's state, and the host makes the
+  agent leave rather than fail, to resume from the state saved before.
+  Outside a campaign the agent fails with the store's error, as before.
+- In a campaign, the host records an agent's end after `on_done` (with its
+  `callback_error`, also in `AgentRecord`) and before the runner deletes the
+  agent's state, so a process killed between the two leaves the end.
+- `Door` refuses a host with a campaign: a door keeps its campaign in memory
+  for now.
+- **Agents over A2A** (`flowgentic.a2a`), through a2a-hpc's stable API
+  (`a2a_hpc.api`) alone. `A2AAgents(client)` is the transport of agent tools
+  over a2a-hpc's `AgentClient`: a call's key is the A2A message's id, its
+  conversation the context id, and its caller, hop count and trace go in
+  a2a-hpc's `CallMeta`, its deadline as the seconds it has left. `send`
+  returns once the endpoint has the task; a dropped wait never cancels the
+  callee; a fetch in another process asks the endpoint, and attaches to a
+  task still running. A reply names its conversation only with
+  `conversations=True`, for callees that keep them. `FlowgenticAgents(host)` serves an `AgentHost`'s
+  agents at an a2a-hpc endpoint, moved here from a2a-hpc: each message runs
+  in an `Incoming` made from its call, in a group of the host's slots if it
+  names one, with conversations if given a registry, and is refused as busy
+  when the host is full. a2a-hpc is not on PyPI yet, so there is no `a2a`
+  extra yet: `requirements-a2a.txt` installs it at the commit Flowgentic is
+  tested with, and a CI job runs the package's tests against it.
+
+### Changed
+
+- The `langgraph` extra requires `langgraph` 1.2.20 or later; it allowed
+  1.1.5. Earlier versions give every `interrupt()` of one task the same id,
+  so a campaign could not tell a tool's second question from its first.
+- The agent loop's key token is a full UUID rather than 8 hex digits: an
+  agent call's key is its message's id at a callee that many processes
+  reach.
+- `LoopRunner.resume` of an agent another runner saved, or a new run of an
+  agent this runner saved, gives the turns after its pending calls a token
+  of this run's (in a campaign, the agent's own with the epoch), so their
+  task keys never meet those of turns an earlier run in the process made
+  after it saved the agent. The state a suspension saves names the runner
+  that saved it.
+- `MemoryStore.keys()` returns its keys sorted, not in the order they were
+  put, and takes a prefix, as `FileStore.keys()` does.
+- `RadexStore`'s lanes (with a RaDEX that tells a key's manager): a freed
+  lane goes to one waiting call, the first to come of those whose lanes are
+  then all free, instead of waking every call that waits for it. Many calls
+  waiting for one manager cost one hand-off each: 4,000 took 37 s, and now
+  take a fraction of a second. A call made as a lane frees no longer takes it
+  ahead of the call it was handed to. A call on two managers (a tensor's
+  value and its metadata, or a delete) goes when both are free at once, so
+  while both have calls waiting, the later calls go first.
+
+### Fixed
+
+- `LoopRunner`: a reply whose task tools suspend and whose inline tool raises
+  `Interrupt` no longer ends the agent with its tasks, or its agent calls,
+  still running, unseen. The agent suspends on them first; once they have
+  ended, the interrupting tool is called again and stops it, with their
+  results in its history. A tool that raises `Interrupt` beside task tools
+  should be safe to call twice. `GraphRunner` still ends such an agent as
+  interrupted with its tasks running.
+- `AgentHost`: a suspended agent stays waiting (`TOOL_WAIT`) when a call that
+  its framework left running ends, such as another call of a `ToolNode` whose
+  one call suspended the agent. The agent was counted as working until it
+  resumed. While such a call runs, the agent counts as that call's state, as
+  it does outside a suspension.
+- `KeyValueSaver`: a fork (`as_node="__copy__"`) of a graph with a LangGraph
+  delta channel whose snapshot is older than the copied checkpoint no longer
+  raises `ValueError` when the saver no longer keeps the copied checkpoint's
+  parent, which is always so at `keep_last=1`. The fork takes the delta
+  history of the checkpoint it copies: a kept one with the same parent and
+  the same channel versions.
+
+## [0.7.2] - 2026-12-04
+
+Flowgentic imports with every opentelemetry-api its range allows, 1.46.0
+included, and no longer imports the Logs API's deprecated module.
+
+### Fixed
+
+- **Flowgentic imports with opentelemetry-api 1.46.** opentelemetry-api 1.46.0
+  (4 Dec 2026) made the version argument of the Logs API's `get_logger`
+  keyword-only, so importing `flowgentic.loop`, `flowgentic.tools`,
+  `flowgentic.host` or `flowgentic.acceptance` raised `TypeError: get_logger()
+  takes 1 positional argument but 2 were given`. 1.46.1, released the same day,
+  takes the version positionally again, but deprecates the module
+  `opentelemetry._logs`, which 0.7.1 imports: it warns, fails under
+  `-W error`, and breaks once OpenTelemetry removes the module. Flowgentic now
+  takes `get_logger` from the public `opentelemetry.logs` when it exists, with
+  the version by keyword, and from `opentelemetry._logs` before 1.46. A test
+  checks the keyword-only call; the suite passes on opentelemetry-api 1.43.0
+  (the lowest versions) and 1.46.1 (the lock, which moves to 1.46.1).
+
+## [0.7.1] - 2026-11-30
+
+Flowgentic's first release on PyPI: `pip install flowgentic`, with an extra
+for each path. One slow node no longer stalls every agent of a process: the
+store's calls wait off the event loop, and `RadexStore`'s async calls wait
+only for the manager of their key. Flowgentic installs beside RHAPSODY 0.8
+and AsyncFlow 0.8.
 
 ### Added
 
+- **Flowgentic is on PyPI.** `pip install flowgentic` installs the core, and
+  each path is an extra: `agents` (`rhapsody` and `mcp`), `rhapsody`, `mcp`,
+  `asyncflow`, `langgraph`, `openai` and `otlp`. RaDEX is not on PyPI, and no
+  extra installs it: `RadexStore` needs RaDEX's Python client, built from
+  source. A published GitHub release uploads the sdist and the wheel to
+  TestPyPI, then to PyPI, through PyPI's trusted publishing, with
+  attestations (`.github/workflows/publish.yml`).
+- The tools and live-dashboard pages say what RHAPSODY's telemetry keeps:
+  every event and span of its session, in memory, a few kilobytes a task,
+  with no bound in RHAPSODY 0.8. An application stops the telemetry it
+  started on an AsyncFlow engine once the engine has shut down, since the
+  engine's `shutdown()` does not stop it.
 - **`RadexStore`'s async calls.** `aget`, `aput`, `adelete`, `acontains`,
   `aput_tensor` and `aget_tensor` run on a pool of threads, each with a RaDEX
   client of its own (`RadexStore(..., clients=8)`, and `attach(..., clients=)`).
   With a RaDEX that tells a key's manager (`DragonClient.manager_of`), each of
   the dictionary's managers has a lane: one async call at a time per manager
   and event loop. A call on two managers (a tensor's value and its metadata)
-  takes both lanes at once, and waits for a busy one holding neither. A freed
-  lane goes to one waiting call, the first to come of those whose lanes are
-  then all free, so many calls waiting for one manager cost one hand-off each;
-  a call on two managers goes when both are free at once, so while both have
-  calls waiting, the later calls go first.
-  A manager that does not answer holds the calls for its own keys, one thread,
+  takes both lanes at once, and waits for a busy one holding neither. A
+  manager that does not answer holds the calls for its own keys, one thread,
   and at most one other lane, that of the call in flight; the others go on
   (`RadexStore.lanes` says whether the store has lanes). A call that is
   cancelled keeps its lanes until its thread's call ends, so a later call for
@@ -61,9 +508,8 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
 - Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8: the `rhapsody`
   and `examples` extras allow `rhapsody-py>=0.7,<0.9`, and the `asyncflow`
   extra `radical-asyncflow>=0.7,<0.9` (both were `<0.8`). The lock moves to
-  RHAPSODY 0.8.0, and CI runs the suite on it, and on 0.7.0 at the floor.
-  The suite passed on AsyncFlow's 0.8.0 release branch (`dc72a8b`), before
-  its release.
+  RHAPSODY 0.8.0 and AsyncFlow 0.8.0, and CI runs the suite on them, and on
+  RHAPSODY 0.7.0 and AsyncFlow 0.7.0 at the floor.
 - RHAPSODY 0.8's `start_telemetry()` no longer leaves its `session` span
   current in the caller's context, as 0.7's did. Without a span of the
   application's own around the run, the session is now a trace of its own,
@@ -99,6 +545,17 @@ of their key. Flowgentic installs beside RHAPSODY 0.8 and AsyncFlow 0.8.
 - **A process that uses `RadexStore`'s async calls attaches more Dragon
   clients:** up to `clients` more (8 by default), and one to hash keys, each
   with its own Dragon channels.
+- The package's metadata gives its license as an SPDX expression, `MIT`, and
+  the sdist and the wheel carry `LICENSE` (PEP 639). Building Flowgentic from
+  source needs setuptools 77 or later, which `pip` and `uv build` fetch.
+- The README's images and links are absolute, so that they work on PyPI's
+  page too.
+
+### Fixed
+
+- `flowgentic.tools` said that an inline tool runs on its agent's event loop.
+  An `async` one does; any other runs in a thread pool, so that it does not
+  hold the process's other agents.
 
 ## [0.7.0] - 2026-11-29
 
@@ -1396,7 +1853,9 @@ on `main`.
   - Each test matrix job runs its own Python with the dev extra.
   - The bandit job runs again.
 
-[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/stride-research/flowgentic/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/stride-research/flowgentic/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/stride-research/flowgentic/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/stride-research/flowgentic/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/stride-research/flowgentic/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/stride-research/flowgentic/compare/v0.5.0...v0.5.1

@@ -7,17 +7,28 @@ the application, every span and event here is a no-op. The GenAI names follow
 these constants. Flowgentic's own attributes live under ``flowgentic.``.
 
 Events are log records, emitted through the Logs API while the span they
-belong to is current, because OpenTelemetry is deprecating span events. The
-Python Logs API lives in ``opentelemetry._logs``, which OpenTelemetry's own
-GenAI utilities also import.
+belong to is current, because OpenTelemetry is deprecating span events. From
+opentelemetry-api 1.46 the Python Logs API is public as ``opentelemetry.logs``,
+and 1.46.0 takes ``get_logger``'s version by keyword only; before 1.46 it lives
+in ``opentelemetry._logs``, now deprecated, where that parameter has another
+name. Flowgentic takes ``get_logger`` from the first module that imports.
 """
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib.metadata import version
 
-from opentelemetry import _logs, context, metrics, propagate, trace
+from opentelemetry import context, metrics, propagate, trace
+
+try:  # opentelemetry-api 1.46 and later
+	from opentelemetry.logs import get_logger as _get_logger
+
+	_LOGGER_VERSION_BY_KEYWORD = True
+except ImportError:  # 1.43 to 1.45
+	from opentelemetry._logs import get_logger as _get_logger
+
+	_LOGGER_VERSION_BY_KEYWORD = False
 
 # GenAI semantic conventions (development status)
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
@@ -67,7 +78,11 @@ ACCEPT_ATTEMPT_NUMBER = "flowgentic.accept.attempt"
 ACCEPT_VALUE = "flowgentic.accept.value"
 
 tracer = trace.get_tracer("flowgentic", version("flowgentic"))
-logger = _logs.get_logger("flowgentic", version("flowgentic"))
+logger = (
+	_get_logger("flowgentic", version=version("flowgentic"))
+	if _LOGGER_VERSION_BY_KEYWORD
+	else _get_logger("flowgentic", version("flowgentic"))
+)
 meter = metrics.get_meter("flowgentic", version("flowgentic"))
 
 # Bucket boundaries, in seconds, that each histogram advises the SDK to use. The
@@ -124,6 +139,20 @@ AGENT_CATEGORY = "flowgentic.agent.category"
 GC_GENERATION = "flowgentic.gc.generation"
 SUSPEND = "flowgentic.agent.suspend"
 SUSPEND_WAITS = "flowgentic.agent.suspend.waits"
+# A called run's lineage, on its ``invoke_agent`` span: the caller's run id, and
+# the hop count and the key of the call that started it. Its logical agent goes in
+# ``gen_ai.agent.name``, and its conversation in ``gen_ai.conversation.id``.
+AGENT_CALLER = "flowgentic.agent.caller"
+AGENT_HOPS = "flowgentic.agent.hops"
+AGENT_CALL_KEY = "flowgentic.agent.call.key"
+# One turn of an agent that runs in an engine behind RHAPSODY's agent contract
+# (``flowgentic.remote``): its span, the turn's key, which is the same for every
+# send of the turn, the model calls the engine made in it, and whether its
+# usage was partial or missing. The send's uid goes in ``flowgentic.task.uid``.
+TURN = "flowgentic.turn"
+TURN_KEY = "flowgentic.turn.key"
+TURN_MODEL_CALLS = "flowgentic.turn.model_calls"
+TURN_USAGE_PARTIAL = "flowgentic.turn.usage.partial"
 
 LOOP_LAG = meter.create_histogram(
 	"flowgentic.host.loop.lag",
@@ -207,6 +236,9 @@ TOOL_OUTCOME = "flowgentic.tool.outcome"
 TOOL_ATTEMPTS = "flowgentic.tool.attempts"
 TOOL_ATTEMPT = "flowgentic.tool.attempt"
 TOOL_RETRY_EVENT = "flowgentic.tool.retry"
+# A call to another agent: the agent called, and the call's hop count.
+TOOL_CALLEE = "flowgentic.tool.callee"
+TOOL_HOPS = "flowgentic.tool.hops"
 
 TOOL_DURATION = meter.create_histogram(
 	"flowgentic.tool.duration",
@@ -356,16 +388,32 @@ def content_on_spans() -> bool:
 	return mode in _CONTENT_ON_SPANS
 
 
-def inject_context() -> dict[str, str]:
-	"""Return the current trace context as a W3C carrier, a picklable dict."""
-	carrier: dict[str, str] = {}
+def inject_context(carrier: dict[str, str] | None = None) -> dict[str, str]:
+	"""Write the current trace context into ``carrier``, a new dict by default,
+	as a W3C carrier, and return it: a picklable dict of strings. What the
+	propagators wrote there before goes first, so a carrier used again holds
+	no stale context."""
+	if carrier is None:
+		carrier = {}
+	else:
+		for name in propagate.get_global_textmap().fields:
+			carrier.pop(name, None)
 	propagate.inject(carrier)
 	return carrier
 
 
-def attach_context(carrier: dict[str, str]) -> object:
+def extract_context(carrier: Mapping[str, object]) -> context.Context:
+	"""The trace context in a W3C carrier, a mapping or its pairs. Values
+	that are not strings are left out, so a carrier that holds no trace
+	context, or none readable, gives a context with no span."""
+	return propagate.extract(
+		{k: v for k, v in dict(carrier).items() if isinstance(v, str)}
+	)
+
+
+def attach_context(carrier: Mapping[str, object]) -> object:
 	"""Make the carrier's trace context current; return the token to detach."""
-	return context.attach(propagate.extract(carrier))
+	return context.attach(extract_context(carrier))
 
 
 def detach_context(token: object) -> None:

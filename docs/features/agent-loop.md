@@ -87,8 +87,15 @@ on a laptop.
   one put, and returns `Suspended`. The host awaits the task; the loop reads
   the state back with one get, and goes on. While suspended, the agent holds
   no memory in the process.
+- **It calls other agents with an agent tool** (`agent_tool()`, see
+  [calls to other agents](tools.md#calls-to-other-agents)). One that suspends
+  waits until its call is sent, then suspends: the state it saves holds the
+  callee's task id under `agent_tasks`, and a resume that finds no reply in
+  the runtime fetches the reply by that id, without sending again.
 - **It deletes an agent's state when the agent ends,** however it ends, the
-  host's cancelling it while it waits included. The store holds the agents
+  host's cancelling it while it waits included. An agent that leaves its host
+  (`stop(leave=True)`) has not ended: its state stays, for the process it
+  resumes in (see [Campaigns](campaigns.md)). The store holds the agents
   that are suspended, or running since a suspension: what a Dragon dictionary,
   whose size is fixed, needs. An agent that never suspends never touches the
   store. An agent that ends by itself waits for its state to go, off the event
@@ -102,6 +109,11 @@ on a laptop.
   that ends while such a put is in flight should `await runner.aclose()`, which
   waits for them, up to `timeout` seconds (30); `deletes_left` in
   `runner.stats()` counts those still on their way when the runner closed.
+  In a campaign, an ended agent's state goes once its host has recorded the
+  end, off the event loop: `await runner.aclose()` waits for those deletes
+  too. A store that fails to save an agent's state there raises
+  `StateNotSaved`, and the agent leaves rather than fail: it resumes from
+  the state saved before.
 - **It never runs a call twice.** A task or MCP call is keyed by the agent, the
   turn (a token of the runner's own, the number of the agent's run on it, and
   the number of the model call that made it) and the call's id. When the
@@ -116,9 +128,10 @@ on a laptop.
   under `key_prefix` and its id, so two runners on one store whose agents can
   have the same ids, as two populations numbered from `agent-0`, must each
   have their own `key_prefix`: otherwise one's suspension overwrites the
-  other's state. The runner cannot tell this from a hand-over, in which a
-  second runner resumes the first's agents on purpose, so it does not check
-  it.
+  other's state. The same holds for conversations, under
+  `conversation_prefix` and the agent's id. The runner cannot tell this from a
+  hand-over, in which a second runner resumes the first's agents on purpose,
+  so it does not check it.
 - **It returns tool errors to the model.** A tool that raises, arguments its
   schema refuses, a tool that does not exist, arguments that are not valid
   JSON, a task tool's `prepare` or `suspend` that raises, a failed task or MCP
@@ -141,13 +154,32 @@ on a laptop.
   is the agent's history from then on: what the model sees, what a suspension
   saves, and what the output holds. The count of model calls is kept apart, so
   trimming never resets the limit. Keep each tool call with its result.
+- **It reads an inbox before each model call.** `inbox(agent_id)`, a function
+  or a coroutine function, returns the messages a person has sent the agent
+  since its last model call, strings as user messages (a string alone is one
+  message); they join its history before `trim` sees it. Each message is
+  returned once. An inbox that raises fails the agent's run. The
+  [front door](door.md) steers running agents through it. An inbox that may
+  give a message again, as a [campaign](campaigns.md)'s holder gives its
+  messages at least once across processes, gives it as
+  `InboxMessage(key, message)`: the agent takes each key once. The keys its
+  history holds go with it: in its saved state, in `LoopOutput.read`, in each
+  `Interruption.read`, and in an input `{"messages": [...], "read": [...]}`,
+  which starts a run with them.
 - **It stops an agent on an interrupt.** An inline tool that raises
   `Interrupt(value)` ends its agent as `interrupted`. The agent's result holds
   an `Interruption` with the value, the tool call and the history, in which
-  that call has no result. Nothing stays in the store.
+  that call has no result. Nothing stays in the store, but in a
+  [conversation](#conversations), whose next message is the answer. When task
+  tools of the same reply suspend, the agent suspends first, so that no task
+  is left running for an agent that has ended: once they have ended, the
+  interrupting tool is called again and stops the agent, with the tasks'
+  results in the history. Such a tool should be safe to call twice, as one
+  that only raises `Interrupt` is.
 
 A finished agent's output, passed to the host's `on_done`, is a `LoopOutput`:
-`messages`, `structured_response` (or `None`) and `model_calls`. An agent's
+`messages`, `structured_response` (or `None`), `model_calls` and `read`, the
+keys of the inbox's messages its history holds. An agent's
 input is a string, a message (a dict with a `role`, or a `(role, content)`
 tuple), a list of messages, or a dict with `messages`, as a LangGraph graph
 takes it; anything else fails the agent with a `TypeError` before its first
@@ -207,6 +239,48 @@ the agent (`current_agent()`, or the run's `thread_id`), and passes them with
 the call, as `FleetChatModel`'s `ainvoke(messages, reserve=budget, **kwargs)`
 or the fleet's `ainvoke(agent, messages, **kwargs)`.
 
+## Conversations
+
+A called agent whose transport keeps [conversations](tools.md#conversations)
+runs each message as a turn of its conversation: its input is a `Turn`. The
+loop reads the conversation's messages from its store, under
+`conversation_key(agent, conversation)` (`conversation_prefix`,
+`conversation/` by default, then the agent's id and the conversation's), with
+one get, none for a new conversation. With none saved, it starts from the
+message, as from any input; otherwise the message follows the saved history
+as a user message. When the
+turn ends, finished or interrupted, the loop puts the history back with one
+put, before the run ends. A turn that suspends saves its own state between,
+under its run's id, as any agent does.
+
+- **An answer resumes the step.** If the last turn ended on an `Interrupt`,
+  the message is the answer: it becomes the result of the tool call that
+  raised it, and the turn goes on from there. The reply's other calls have
+  their results by then: when a reply's task tools or calls to other agents
+  suspend beside an `Interrupt`, the agent suspends on them first, and the
+  tool that interrupts runs again, and asks, once they have ended. A reply
+  with several questions takes one answer a message: the answer is the first
+  question's result, and each other tool that asked runs again and asks again.
+  A turn whose transport says the message is not the answer
+  (`Turn.answers=False`) closes each question with a result that says it was
+  not answered (`NOT_ANSWERED`), then takes the message as a user message.
+- **A failed or cancelled turn saves nothing, unless its put has begun.** The
+  next message goes on from the last turn that ended, without the failed
+  message. A turn cancelled while its put is under way is saved: the put
+  lands. A next turn waits for a
+  cancelled turn's run to end, and for a put it left on its way; so does
+  `forget`.
+- **The limit counts per message.** `max_model_calls` counts the calls of one
+  message's turn, not of the whole conversation; an answer's turn has a count
+  of its own, so an agent that asked at its limit can still use the answer.
+  `trim` bounds what a conversation saves.
+- **An inbox sees a turn by its run's id.** `inbox` is called with the turn's
+  run id (`<agent>:<task>`), not the conversation's agent id. What a failed or
+  cancelled turn read from it is lost with the turn, unless the inbox keeps
+  it.
+- `forget(agent, conversation)` deletes a conversation's state; the
+  transport's registry calls it when a conversation expires.
+
 ## LangChain, through its adapter
 
 The loop runs no LangChain code of its own. With the `langgraph` extra,
@@ -258,7 +332,8 @@ suspension is the host's `flowgentic.agent.suspend` event; see
 | Tool errors | always returned to the model | as the graph's `ToolNode` handles them |
 | Structured answers | `response_format` | the graph's own |
 | Each model call's arguments | `model_kwargs`, a dict or a function | the graph's model node |
-| Human in the loop | an interrupt ends the agent | an interrupted agent can resume |
+| Human in the loop | an interrupt ends the agent; in a conversation, the next message answers it | an interrupted agent can resume; in a conversation, the next message does |
+| A conversation's state | its messages, one get and one put a message | its thread in the checkpointer |
 | Streaming, middleware, subgraphs | no | LangGraph's |
 
 Two differences an application that moves from `GraphRunner` to the loop may

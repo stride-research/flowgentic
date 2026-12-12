@@ -25,8 +25,22 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 from opentelemetry import context as otel_context
+
+if TYPE_CHECKING:
+	from flowgentic.tools.agents import Incoming
+
+
+class ModelCallLimitExceeded(RuntimeError):  # noqa: N818
+	"""An agent needed more model calls than its bound allows: its runner's
+	``max_model_calls`` for one run, or its campaign's over all its runs."""
+
+
+# Public, and pickled, as ``flowgentic.loop.ModelCallLimitExceeded``, where it
+# was defined before campaigns bounded calls too.
+ModelCallLimitExceeded.__module__ = "flowgentic.loop"
 
 
 class AgentState(IntEnum):
@@ -237,6 +251,12 @@ class _Agent:
 		"finished",
 		"at_end",
 		"replies",
+		"conversation",
+		"leaving",
+		"durable",
+		"campaign",
+		"model_calls",
+		"calls_before",
 	)
 
 	def __init__(
@@ -250,13 +270,39 @@ class _Agent:
 		self.host = host
 		self.finished = False
 		self.replies: dict[str, float] = {}
+		self.conversation: str | None = None
 		self._open = [0] * _N
 		self.registered: dict[str, asyncio.Future] = {}
 		self.at_end: list[Callable[[], None]] = []
+		# Its host stops it to resume elsewhere: not a cancel (``leaving``).
+		self.leaving = False
+		# Its host records its end in a campaign (``durable``), this one.
+		self.durable = False
+		self.campaign: object | None = None
+		# The model requests its runner reported: one per MODEL_REQUEST opened.
+		self.model_calls = 0
+		# Its campaign's count of its model requests before this run.
+		self.calls_before = 0
 
 	def open(self, state: AgentState) -> None:
+		if state == AgentState.MODEL_REQUEST:
+			self._check_bound()
+			self.model_calls += 1
 		self._open[state] += 1
 		self._update()
+
+	def _check_bound(self) -> None:
+		"""Refuse a model request past the campaign's bound on the agent's
+		model calls over all its runs (``max_model_calls``), read at each
+		request, so that a change applies to agents that run."""
+		limit = getattr(self.campaign, "limit", None)
+		bound = None if limit is None else limit("max_model_calls")
+		made = self.calls_before + self.model_calls
+		if bound is not None and made >= bound:
+			raise ModelCallLimitExceeded(
+				f"agent {self.id!r} has made {made} model calls in all its runs, "
+				f"its campaign's bound (max_model_calls={bound})"
+			)
 
 	def close(self, state: AgentState) -> None:
 		self._open[state] -= 1
@@ -277,11 +323,67 @@ _current: ContextVar[_Agent | None] = ContextVar("flowgentic_agent", default=Non
 
 def set_current_agent(
 	agent_id: str, states: AgentStates, host: object | None = None
-) -> None:
-	"""Make ``agent_id`` the current task's agent. The host calls it in each
-	agent's own task, so it reaches that agent's nodes and tools only; ``host``
-	is the token of the host's period that runs it."""
-	_current.set(_Agent(agent_id, states, host))
+) -> _Agent:
+	"""Make ``agent_id`` the current task's agent, and return its record. The
+	host calls it in each agent's own task, so it reaches that agent's nodes
+	and tools only; ``host`` is the token of the host's period that runs it."""
+	agent = _Agent(agent_id, states, host)
+	_current.set(agent)
+	return agent
+
+
+def check_bound() -> None:
+	"""Refuse a model request of the current agent past its campaign's bound
+	on its model calls (``ModelCallLimitExceeded``), before the request waits
+	for admission; outside an agent, nothing."""
+	agent = _current.get()
+	if agent is not None:
+		agent._check_bound()
+
+
+def add_model_calls(n: int) -> None:
+	"""Count ``n`` model requests of the current agent that ran elsewhere, as an
+	engine's turn reports them (``flowgentic.remote``): its host adds them to
+	the agent's ``model_calls``, and its campaign's record, as those its
+	runner reported one by one. No activity opens, and the campaign's bound is
+	not checked here: ``check_bound`` does that before the next turn. Outside
+	an agent, or for ``n`` of 0 or less, nothing."""
+	agent = _current.get()
+	if agent is not None and n > 0:
+		agent.model_calls += n
+
+
+def leaving() -> bool:
+	"""Whether the current agent is leaving its process rather than ending: its
+	host stops it, with ``stop(leave=True)``, so that it resumes in another
+	process from what its runner saved. A runner keeps such an agent's state,
+	where a cancel would delete it, and leaves its tasks and calls running.
+	Only while the current task is being cancelled: a ``CancelledError`` that
+	a tool raises of its own accord fails the agent, which then ends."""
+	agent = _current.get()
+	if agent is None or not agent.leaving:
+		return False
+	try:
+		task = asyncio.current_task()
+	except RuntimeError:  # no event loop runs
+		return False
+	return task is not None and task.cancelling() > 0
+
+
+def durable() -> bool:
+	"""Whether the current agent's host records it in a campaign. Its end is
+	recorded before what ``at_agent_end`` registered runs: a runner that
+	deletes an ended agent's state there leaves no gap in which a process
+	killed would find neither the state nor the end."""
+	agent = _current.get()
+	return agent is not None and agent.durable
+
+
+def campaign() -> object | None:
+	"""The campaign whose host runs the current agent and records it
+	(``flowgentic.campaign.Campaign``); ``None`` outside such an agent."""
+	agent = _current.get()
+	return None if agent is None else agent.campaign
 
 
 def agent_of(host: object) -> _Agent | None:
@@ -302,6 +404,21 @@ def current_agent() -> str | None:
 	an inline tool, sync or async, reads its agent here under either runner."""
 	agent = _current.get()
 	return None if agent is None else agent.id
+
+
+def set_conversation(conversation: str | None) -> None:
+	"""Name the conversation the current agent's run is a turn of: a runner
+	calls it when it runs a conversation's message. The run's model calls
+	through a fleet name it as their ``gen_ai.conversation.id``."""
+	agent = _current.get()
+	if agent is not None:
+		agent.conversation = conversation
+
+
+def current_conversation() -> str | None:
+	"""The conversation the current agent's run is a turn of, or ``None``."""
+	agent = _current.get()
+	return None if agent is None else agent.conversation
 
 
 def note_reply(agent_id: str, t: float, call_ids: Iterable[str]) -> None:
@@ -387,6 +504,18 @@ def _enter_task_context(
 ) -> None:
 	_current.set(agent)
 	otel_context.attach(trace_context)
+
+
+# The call that started the current run, if a call did: set by the code that
+# serves calls (``Incoming.context()``), and read by the run's own calls and by
+# the host that runs it, which records the run's lineage.
+_incoming: ContextVar[Incoming | None] = ContextVar("flowgentic_incoming", default=None)
+
+
+def incoming(context: Context | None = None) -> Incoming | None:
+	"""The call that started the run of the current context, or of
+	``context``; ``None`` for a run that no call started."""
+	return _incoming.get() if context is None else context.get(_incoming)
 
 
 # Agents' registrations, made in an agent's task or taken by an agent that waits
@@ -533,31 +662,55 @@ def unwanted(future: asyncio.Future) -> bool:
 	return agent is not None and agent.finished and future not in _waits
 
 
-async def wait(futures: Iterable[asyncio.Future]) -> None:
+def withdraw_unwaited(future: asyncio.Future) -> None:
+	"""Withdraw ``future`` if it can still be (``withdrawable``) and no wait
+	is on it: for an agent stopped before it waited on its task."""
+	if not future.done() and future not in _waits:
+		withdraw = _withdraw.pop(future, None)
+		if withdraw is not None:
+			withdraw()
+
+
+async def wait(
+	futures: Iterable[asyncio.Future], *, until: asyncio.Future | None = None
+) -> None:
 	"""Wait for ``futures`` to end, without raising their exceptions: read each
-	one's outcome from it afterwards.
+	one's outcome from it afterwards. With ``until``, return as soon as it
+	ends, too, as a call to another agent that suspends its caller once the
+	call is sent does.
 
 	Several waits may share a future, as calls made again with one key share
 	their task. A future whose last wait is cancelled before it ends is
 	withdrawn if it still can be (``withdrawable``), as a ``ToolRuntime``'s
 	task that its order has not admitted yet is: it never starts. Otherwise it
-	runs on. Count the agent as waiting with ``activity(AgentState.TOOL_WAIT)``
-	around the wait."""
+	runs on. A wait that returns, at ``until`` too, withdraws nothing. Count
+	the agent as waiting with ``activity(AgentState.TOOL_WAIT)`` around the
+	wait."""
 	futures = [f for f in futures if not f.done()]
-	if not futures:
+	if not futures or (until is not None and until.done()):
 		return
 	for future in futures:
 		_waits[future] = _waits.get(future, 0) + 1
+	returned = False
 	try:
-		await asyncio.wait(futures)
+		if until is None:
+			await asyncio.wait(futures)
+		else:
+			left = set(futures)
+			while left and not until.done():
+				_, left = await asyncio.wait(
+					{*left, until}, return_when=asyncio.FIRST_COMPLETED
+				)
+				left.discard(until)
+		returned = True
 	finally:
 		for future in futures:
-			left = _waits[future] - 1
-			if left:
-				_waits[future] = left
+			left_waits = _waits[future] - 1
+			if left_waits:
+				_waits[future] = left_waits
 				continue
 			del _waits[future]
-			if not future.done():
+			if not returned and not future.done():
 				withdraw = _withdraw.pop(future, None)
 				if withdraw is not None:
 					withdraw()

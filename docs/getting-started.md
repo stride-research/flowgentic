@@ -25,13 +25,11 @@ for the LangGraph integration, `--extra asyncflow` for `bind_agent`. The demos'
 `make` targets add what they need, and `--extra dev` adds the test and
 documentation tools.
 
-To use Flowgentic as a package instead, build the wheel and install it into a
-new environment, with the extras you use:
+To use Flowgentic in an application of your own, install it from PyPI
+instead, with the extras you use:
 
 ```bash
-uv build
-uv venv --python 3.11 flowgentic-env
-uv pip install --python flowgentic-env/bin/python "dist/flowgentic-0.7.0-py3-none-any.whl[langgraph,asyncflow]"
+pip install "flowgentic[langgraph,asyncflow]"
 ```
 
 ## Run the deterministic demo

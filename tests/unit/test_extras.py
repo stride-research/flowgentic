@@ -347,6 +347,13 @@ def test_the_mcp_pool_names_its_extra() -> None:
 		assert "install flowgentic[mcp]" in result.stderr.splitlines()[-1], blocked
 
 
+def test_the_door_names_its_extra() -> None:
+	for blocked in (MCP, ["mcp_types"]):
+		result = run_without(blocked, "import flowgentic.door")
+		assert result.returncode != 0
+		assert "install flowgentic[mcp]" in result.stderr.splitlines()[-1], blocked
+
+
 TASK = """
 import asyncio
 from flowgentic.tools import ToolRuntime, task_tool
@@ -398,6 +405,7 @@ def test_chat_provider_imports_without_asyncflow() -> None:
 		("flowgentic.langchain", "langchain_core.messages"),
 		("flowgentic.tools.mcp", "mcp.client"),
 		("flowgentic.tools.mcp", "anyio"),
+		("flowgentic.door", "mcp.server.mcpserver"),
 	],
 )
 def test_other_import_errors_are_not_reworded(module: str, missing: str) -> None:
@@ -415,3 +423,50 @@ def test_the_package_marks_itself_typed():
 	from importlib.resources import files
 
 	assert (files("flowgentic") / "py.typed").is_file()
+
+
+A2A = ["a2a_hpc", "a2a"]
+
+
+def test_the_a2a_package_imports_without_a2a_hpc() -> None:
+	"""``flowgentic.a2a`` imports a2a-hpc only when its transport or its agents
+	are made, and then says how to install it."""
+	result = run_without(
+		A2A,
+		"""
+		import sys
+		import flowgentic.a2a
+		from flowgentic.a2a import A2AAgents, FlowgenticAgents
+		assert "a2a_hpc" not in sys.modules and "a2a" not in sys.modules
+		try:
+			A2AAgents(object())
+		except ImportError as exc:
+			print(exc)
+		""",
+	)
+	assert result.returncode == 0, result.stderr
+	assert "requirements-a2a.txt" in result.stdout
+
+
+REMOTE = """
+import sys
+
+import flowgentic.remote
+from flowgentic.remote import RemoteRunner
+
+assert "rhapsody" not in sys.modules
+RemoteRunner(object(), lambda agent: None)
+"""
+
+
+@pytest.mark.parametrize("blocked", [RHAPSODY, ["rhapsody.backends.agents"]])
+def test_remote_agents_import_without_rhapsody_and_name_what_to_install(
+	blocked: list[str],
+) -> None:
+	"""``flowgentic.remote`` imports without RHAPSODY; a runner, made without
+	RHAPSODY's agent contract, says how to install it."""
+	result = run_without(blocked, REMOTE)
+	assert result.returncode != 0
+	last = result.stderr.splitlines()[-1]
+	assert last.startswith("ModuleNotFoundError: Flowgentic's remote agents need")
+	assert "requirements-rhapsody-agents.txt" in last

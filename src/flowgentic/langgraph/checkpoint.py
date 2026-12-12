@@ -41,6 +41,25 @@ every call reuses. This costs one read of the parent's head (and of its index,
 above ``keep_last=1``) when a namespace registers, and nothing in the root
 namespace.
 
+A campaign's host names the campaign in each checkpoint of an agent's thread
+(``CAMPAIGN_KEY`` in its metadata), so that a later process resumes only its
+own campaign's threads (``GraphRunner.saved``). ``put`` carries that name
+forward in the root namespace: a checkpoint that names no campaign takes the
+name of the checkpoint it follows, so a write over a campaign's thread with a
+plain config, as ``aupdate_state``, leaves the thread the campaign's. A fork
+(``aupdate_state(config, None, as_node="__copy__")``) copies a checkpoint as a
+new child of that checkpoint's parent: it takes the name of a checkpoint with
+the same parent, or with none if it has none, which is the one it copies. A
+thread deleted and made again names none. The saver remembers which campaign
+the root checkpoint it last read or put names, and that checkpoint's parent,
+for the last 65,536 threads it touched, so that this costs no store call after
+the read that starts a run, an update or a fork. Without it, a put reads the
+head, and, above ``keep_last=1``, the older checkpoints the saver keeps: for a
+plain write, its parent; for a fork, the kept ones newest first, until one
+with the same parent, or the parent. So a fork read this way, of a thread
+whose kept checkpoints share a parent, names the newest of them, not always
+the one it copies.
+
 One process owns each thread's writes. Within a process, the saver serializes
 updates for a thread and reads the persisted head and pending writes before
 merging a batch. Reopening a store or retrying a save preserves earlier writes.
@@ -54,6 +73,7 @@ import heapq
 import os
 import random
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
 
@@ -72,7 +92,12 @@ from langgraph.checkpoint.base import (
 
 from flowgentic.store import KeyValueStore
 
-__all__ = ["KeyValueSaver"]
+__all__ = ["CAMPAIGN_KEY", "KeyValueSaver"]
+
+CAMPAIGN_KEY = "flowgentic_campaign"
+"""The key of the campaign's uid in the metadata of each checkpoint of a
+thread that an agent of a campaign runs on: ``GraphRunner.saved`` resumes only
+a thread of the host's campaign, and ``KeyValueSaver`` carries it forward."""
 
 # A synchronous LangGraph run may save on several executor threads. Savers
 # attached to the same store in this process must serialize a thread's updates.
@@ -144,6 +169,44 @@ class _Counts:
 		self.checkpoint_bytes = 0
 
 
+class _Heads:
+	"""For each thread a saver touched last, the id of the root checkpoint it
+	last read or put, its parent's id, and the campaign it names (``CAMPAIGN_KEY``):
+	what ``put`` carries forward without a store call. A checkpoint's metadata
+	never changes, so an entry stays true of its checkpoint. Beyond ``kept``
+	threads the oldest entries go, and a thread's goes when it is deleted: a
+	thread with none costs one read when a plain write goes over it. Copies of
+	the saver share this one object, as they share ``_Counts``. Safe across
+	threads without a lock: each step is one call on the dictionary."""
+
+	kept = 1 << 16
+
+	def __init__(self) -> None:
+		self._seen: OrderedDict[str, tuple[str, str | None, str | None]] = OrderedDict()
+
+	def get(self, thread_id: str) -> tuple[str, str | None, str | None] | None:
+		return self._seen.get(thread_id)
+
+	def set(
+		self,
+		thread_id: str,
+		checkpoint_id: str,
+		parent_id: str | None,
+		campaign: str | None,
+	) -> None:
+		seen = self._seen
+		seen.pop(thread_id, None)  # to the end: touched last
+		seen[thread_id] = (checkpoint_id, parent_id, campaign)
+		while len(seen) > self.kept:
+			try:
+				seen.popitem(last=False)
+			except KeyError:  # another thread emptied it meanwhile
+				break
+
+	def drop(self, thread_id: str) -> None:
+		self._seen.pop(thread_id, None)
+
+
 class _Count:
 	"""One of a saver's counters, read from and written to the counts its
 	copies share, so that setting one, as to reset it, reaches them all."""
@@ -161,7 +224,12 @@ class _Count:
 
 
 class KeyValueSaver(BaseCheckpointSaver[str]):
-	"""Checkpoints in a ``KeyValueStore``; see the module's docstring."""
+	"""Checkpoints in a ``KeyValueStore``; see the module's docstring.
+
+	Carrying a campaign's name forward assumes, as the rest of the saver does,
+	one writer per thread: a write through this saver that follows a checkpoint
+	another saver object has deleted since may still take that checkpoint's
+	name."""
 
 	def __init__(
 		self, store: KeyValueStore, *, keep_last: int = 1, serde: Any = None
@@ -172,6 +240,7 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 		self.store = store
 		self.keep_last = keep_last
 		self._counts = _Counts()
+		self._heads = _Heads()
 
 	checkpoints_put = _Count()
 	"""Checkpoints put, by this saver and its copies."""
@@ -261,7 +330,80 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			record = self._record(thread_id, ns, checkpoint_id)
 		if record is None:
 			return None
-		return self._tuple(thread_id, ns, *record, config if checkpoint_id else None)
+		found = self._tuple(thread_id, ns, *record, config if checkpoint_id else None)
+		if not ns:
+			parent_id = record[1][2]
+			self._heads.set(
+				thread_id, record[0], parent_id, found.metadata.get(CAMPAIGN_KEY)
+			)
+		return found
+
+	def _carried(
+		self, thread_id: str, parent_id: str | None, checkpoint_id: str, fork: bool
+	) -> str | None:
+		"""The campaign a root checkpoint put with a plain config carries
+		forward: the one its parent names, or, when this put is made again
+		after the checkpoint replaced its parent, the one the checkpoint
+		names. A fork copies a checkpoint as a new child of that checkpoint's
+		parent, or with no parent: it also carries the name of a checkpoint
+		with the same parent, or with none: the one it copies, or, if that
+		parent has several kept children and the copy was not the last read,
+		the newest of them. Known without a store call when the checkpoint is
+		the one this saver last read or put for the thread; else from a read
+		of the head and, above ``keep_last=1``, of the older checkpoints the
+		saver keeps: for a fork, newest first, until one with its parent or
+		its parent."""
+
+		def carries(saved_id: str, saved_parent: str | None) -> bool:
+			return saved_id in (parent_id, checkpoint_id) or (
+				fork and saved_parent == parent_id
+			)
+
+		seen = self._heads.get(thread_id)
+		if seen is not None and carries(seen[0], seen[1]):
+			return seen[2]
+		prefix = self._prefix(thread_id, "")
+		head = self.store.get(f"{prefix}/head", None)
+		if head is not None and carries(head[0], head[3]):
+			saved = head[1:]
+		elif self.keep_last > 1:
+			saved = self._kept_carrier(prefix, parent_id, fork)
+		else:
+			saved = None
+		if saved is None:
+			return None
+		return self.serde.loads_typed(saved[1]).get(CAMPAIGN_KEY)
+
+	def _kept_carrier(
+		self, prefix: str, parent_id: str | None, fork: bool
+	) -> tuple | None:
+		"""Of the older checkpoints the saver keeps, the one whose name a root
+		checkpoint put with a plain config carries, when the head is not it:
+		for a fork, the newest with the same parent (or none), which is the
+		one it copies unless that parent has several kept children; else, or
+		if none is kept, the parent."""
+		if fork:
+			for old, saved in self._kept_until(prefix, parent_id):
+				if saved is not None and saved[2] == parent_id:
+					return saved
+				if old == parent_id:
+					return saved
+			return None
+		if parent_id is None:
+			return None
+		return self.store.get(f"{prefix}/c/{_key_part(parent_id)}", None)
+
+	def _kept_until(
+		self, prefix: str, parent_id: str | None
+	) -> Iterator[tuple[str, tuple | None]]:
+		"""The older checkpoints the saver keeps, each id with what is saved
+		under it (``None`` if nothing), read newest first, down to the parent,
+		if kept: a checkpoint's id is newer than its parent's, so none older is
+		a child of it."""
+		for old in reversed(self.store.get(f"{prefix}/index", [])):
+			yield old, self.store.get(f"{prefix}/c/{_key_part(old)}", None)
+			if old == parent_id:
+				return
 
 	def _history(self, typed: tuple) -> dict:
 		# A checkpoint with unsnapshotted delta channels carries their inherited
@@ -312,6 +454,12 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			existing = self._record(thread, ns, checkpoint["id"])
 			if existing is not None:
 				return (*typed, *existing[1][0][2:])
+			if metadata.get("source") == "fork":
+				history = self._copied_history(
+					thread, ns, parent_id, channels, checkpoint["channel_versions"]
+				)
+				if history is not None:
+					return (*typed, history)
 			raise ValueError(f"delta checkpoint requires missing parent {parent_id!r}")
 		parent = self._tuple(thread, ns, *record)
 		values = parent.checkpoint["channel_values"]
@@ -326,6 +474,37 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			entry["writes"].extend(w for w in parent.pending_writes if w[1] == ch)
 			history[ch] = entry
 		return (*typed, self.serde.dumps_typed(history))
+
+	def _copied_history(
+		self,
+		thread: str,
+		ns: str,
+		parent_id: str,
+		channels: set[str],
+		versions: ChannelVersions,
+	) -> tuple | None:
+		"""The delta channels' history a fork whose parent the saver no longer
+		keeps carries: that of the checkpoint it copies, which has the same
+		values, channel versions and parent. Of the head, and of the older
+		checkpoints kept, newest first, the first with that parent and those
+		versions that holds the history of every channel."""
+		prefix = self._prefix(thread, ns)
+
+		def copies() -> Iterator[tuple]:
+			head = self.store.get(f"{prefix}/head", None)
+			if head is not None and head[3] == parent_id:
+				yield head[1]
+			if self.keep_last > 1:
+				for _, saved in self._kept_until(prefix, parent_id):
+					if saved is not None and saved[2] == parent_id:
+						yield saved[0]
+
+		for typed in copies():
+			if channels - self._history(typed).keys():
+				continue
+			if self.serde.loads_typed(typed[:2])["channel_versions"] == versions:
+				return typed[2]
+		return None
 
 	def _registry(self, thread_id: str) -> dict[str, str | None]:
 		"""The thread's namespaces, each with the id of the parent's checkpoint
@@ -467,15 +646,24 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			prefix = self._prefix(thread_id, ns)
 			checkpoint_id = checkpoint["id"]
 			typed_checkpoint = self._serialize_checkpoint(config, checkpoint, metadata)
-			typed_metadata = self.serde.dumps_typed(
-				get_checkpoint_metadata(config, metadata)
-			)
+			parent_id = config["configurable"].get("checkpoint_id")
+			saved_metadata = get_checkpoint_metadata(config, metadata)
+			if not ns:
+				campaign = saved_metadata.get(CAMPAIGN_KEY)
+				fork = (metadata or {}).get("source") == "fork"
+				if campaign is None and (parent_id is not None or fork):
+					# A write with a plain config over a campaign's thread, or
+					# a fork of one of its checkpoints.
+					campaign = self._carried(thread_id, parent_id, checkpoint_id, fork)
+					if campaign is not None:
+						saved_metadata[CAMPAIGN_KEY] = campaign
+				self._heads.set(thread_id, checkpoint_id, parent_id, campaign)
+			typed_metadata = self.serde.dumps_typed(saved_metadata)
 			self._counts.checkpoint_bytes += len(typed_checkpoint[1]) + len(
 				typed_metadata[1]
 			)
 			if len(typed_checkpoint) == 3:
 				self._counts.checkpoint_bytes += len(typed_checkpoint[2][1])
-			parent_id = config["configurable"].get("checkpoint_id")
 			if self.keep_last > 1:
 				self._keep_previous(prefix, checkpoint_id)
 			self._register_namespace(
@@ -555,6 +743,7 @@ class KeyValueSaver(BaseCheckpointSaver[str]):
 			for ns in self._namespaces(thread_id):
 				self._delete_namespace(thread_id, ns)
 			self.store.delete(f"lg/{_key_part(thread_id)}/namespaces")
+			self._heads.drop(thread_id)
 
 	def get_next_version(self, current: str | None, channel: None) -> str:
 		"""As ``InMemorySaver.get_next_version`` in langgraph-checkpoint 4.3."""

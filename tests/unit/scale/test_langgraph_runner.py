@@ -507,3 +507,73 @@ async def test_a_suspension_leaves_nothing_for_the_collector(calls):
         gc.enable()
     assert left == []
     assert left_at_end == []
+
+
+@pytest.mark.parametrize("kind", ["kv", "memory"])
+@pytest.mark.parametrize("queued", [False, True], ids=["no record", "queued record"])
+async def test_a_campaigns_host_deletes_a_thread_no_campaign_saved(tmp_path, caplog, queued, kind):
+    """A campaign's host resumes a graph agent only from a thread its
+    campaign saved: one that a run outside the campaign left, as on a
+    checkpointer that outlives it, is deleted, and the agent starts from its
+    input. Started on the thread instead, LangGraph would add the input to
+    the old run's messages, after a tool call with no result. On
+    ``KeyValueSaver`` the thread names no campaign, so it is not the
+    campaign's; on another checkpointer, as an ``InMemorySaver`` that
+    outlives the allocation, the campaign's record decides, and an agent it
+    records as queued, never run, has no thread of its own. (Resumes from a
+    campaign's own threads: ``test_campaign_graphs.py``.)"""
+    from flowgentic.campaign import Campaign
+    from flowgentic.langgraph import KeyValueSaver
+    from flowgentic.store import FileStore
+
+    store = FileStore(tmp_path, fsync=False)
+    shared = InMemorySaver() if kind == "memory" else None
+    seen = []
+    answer = calls_then_answer(("slow_task", {"x": 1.0}))
+
+    def script(messages):
+        seen.append([m.type for m in messages])
+        return answer(messages)
+
+    def runner():
+        saver = shared or KeyValueSaver(Campaign(store, "c").store)
+        return GraphRunner(react_graph(Scripted(script=script), [slow_task], saver))
+
+    # A process that ended with its agent suspended: its thread holds the run.
+    agent = Agent("agent-0", {"messages": [HumanMessage("go")]})
+    assert isinstance(await runner().start(agent), Suspended)
+    assert seen == [["human"]]
+    seen.clear()
+    TASKS.clear()  # the next process knows none of its tasks
+    if queued:  # recorded, but never run in the campaign
+        await Campaign(store, "c").add([agent])
+        record = await Campaign(store, "c").record("agent-0")
+        assert (record.status, record.suspensions, record.model_calls) == ("queued", 0, 0)
+
+    outputs = {}
+    host = AgentHost(runner(), stagger=FAST, campaign=Campaign(store, "c"), on_done=collect_outputs(outputs))
+    with caplog.at_level("WARNING", logger="flowgentic.langgraph.runner"):
+        report = await host.run([agent])
+    assert report.outcomes == {"done": 1}
+    assert "kept a thread for agent agent-0 that campaign c did not save: deleted" in caplog.text
+    assert seen == [["human"], ["human", "ai", "tool"]]
+    assert RUNS == {"submitted": 2}
+    assert "result 2.0" in outputs["agent-0"]["messages"][-1].content
+    assert [m.type for m in outputs["agent-0"]["messages"]] == ["human", "ai", "tool", "ai"]
+
+
+def collect_outputs(outputs: dict):
+    return lambda result, output: outputs.__setitem__(result.id, output)
+
+
+async def test_saved_raises_what_the_checkpointer_raises():
+    """A checkpointer that cannot read the thread fails ``saved``, before the
+    agent runs: its host fails the agent, and leaves its record as it was."""
+
+    class Unreadable(InMemorySaver):
+        async def aget_tuple(self, config):
+            raise OSError("unreadable")
+
+    graph = react_graph(Scripted(script=calls_then_answer()), [], Unreadable())
+    with pytest.raises(OSError, match="unreadable"):
+        await GraphRunner(graph).saved("agent-0")

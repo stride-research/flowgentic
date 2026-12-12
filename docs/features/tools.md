@@ -27,6 +27,7 @@ tools = bind_tools(runtime, [
 | Inline | the framework's own, such as LangChain's `@tool` | in the agent's process, on its event loop | short Python |
 | Task | `task_tool(fn)` | as a function task: in the process's RHAPSODY session, or on a backend of the application's AsyncFlow engine | compute the agent waits for |
 | Service | `mcp_tool(name, ...)` | in the tool service, through its MCP pool | tools on MCP servers |
+| Agent | `agent_tool()` | wherever the called agent runs, through the runtime's transport | asking another agent |
 
 A task tool's function must be importable by the workers: a top-level
 function. It may be `async def`; the worker then runs it on an event loop of
@@ -89,8 +90,8 @@ in one; the function itself is called as on a session, with no event loop
 running in its thread, so it may run one of its own, as `asyncio.run` does.
 
 The engine is the application's: Flowgentic neither starts it nor shuts it
-down. AsyncFlow 0.7.0 keeps every task, with its arguments and value, or a failed
-task's exception and its traceback, until the engine shuts down, so a
+down. AsyncFlow 0.7 and 0.8 keep every task, with its arguments and value, or
+a failed task's exception and its traceback, until the engine shuts down, so a
 campaign's memory grows with the tasks its agents ask for. A task still
 running when the engine shuts down ends with `TaskCancelled`, and so does one
 asked for after.
@@ -391,6 +392,23 @@ runtime = ToolRuntime(engine=flow, backend="compute", telemetry=telemetry)
 The telemetry must be that engine's own: the engine emits to no other, so
 another engine's is a `ValueError`.
 
+The telemetry is RHAPSODY's `TelemetryManager`, which keeps every event and
+every span of the engine's session in memory for as long as the manager
+lives, after `stop()` too, where its `summary()` and `task_spans()` read
+them: a few kilobytes a task, with no bound in RHAPSODY 0.8. With telemetry
+on, a process's memory grows with the tasks it runs: about 1 GB for 300,000
+tasks. The engine's `shutdown()` does not stop the telemetry, so the
+application stops it once the engine has shut down,
+which ends its resource polling and flushes what it exports:
+
+```python
+try:
+    ...  # the run
+finally:
+    await flow.shutdown()
+    await telemetry.stop()
+```
+
 The telemetry delivers its events in batches, after the fact. A task whose
 `TaskStarted` event has not arrived when the task ends, as can happen in a
 burst of thousands of tasks, has no `t_start` in its record; the event is still
@@ -413,13 +431,336 @@ before. The time an agent takes to decide again, once a task's result has
 reached it, is the record of its next call's `t_commit` minus the `t_end` of
 this call's last run, less the host's resume when the agent suspended.
 
+## Calls to other agents
+
+An agent tool sends a message to another agent and returns its reply. The
+model calls it as `call_agent(agent_id, message)`. It runs on a runtime given
+a transport, beside task and MCP tools:
+
+```python
+from flowgentic.host import AgentHost
+from flowgentic.loop import LoopRunner
+from flowgentic.tools import InProcessAgents, ToolRuntime, agent_tool, task_tool
+
+serving = AgentHost(None, count_suspended=False)  # runs the called agents; runner below
+runtime = ToolRuntime(session, agents=InProcessAgents(serving), max_hops=8)
+runner = LoopRunner(fleet, [task_tool(simulate), agent_tool(suspend=True, deadline_s=600)],
+                    runtime=runtime, store=store)
+serving.runner = runner                   # called agents run the same way
+async with serving:                       # serves calls while the batch runs
+    report = await AgentHost(runner).run(agents)
+```
+
+`InProcessAgents` calls agents of the same process. Across processes and
+nodes, `A2AAgents` makes the same calls over A2A, and `FlowgenticAgents` serves
+them: see [Agents over A2A](a2a.md).
+
+- **Keyed.** A call is keyed as a task call is, and the key is the message's
+  id. A resume or a retry finds the call by its key and sends nothing: LangGraph
+  runs a suspending tool again when it resumes an agent, and the message goes
+  once. A transport answers a key it has seen with the task it already has,
+  but only while the callee's side keeps the task: an A2A endpoint keeps ended
+  tasks for a while, in memory. Past that, or after the callee's side
+  restarts, the same key runs the call again, so a call is delivered at least
+  once: a callee with side effects must allow for a second run.
+- **Suspended or held.** With `suspend=True` (or a function of the agent's id
+  and the arguments), the caller suspends once its call is sent, so that its
+  saved state holds the callee's task id: the [agent loop](agent-loop.md)
+  saves it under `agent_tasks`, and LangGraph's checkpoint in the interrupt's
+  value, which the tool reads back with `saved_interrupt(key)`. On resume the
+  caller reads the reply. A resume that finds no reply in the runtime, as in
+  another process, fetches it by that task id and sends nothing. The saved state also holds the seconds the call has left, since a
+  deadline on one process's clock means nothing on another's. Held, the
+  default, the agent waits in memory and reads the reply at once: fine for
+  calls of seconds, one level deep.
+- **Calls among one host's agents.** When a host's agents call agents of the
+  same host, callers can fill its slots while their calls wait to start. Give
+  the called runs a group of slots of their own,
+  `AgentHost(..., groups={"called": N})` with
+  `InProcessAgents(host, group="called")`, and submit the batch to the
+  started host (`submit`, not `run`: a host that runs a fixed set of agents
+  takes no calls, which reply `lost`). Callers one level deep, held or
+  suspended, then get their replies. When called runs call in turn, a
+  called run that waits for its call holds its group's slot, so chains of
+  calls need `suspend=True` on a host that does not count suspended agents
+  against their caps (`count_suspended=False`): each caller gives its slot
+  back while its call is out, and the chains end, as long as the agents with
+  no slot stay under the host's `max_suspended`. The same holds for a
+  serving host of the called runs' own, as in the example above. Called runs
+  that wait for their own calls in place keep their slots, and so do
+  suspended ones on a host that counts them, so they can fill their group
+  and wait on one another until their deadlines: they are not covered. A
+  batch agent may wait in place for called runs that suspend.
+  [Agents that call agents](agent-host.md#agents-that-call-agents) sets out
+  both settings.
+- **A hop limit.** A call carries its hop count, the calls before it in its
+  chain: 0 from an agent that no call started, and a called run's own plus
+  one. A call with the runtime's `max_hops` calls before it (8 by default) is
+  not sent, and the model reads why. The limit bounds a chain's depth, not
+  its breadth: an agent may make many calls at once, which the runtime's
+  order can bound.
+- **Deadlines.** A tool's `deadline_s` bounds each of its calls, from when the
+  runtime gets it to the reply. A called run's calls get no more than what is
+  left of its own deadline. Each call carries the seconds it has left when it
+  is sent, not a time, so clocks on different nodes do not matter.
+- **Cancel on a give-up only.** At a call's deadline, or when its transport
+  fails it after the send, the runtime gives the call up and cancels its task
+  at the callee, in the background, so a cancel that hangs holds no caller.
+  When a called run is given up by its own caller, as by A2A's CancelTask, the
+  calls it has out are cancelled too, so the cancel passes down a chain of
+  calls. Dropping a wait never cancels a call once it is sent: not a
+  suspension, not a host's stop, not the end of the event loop. The call runs
+  on, as a started task does, and a caller that resumes from its saved task id
+  finds its reply. A call that no one waits for before its order admits it is
+  withdrawn, never sent.
+- **Admission.** The runtime's [order](#order-of-tasks) admits calls as it
+  admits tasks, with a `TaskInfo` whose `tool` is the agent tool's name and
+  whose `kwargs` hold the `agent_id` and the `message`, so an application can
+  bound the calls in flight. A call holds its admission until it ends, so on
+  a runtime whose called runs call in turn, an order that bounds all calls in
+  flight can fill up with callers whose callees' calls it cannot admit: in
+  `a -> b -> c`, `b`'s call needs a second admission while `a`'s holds the
+  first. Give such an order room for the chains' depth, or bound the calls of
+  each caller (`info.agent_id`).
+- **Records.** Each call ends in an `AgentCallRecord`, which
+  `runtime.add_listener` hands to the same listeners as task records.
+- **Lineage.** A called run carries the call that started it: its caller's
+  run id, the agent id the call named (the run's logical agent, as distinct
+  from its own run id), the conversation the message continues, the call's
+  hop count and the call's key, the message's id. Its host records them in
+  the run's `AgentResult` (`caller`, `callee`, `conversation`, `hops` and
+  `call_key`), which its future and `on_done` receive, also when the run is
+  withdrawn or cancelled before it starts, and on its `invoke_agent` span, a
+  child of the caller's `execute_tool` span, in the caller's trace. The
+  result names them as the caller's call record does, and matches its
+  `caller`, `callee`, `hops` and `info.key`: calls made and calls served
+  join on the key, even two calls of one caller to one agent, whatever run
+  ids the transport gives. Each is `None` when the transport carried none: a
+  called run has a `callee` when its transport names the agent it called,
+  as `InProcessAgents` does. A run that no call started has `None` for each,
+  and 0 hops, as has a run that such a run called directly: only the second
+  has a `callee`. An agent that a called run submits to a host itself is not
+  a called run: it has no lineage, though its own calls carry the called
+  run's hop count and deadline.
+
+The model reads a completed reply's text, or what the tool's `output(reply)`
+makes of it. Any other reply reaches it as the call's failure, with the
+reply's status: `failed`, `rejected`, `canceled`, `busy` (nothing ran),
+`lost` (the callee's side is gone, or no longer keeps the task, or the
+called run left its host with `stop(leave=True)`), `timeout`, or
+`input_required`, a question the callee asked, or a request for
+authorization. A call never sent says why: past
+the hop limit or refused by its order (`failed`), or with no time left
+(`timeout`). A runtime with no transport, or an agent tool whose
+`args_schema` lacks an `agent_id` or a `message`, fails when the tool is
+bound, as one set up wrong for a task tool does.
+
+### Conversations
+
+A called agent can go on from one message to the next, as one agent in a
+conversation, rather than start afresh for each. The side that serves calls
+keeps conversations when its transport has a registry of them. Without one,
+every call starts afresh: a conversation it names only labels its run's
+lineage, and the reply names no conversation. A model that named one reads
+that the agent started afresh.
+
+```python
+from flowgentic.tools import Conversations, InProcessAgents, agent_tool
+
+conversations = Conversations(runner, idle_s=600, max_saved=1_000)  # the serving host's runner
+agents = InProcessAgents(serving, group="called", conversations=conversations)
+call = agent_tool(suspend=True, conversations=True)  # the model may name a conversation
+...
+await serving.stop()
+await conversations.aclose()  # the campaign's end: every conversation's state goes
+```
+
+- **A message names its conversation.** A call that names none starts a new
+  one, whose id the serving side makes; its reply carries it
+  (`AgentReply.conversation`), and a call that names it goes on with it
+  (`AgentCall.conversation`, A2A's context id). With
+  `agent_tool(conversations=True)`, the model's arguments take an optional
+  `conversation`, and what it reads of a reply ends with the reply's
+  conversation. Without, the tool is as before: each call is a new
+  conversation. With a registry, every call is one: a call that names none
+  starts a conversation, kept for `idle_s` after its turn and counted against
+  `max_saved`, so size both for every caller, not only those that go on. A
+  call that never goes on costs the store a put, and a delete when it
+  expires.
+- **State per conversation, through the store.** Each message runs as a
+  called run of its own, whose input is a `Turn`: the agent, the
+  conversation and the message, and how its last turn ended. The runner
+  reads the conversation's state, runs the turn, and saves the state before
+  the run ends. The [agent loop](agent-loop.md#conversations) keeps the
+  messages under `conversation/<agent>/<conversation>` in its store, one get
+  and one put a message, and no get for a new one; `GraphRunner` keeps a
+  LangGraph thread of that name in its graph's checkpointer. Neither keeps anything of a conversation in the process
+  between messages. A turn's model calls through a fleet name the
+  conversation as their spans' `gen_ai.conversation.id`.
+- **An answer resumes the step.** An agent that asks a question mid-tool-call,
+  with an inline tool that raises `Interrupt` (or LangGraph's `interrupt()`),
+  ends its turn as interrupted, and the reply is `input_required`. The next
+  message of the conversation is the answer: it becomes the result of the tool
+  call that asked, and the turn goes on, rather than arriving as a new user
+  message, which a model server refuses while a call has no result. A task or
+  a call of the reply that asked is never made twice: the agent loop waits
+  for them before it asks, and on LangGraph the answer's run finds a task
+  still running by its key and waits for it. A transport that can tell an
+  answer from a new request, as A2A tells a message on the task that asked
+  from a new task in the same context, says so in the `Turn`
+  (`answers=False`): the question is then closed as not answered, and the
+  message comes as a new user message.
+- **One message at a time.** A message to a conversation whose turn is
+  running gets `busy`: nothing runs, and the caller sends it again once it has
+  the first's reply. The lock is in the serving process, since a transport
+  such as a2a-hpc's sends an agent's messages to one process. A message the
+  transport has already, by its key, gets its task, as any call does. A turn
+  cancelled by its caller frees the conversation at once; the next turn waits
+  for the cancelled run to end before it reads the state.
+- **Conversations expire.** A conversation that no message has used for
+  `idle_s` seconds since its last turn ended is deleted, when its time comes;
+  `aclose()` deletes every one, at the campaign's end. A message that names a
+  conversation the serving side does not keep, expired or never started
+  there, gets `lost`: the caller starts a new one by naming none. A message
+  that never ran, as one the host refused as `busy`, does not make its
+  conversation younger, so a retry past `idle_s` gets `lost`.
+- **A bound.** At most `max_saved` conversations are kept at once, those in
+  their first turn included. A new conversation past the bound deletes the
+  expired ones first; if there is still no room, it gets `busy`, nothing runs,
+  and the conversations kept go on. A conversation whose delete is under way
+  counts until the delete ends. A store of fixed size, as a Dragon
+  dictionary is, then needs room for each serving process's `max_saved` times
+  the largest state; on the agent loop, a turn that suspends also keeps its
+  own state under its run's id until it ends, so up to twice that. A state
+  is the conversation's whole history, so it grows with each message: only
+  the agent loop's `trim` bounds it, and a campaign on a store of fixed size
+  needs one. A state whose delete failed (`stats()["delete_failures"]`) is no
+  longer counted, and stays past the bound.
+
+A turn that fails, or is cancelled before its state goes in, leaves the
+conversation as its last turn left it on the agent loop, and as LangGraph
+saved it on `GraphRunner` (see each). A turn cancelled while its state goes
+in is kept, though its reply is `canceled`: the next message sees it. A
+first turn that fails leaves no conversation. The registry is in the serving
+process's memory: a process that ends without `aclose()` leaves its
+conversations' states in a store that outlives it.
+
+A transport across processes uses the same registry:
+
+- `begin(agent, conversation)` before it submits a message's run returns the
+  conversation's id, or raises `ConversationRefused` (`busy` or `lost`). With
+  `new=True` it starts a conversation under an id the transport has already,
+  as an A2A server's context id for a new task: `busy` if one of that id is
+  kept.
+- `turn(agent, conversation, message, input, answers=...)` makes the run's
+  input, a `Turn` that says how the last turn ended.
+- `end(agent, conversation, kept=..., asked=...)` once the run has ended:
+  whether its state was saved (done or interrupted), and whether it asked.
+- `release(agent, conversation)` if it never submitted the run.
+
+### The transport
+
+A transport implements three calls, each with the `AgentCall` it is about:
+`send(call)` returns once the callee has the call, with its task id;
+`fetch(call, task_id)` waits for the task's reply, from any process; and
+`cancel(call, task_id)` cancels it. The call carries the callee's id, the
+message, the key, the caller's run id, the hop count, the seconds it has left
+and the trace context of its `execute_tool` span. Flowgentic's core imports no
+transport's package.
+
+A `send` cancelled before it returns, at the call's deadline or when its
+caller's run is given up, must undo itself: the runtime has no task id to
+cancel, so if the callee may already have the message, the transport cancels
+that task by the call's key. The runtime runs `cancel` in the background, so
+a transport bounds its own, and a cancel that raises is logged at debug
+level: most often the task has just ended.
+
+`InProcessAgents(host)` is the one Flowgentic ships: each call runs as an
+agent of `host`, a started `AgentHost` in the same process, and needs no
+network. A host's agents that call other agents of the same host can wait
+for a slot behind each other, so called runs get a host of their own, as in
+the example above, or a group of slots of their own:
+`InProcessAgents(host, group="called")` submits each called run to that
+group. Either fixes calls one level deep; chains of calls also need
+`count_suspended=False` on the host that serves them. The host must have the
+group when the transport is made, and one that started without it rejects
+the calls. `accepts(agent_id)` says which agents may be called;
+`input(call)` makes a called run's input of the call, the message by
+default, as a LangGraph state for a `GraphRunner` (with `conversations`, the
+`Turn`'s `input`, for any message but an answer):
+
+```python
+InProcessAgents(serving, input=lambda call: {"messages": [HumanMessage(call.message)]})
+```
+
+The transport keeps the replies of its last `retained` ended tasks.
+
+A transport across processes serves its calls the same way: it submits each
+called run to its host, in a group for called runs if the host has one, in
+`Incoming(caller, hops, deadline, trace, agent_id, conversation, key).context()`,
+with the deadline on the run's event loop's clock, so the run's own calls find
+it (`incoming()`), its host records its lineage, and the run's spans join the
+caller's trace. `Incoming`'s fields mirror the call's (`AgentCall`). Over A2A,
+`agent_id` is the agent the request names, `conversation` its context id and
+`key` its message's id. `Incoming` takes a hop count that is an `int` of 0 or
+more, and ids that are strings: an empty one, as a2a-hpc sends for no
+caller, is `None`. When the run's
+caller gives the call up, it calls `incoming.give_up()` before it cancels the
+run, as `InProcessAgents.cancel` does: the run's own calls are cancelled, and
+those it sends later. A transport's `fetch` that is cancelled stops waiting,
+and leaves the task running: the runtime calls `cancel` itself, only on a
+give-up. `fetch`'s reply carries the task's latest id, which changes when a
+transport sends a call again to a callee's side that restarted.
+
+A transport carries the trace context as a dict of strings, a W3C carrier
+(`traceparent`, and `tracestate` if any). `AgentCall.trace` holds the call's,
+from its `execute_tool` span. Two helpers write and read such a dict, for the
+transport's own messages and spans:
+
+```python
+from opentelemetry import trace
+
+from flowgentic.tools import read_trace, write_trace
+
+metadata["trace"] = write_trace()  # the current span's trace context; {} with none
+write_trace(headers)  # or into a dict of the transport's own, which it returns
+
+tracer = trace.get_tracer("my-transport")
+with tracer.start_as_current_span("serve", context=read_trace(metadata["trace"])):
+    ...  # a span in the caller's trace; one with no trace context starts its own
+```
+
+A called run needs neither: `Incoming.context()` makes the trace in
+`Incoming.trace` current for it.
+
+### The call record
+
+| Field | What |
+| --- | --- |
+| `info` | The caller (`info.agent_id`, also `caller`), its tool call (`info.call_id`) and the call's key (`info.key`), as for a task |
+| `callee`, `hops`, `deadline_s` | What the call carried |
+| `task_id` | The callee's task, once it had one |
+| `t_commit`, `t_submit`, `t_admit` | As for a task |
+| `t_send` | When the callee had the call; `None` if it was never sent, or was resumed by its task id |
+| `t_end` | When the runtime had the reply, or gave the call up |
+| `outcome` | The reply's status, or `refused` for a call past its hop limit or refused by its order |
+| `reply` | The reply; `None` for a call stopped from outside, as by the end of the event loop |
+
 ## What it reports
 
 - `runtime.add_listener(listener)` receives each task's
   [decision record](#the-decision-record).
 - `runtime.stats()` counts the tasks submitted, asked for again, failed and
-  refused, the runs whose worker was lost (`lost`), and the runs again after
-  one (`retries`).
+  refused, the runs whose worker was lost (`lost`), the runs again after one
+  (`retries`), and the outcomes read back from a campaign (`recalled`, see
+  [Campaigns](campaigns.md)). With a transport, it also counts the calls to other agents
+  made, made again, answered, refused, timed out, and whose tasks the
+  runtime cancelled at the callee.
+- Each call to another agent is an `execute_tool` span too, with
+  `flowgentic.tool.kind` `agent`, the callee in `flowgentic.tool.callee` and
+  the hop count in `flowgentic.tool.hops`. Its trace context goes with the
+  call, so the called run's `invoke_agent` span is its child, and carries the
+  run's [lineage](telemetry.md#the-agent-hosts-spans).
 - Each task or service call is an `execute_tool` span, inside its agent's
   trace, with `gen_ai.tool.name`, `gen_ai.tool.call.id`,
   `flowgentic.tool.kind` (`task` or `service`, and `inline` for an inline
