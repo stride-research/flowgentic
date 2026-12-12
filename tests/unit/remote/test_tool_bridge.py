@@ -1216,15 +1216,15 @@ async def same_connection_after(bridge, idle: float) -> bool:
     headers = {"Authorization": f"Bearer {bridge.token}", "Accept": "application/json, text/event-stream"}
     async with httpx2.AsyncClient(limits=httpx2.Limits(keepalive_expiry=3600.0)) as http:
 
-        async def request() -> tuple:
-            """The client's end of the connection the request went on."""
+        async def request() -> object:
+            """The connection the request went on."""
             response = await http.post(bridge.url("a"), json=body, headers=headers)
             assert response.status_code == 200
-            return response.extensions["network_stream"].get_extra_info("client_addr")
+            return response.extensions["network_stream"]
 
         first = await request()
         await asyncio.sleep(idle)
-        return await request() == first
+        return await request() is first
 
 
 async def test_the_bridge_keeps_an_idle_connection_open_longer_than_an_mcp_client_does(engine, session):

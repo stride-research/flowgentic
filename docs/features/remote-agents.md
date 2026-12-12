@@ -305,16 +305,22 @@ async with bridge:
   each agent and does not replace a dead one, as Dragon's, leaves that
   agent without its tools for the rest of its run. Give a longer
   `keep_alive` to an engine whose client keeps an idle connection longer
-  than 75 s. Each idle connection holds one of the process's open files
-  until one side closes it. An MCP server of your own that your agents
-  call directly needs the same: with uvicorn, `timeout_keep_alive=75`.
+  than 75 s, as clients outside Python may.
+  Each connection the bridge keeps holds one of the process's open files,
+  and a client closes its idle one only at its next request, or never: the
+  bridge holds about one for each agent that called in the last
+  `keep_alive` seconds. Give the process an open-file limit above that
+  (`ulimit -n`), such as its hard limit. A longer `keep_alive` holds them
+  longer: 600 s, eight times as long.
+  An MCP server of your own, which agents or the tool service call, needs
+  the same: with uvicorn, `timeout_keep_alive=75`.
 - **Security.** Every request needs the bridge's bearer token, made fresh
   for each bridge (`bridge.token`); others get HTTP 401. The bridge serves
   plain HTTP, so the token crosses the network in the clear: listen on an
   address only the engine's workers reach, on a network you trust.
 - **Stop.** `await bridge.stop()`, or the end of `async with`, answers the
   calls in flight with an error, within `stop_timeout` (5 s), and stops
-  serving. Their tasks run on.
+  serving, closing its idle connections at once. Their tasks run on.
 
 `bridge.stats()` counts the calls: those that returned a result and those
 that returned an error, those refused, by kind, the task and MCP calls that

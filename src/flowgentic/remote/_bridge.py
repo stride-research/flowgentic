@@ -282,12 +282,15 @@ class ToolBridge:
 		call, and with the MCP SDK 2.3 its whole session; an engine that
 		keeps one client for each agent and does not replace a dead one, as
 		Dragon's, leaves that agent without its tools for the rest of its
-		run. 75 s is well above how long the HTTP clients under MCP clients
-		keep an idle connection (httpx's and httpx2's 5 s, aiohttp's 15 s),
-		with room for delays on either side, such as event loops that stall
-		for seconds under thousands of agents. It is short enough that idle
-		connections do not hold many of the process's open files: each holds
-		one until a side closes it.
+		run. 75 s is well above how long Python's HTTP clients keep an idle
+		connection (httpx's and httpx2's 5 s, aiohttp's 15 s), with room for
+		delays on either side, such as event loops that stall for seconds
+		under thousands of agents. Each connection the bridge keeps holds one
+		of the process's open files, and a client closes its idle one only at
+		its next request, or never: the bridge holds about one for each agent
+		that called in the last ``keep_alive`` seconds. Give the process an
+		open-file limit above that (``ulimit -n``). A longer ``keep_alive``
+		holds them longer: 600 s, eight times as long.
 	- **Security.** Every request needs the bridge's bearer token, made fresh
 		for each bridge (``token``); others get HTTP 401. The bridge serves
 		plain HTTP, so the token crosses the network in the clear: listen
@@ -1054,8 +1057,8 @@ async def _respond(
 
 
 def _seconds(name: str, value: object) -> float:
-	"""``value`` as seconds an engine's MCP client may wait: a positive finite
-	number; else ``ValueError``."""
+	"""``value`` as seconds: a positive finite number; else
+	``ValueError`` naming ``name``."""
 	if (
 		isinstance(value, bool)
 		or not isinstance(value, numbers.Real)
