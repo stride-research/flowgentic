@@ -1205,6 +1205,50 @@ async def test_the_bridge_leaves_the_processs_signal_handlers_alone(engine, sess
     assert before == during == after
 
 
+async def same_connection_after(bridge, idle: float) -> bool:
+    """Whether a client's request after ``idle`` seconds goes on the
+    connection its first request took: whether the bridge kept it open. The
+    client keeps an idle connection an hour, and reconnects if the bridge
+    has closed it."""
+    import httpx2
+
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    headers = {"Authorization": f"Bearer {bridge.token}", "Accept": "application/json, text/event-stream"}
+    async with httpx2.AsyncClient(limits=httpx2.Limits(keepalive_expiry=3600.0)) as http:
+
+        async def request() -> object:
+            """The connection the request went on."""
+            response = await http.post(bridge.url("a"), json=body, headers=headers)
+            assert response.status_code == 200
+            return response.extensions["network_stream"]
+
+        first = await request()
+        await asyncio.sleep(idle)
+        return await request() is first
+
+
+async def test_the_bridge_keeps_an_idle_connection_open_longer_than_an_mcp_client_does(engine, session):
+    """The MCP SDK's client, over httpx2, keeps an idle connection 5 s, as
+    uvicorn's server does by default: a call sent as both time out can go
+    out on a connection the server is closing, and the agent's MCP session
+    can die with it. The bridge keeps one ``keep_alive`` seconds, 75 by
+    default, so that its clients close their idle connections first: one
+    idle a little longer than the client would keep it is still open, and
+    the next request takes it. A shorter ``keep_alive`` closes it."""
+    import httpx2
+
+    client_keeps = httpx2.Limits().keepalive_expiry  # the MCP SDK's client's
+    runner, bridge = bridged(session, None, [note])
+    assert bridge.keep_alive == 75.0 > client_keeps
+    short = ToolBridge(None, [note], runner=runner, keep_alive=0.2)
+    async with bridge, short:
+        kept, closed = await asyncio.gather(
+            same_connection_after(bridge, client_keeps + 0.25),
+            same_connection_after(short, 0.5),
+        )
+    assert kept and not closed
+
+
 async def test_a_port_in_use_raises_and_the_bridge_names_its_host(engine, session):
     runner, bridge = bridged(session, None, [note])
     async with bridge:
@@ -1249,6 +1293,14 @@ async def test_a_bridge_set_up_wrong_fails_when_it_is_made(session, tasks):
         ToolBridge(None, [note], runner=runner, stop_timeout=-1)
     with pytest.raises(ValueError, match="server_timeout is a positive finite number"):
         ToolBridge(None, [note], runner=runner, server_timeout=0)
+    for bad in (0, -1.0, float("inf"), float("nan"), True, "75"):
+        with pytest.raises(ValueError, match="keep_alive is a positive finite number"):
+            ToolBridge(None, [note], runner=runner, keep_alive=bad)  # pyright: ignore[reportArgumentType]
+    late = ToolBridge(None, [note], runner=runner)
+    late.keep_alive = 0  # set wrong after it was made
+    with pytest.raises(ValueError, match="keep_alive is a positive finite number"):
+        await late.start()
+    assert late.port is None
     bridge = ToolBridge(None, [note], runner=runner)
     with pytest.raises(ValueError, match="non-empty"):
         bridge.url("")

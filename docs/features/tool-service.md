@@ -168,6 +168,12 @@ So the pool opens each client in a supervisor task of its own, and guarantees:
   False when it failed in the queue. A timeout is an `McpCallTimeout`, a
   `TimeoutError`.
 
+The servers the pool calls should keep an idle connection open longer than
+its clients do: 5 s, the MCP SDK's. A server that closes one at the same time
+can close it as a call goes out on it, and the call fails with
+`McpConnectionLost`. With uvicorn, run the server with `timeout_keep_alive=75`,
+as the [tool bridge](remote-agents.md) does.
+
 `close()` stops intake, lets calls finish for up to `drain` seconds, fails the
 rest with `McpPoolClosed`, and never raises. `pool.stats()` returns the pool's
 state, its counters and its last errors.

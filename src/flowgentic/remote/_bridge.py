@@ -273,6 +273,26 @@ class ToolBridge:
 		``turn_timeout`` (``server(agent_id, timeout=...)``), or, for a turn
 		with no limit, a bound longer than any of its tasks. The bridge itself
 		ends no call at this timeout.
+	- **Idle connections.** The bridge keeps a connection with no request
+		in flight open ``keep_alive`` seconds, 75 by default, so that its
+		clients close their idle connections first. The MCP SDK's client
+		keeps one 5 s (httpx2's ``keepalive_expiry``), as uvicorn's server
+		does by default: with both at 5 s, a call sent as they time out can
+		go out on a connection the server is closing. The client fails the
+		call, and with the MCP SDK 2.3 its whole session; an engine that
+		keeps one client for each agent and does not replace a dead one, as
+		Dragon's, leaves that agent without its tools for the rest of its
+		run. 75 s is well above how long Python's HTTP clients keep an idle
+		connection (httpx's and httpx2's 5 s, aiohttp's 15 s), with room for
+		delays on either side, such as event loops that stall for seconds
+		under thousands of agents. Each connection the bridge keeps holds one
+		of the process's open files, and a client closes its idle ones only at
+		its next request, or never. A client opens a connection for each call
+		it has in flight, so the bridge holds about one for each call an agent
+		had in flight at once in the last ``keep_alive`` seconds. Give the
+		process an open-file limit above the agents it serves times their
+		parallel tool calls (``ulimit -n``). A longer ``keep_alive`` holds
+		them longer: 600 s, eight times as long.
 	- **Security.** Every request needs the bridge's bearer token, made fresh
 		for each bridge (``token``); others get HTTP 401. The bridge serves
 		plain HTTP, so the token crosses the network in the clear: listen
@@ -283,6 +303,8 @@ class ToolBridge:
 	``port`` 0 takes a free port, known once the bridge serves. ``name`` is
 	the MCP server's name. ``server_timeout``: the seconds ``server()`` gives
 	an agent's ``MCPServer.timeout``, unless its call says otherwise.
+	``keep_alive``: the seconds the bridge keeps an idle connection open,
+	longer than its clients keep one.
 	``stop_timeout``: the seconds ``stop`` gives the calls in flight, and then
 	the server's connections, to end.
 	"""
@@ -298,6 +320,7 @@ class ToolBridge:
 		advertise: str | None = None,
 		name: str = "flowgentic-tools",
 		server_timeout: float = 600.0,
+		keep_alive: float = 75.0,
 		stop_timeout: float = 5.0,
 	) -> None:
 		if not callable(getattr(runner, "_send_in_flight", None)):
@@ -310,6 +333,7 @@ class ToolBridge:
 		if stop_timeout < 0:
 			raise ValueError("stop_timeout must be 0 or more")
 		self.server_timeout = _seconds("server_timeout", server_timeout)
+		self.keep_alive = _seconds("keep_alive", keep_alive)
 		_server_stack()  # the MCP SDK and its web stack, or how to install them
 		self.runtime = runtime
 		self.runner = runner
@@ -478,7 +502,8 @@ class ToolBridge:
 		# short-lived, leave none open. Responses stream as SSE, whose pings
 		# keep a long task's call open.
 		manager = Manager(app=server, stateless=True)
-		http = Http(self._asgi(manager), self.stop_timeout)
+		keep_alive = _seconds("keep_alive", self.keep_alive)
+		http = Http(self._asgi(manager), self.stop_timeout, keep_alive)
 		sock = _bind(self.host, self._asked_port)  # last: nothing left to fail
 		self._http = http
 		self._port = sock.getsockname()[1]
@@ -1034,8 +1059,8 @@ async def _respond(
 
 
 def _seconds(name: str, value: object) -> float:
-	"""``value`` as seconds an engine's MCP client may wait: a positive finite
-	number; else ``ValueError``."""
+	"""``value`` as seconds: a positive finite number; else
+	``ValueError`` naming ``name``."""
 	if (
 		isinstance(value, bool)
 		or not isinstance(value, numbers.Real)
@@ -1093,9 +1118,12 @@ def _server_stack() -> tuple[type, type, type]:
 	class Http(uvicorn.Server):
 		"""uvicorn's server, quiet, and without its signal handlers: the
 		bridge serves in the application's process, whose Ctrl-C stays the
-		application's. ``ready`` is set once it listens."""
+		application's. ``ready`` is set once it listens. It keeps an idle
+		connection open ``keep_alive`` seconds, not uvicorn's 5: longer than
+		its clients keep one, so that none sends a call on a connection it
+		is closing (``ToolBridge``'s "Idle connections")."""
 
-		def __init__(self, app: Any, stop_timeout: float) -> None:  # noqa: ANN401  # an ASGI app
+		def __init__(self, app: Any, stop_timeout: float, keep_alive: float) -> None:  # noqa: ANN401  # an ASGI app
 			super().__init__(
 				uvicorn.Config(
 					app,
@@ -1106,6 +1134,7 @@ def _server_stack() -> tuple[type, type, type]:
 					access_log=False,
 					server_header=False,
 					date_header=False,
+					timeout_keep_alive=keep_alive,  # type: ignore[arg-type]  # a delay: any seconds
 					timeout_graceful_shutdown=max(stop_timeout, 0.1),  # type: ignore[arg-type]
 				)
 			)
