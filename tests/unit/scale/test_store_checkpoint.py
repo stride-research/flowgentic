@@ -354,6 +354,80 @@ async def test_a_waiter_that_stops_waiting_leaves_its_place_or_hands_its_lane_on
 	assert not lanes._busy and not lanes._waiting
 
 
+async def test_a_waiter_handed_its_lane_as_its_time_runs_out_holds_it(monkeypatch):
+	"""Its wait ends out of time, and the lane is handed to it before it looks:
+	it holds the lane, which would otherwise be lost, and its call goes on."""
+	lanes = _Lanes()
+	lane = frozenset({0})
+	await lanes.take(lane, math.inf)
+	wait = asyncio.wait
+
+	async def out_of_time_as_the_lane_frees(fs, *, timeout=None):
+		done, pending = await wait(fs, timeout=timeout)
+		assert not done  # out of time ...
+		lanes.give(lane)  # ... and the call that held the lane ends
+		return done, pending
+
+	monkeypatch.setattr(asyncio, "wait", out_of_time_as_the_lane_frees)
+	await lanes.take(lane, time.monotonic() + 0.01)  # holds it: no _NoLane
+	monkeypatch.undo()
+	assert lanes._busy == {0} and not lanes._waiting
+	lanes.give(lane)
+	assert not lanes._busy
+
+
+def test_a_waiter_closed_with_its_loop_hands_its_lane_to_no_one():
+	"""A waiter is handed its lane, and its loop stops and closes before it
+	resumes; its coroutine is closed later, as when it is collected. The loop's
+	other calls are gone with it: handing the lane on to one would schedule a
+	callback on the closed loop, and raise."""
+	lanes = _Lanes()
+	lane = frozenset({0})
+	loop = asyncio.new_event_loop()
+	loop.set_exception_handler(lambda loop, context: None)  # its tasks are left
+
+	async def handed_as_the_loop_stops():
+		await lanes.take(lane, math.inf)
+		handed = asyncio.ensure_future(lanes.take(lane, math.inf))
+		waiting = asyncio.ensure_future(lanes.take(lane, math.inf))
+		await asyncio.sleep(0)
+		lanes.give(lane)  # to ``handed``, which does not resume
+		return handed, waiting
+
+	handed, waiting = loop.run_until_complete(handed_as_the_loop_stops())
+	loop.close()
+	assert not handed.done() and not waiting.done()
+	handed.get_coro().close()
+	waiting.get_coro().close()
+
+
+@pytest.mark.parametrize("first", ["give", "waiter", "waiter cancelled too"])
+async def test_a_waiter_whose_future_is_cancelled_takes_no_lane(first):
+	"""Nothing here cancels the future a waiter waits on. If something did, the
+	waiter would be cancelled and take no lane, whether the lane frees before or
+	after it sees the cancel, and the lane would go on to the next waiter."""
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	waiting = [asyncio.ensure_future(call(i, {0})) for i in range(3)]
+	await asyncio.sleep(0.01)
+	next(iter(lanes._waiting[frozenset({0})])).cancel()  # the first waiter's
+	if first == "give":
+		lanes.give(frozenset({0}))
+	else:
+		if first == "waiter cancelled too":
+			waiting[0].cancel()
+		await asyncio.sleep(0.01)
+		assert waiting[0].cancelled() and not order
+		assert lanes._busy == {0}  # still ours
+		lanes.give(frozenset({0}))
+	done = asyncio.gather(*waiting, return_exceptions=True)
+	results = await asyncio.wait_for(done, 5)
+	assert isinstance(results[0], asyncio.CancelledError)
+	assert order == [1, 2]
+	assert not lanes._busy and not lanes._waiting
+
+
 async def test_a_call_on_two_lanes_keeps_its_place_while_it_waits():
 	"""It waits holding neither lane, and goes before a call that came after it
 	once both of its lanes are free."""

@@ -880,14 +880,18 @@ class _Lanes:
 		if not freed.done():  # out of time, not handed the lanes
 			self._leave(managers, freed)
 			raise _NoLane
+		# Handed the lanes, even if its time ran out as they came. Only a future
+		# that something cancelled raises here: it was handed nothing.
+		freed.result()
 
 	def _leave(self, managers: frozenset[int], freed: asyncio.Future[None]) -> None:
 		"""A waiter that stops waiting, cancelled or out of time: it leaves its
 		queue, or, if it was handed its lanes as it stopped, hands them on."""
-		if freed.done():
-			self.give(managers)
-		else:
+		if not freed.done():
 			self._dequeue(managers, freed)
+		elif not freed.cancelled():
+			self.give(managers)
+		# A cancelled future was handed nothing: ``give`` drops it from its queue.
 
 	def _dequeue(self, managers: frozenset[int], freed: asyncio.Future[None]) -> None:
 		queue = self._waiting[managers]
@@ -921,6 +925,8 @@ class _Lanes:
 				return
 			_, queue_of, freed = first
 			self._dequeue(queue_of, freed)
+			if freed.done():
+				continue  # cancelled, which nothing here does: it takes no lanes
 			self._busy.update(queue_of)
 			freed.set_result(None)
 
