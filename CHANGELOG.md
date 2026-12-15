@@ -394,6 +394,20 @@ agent sooner than 0.7.1 did.
   that saved it.
 - `MemoryStore.keys()` returns its keys sorted, not in the order they were
   put, and takes a prefix, as `FileStore.keys()` does.
+- `RadexStore`'s lanes (with a RaDEX that tells a key's manager): a freed
+  lane goes to one waiting call, the first to come of those whose lanes are
+  then all free, instead of waking every call that waits for it. Many calls
+  waiting for one manager cost one hand-off each: 4,000 took 37 s, and now
+  take a fraction of a second. A call made as a lane frees no longer takes it
+  ahead of the call it was handed to. A call on two managers (a tensor's
+  value and its metadata, or a delete) goes when both are free at once, so
+  while both have calls waiting, the later calls go first: when a burst of
+  calls on both comes while it waits, it can now go after them, where it
+  used to go first. Under random load the managers keep up with, it waits no
+  longer than before, and less as the load nears what they can take; past
+  that, more of these calls time out than before. While calls keep coming on
+  both without a pause, it waits until its deadline (without bound if there
+  is none) and times out, as it did before.
 
 ### Fixed
 

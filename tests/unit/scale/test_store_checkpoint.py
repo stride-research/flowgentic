@@ -294,6 +294,162 @@ async def test_a_wait_for_a_lane_without_a_deadline_ends_when_the_lane_frees():
 	assert lanes._busy == {0}
 
 
+def in_lanes(lanes: _Lanes, order: list):
+	"""A call in ``lanes`` that notes when it runs: it holds its lanes across an
+	await, as a call on its thread does."""
+
+	async def call(name, managers):
+		managers = frozenset(managers)
+		await lanes.take(managers, math.inf)
+		order.append(name)
+		await asyncio.sleep(0)
+		lanes.give(managers)
+
+	return call
+
+
+async def test_a_freed_lane_goes_to_one_waiter_so_many_waiters_cost_little():
+	"""A freed lane goes to its first waiter alone: each of 4,000 calls for one
+	lane waits once. Woken all at once to race for it, the others each waited
+	again, and the 4,000 took 37 s on a laptop; one at a time, they take 0.2 s."""
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	calls = [asyncio.ensure_future(call(i, {0})) for i in range(4000)]
+	await asyncio.sleep(0)
+	lanes.give(frozenset({0}))
+	await asyncio.wait_for(asyncio.gather(*calls), 5)
+	assert order == list(range(4000))
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_freed_lane_goes_to_its_waiters_in_the_order_they_came():
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	waiting = [asyncio.ensure_future(call(i, {0})) for i in range(5)]
+	await asyncio.sleep(0.01)
+	lanes.give(frozenset({0}))
+	# A call made as the lane frees finds it handed on, and waits behind them.
+	late = asyncio.ensure_future(call("late", {0}))
+	await asyncio.wait_for(asyncio.gather(*waiting, late), 5)
+	assert order == [0, 1, 2, 3, 4, "late"]
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_waiter_that_stops_waiting_leaves_its_place_or_hands_its_lane_on():
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	waiting = [asyncio.ensure_future(call(i, {0})) for i in range(4)]
+	await asyncio.sleep(0.01)
+	waiting[2].cancel()  # leaves the queue
+	lanes.give(frozenset({0}))  # the lane goes to the first ...
+	waiting[0].cancel()  # ... cancelled in the same iteration: it goes on to the next
+	done = asyncio.gather(*waiting, return_exceptions=True)
+	results = await asyncio.wait_for(done, 5)
+	cancelled = [isinstance(r, asyncio.CancelledError) for r in results]
+	assert cancelled == [True, False, True, False]
+	assert order == [1, 3]  # the cancelled ones never ran
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_waiter_handed_its_lane_as_its_time_runs_out_holds_it(monkeypatch):
+	"""Its wait ends out of time, and the lane is handed to it before it looks:
+	it holds the lane, which would otherwise be lost, and its call goes on."""
+	lanes = _Lanes()
+	lane = frozenset({0})
+	await lanes.take(lane, math.inf)
+	wait = asyncio.wait
+
+	async def out_of_time_as_the_lane_frees(fs, *, timeout=None):
+		monkeypatch.undo()  # this wait only
+		done, pending = await wait(fs, timeout=timeout)
+		assert not done  # out of time ...
+		lanes.give(lane)  # ... and the call that held the lane ends
+		return done, pending
+
+	monkeypatch.setattr(asyncio, "wait", out_of_time_as_the_lane_frees)
+	await lanes.take(lane, time.monotonic() + 0.01)  # holds it: no _NoLane
+	assert lanes._busy == {0} and not lanes._waiting
+	lanes.give(lane)
+	assert not lanes._busy
+
+
+def test_a_waiter_closed_with_its_loop_hands_its_lane_to_no_one():
+	"""A waiter is handed its lane, and its loop stops and closes before it
+	resumes; its coroutine is closed later, as when it is collected. The loop's
+	other calls are gone with it: handing the lane on to one would schedule a
+	callback on the closed loop, and raise."""
+	lanes = _Lanes()
+	lane = frozenset({0})
+	loop = asyncio.new_event_loop()
+	loop.set_exception_handler(lambda loop, context: None)  # its tasks are left
+
+	async def two_waiters():
+		await lanes.take(lane, math.inf)
+		handed = asyncio.ensure_future(lanes.take(lane, math.inf))
+		waiting = asyncio.ensure_future(lanes.take(lane, math.inf))
+		await asyncio.sleep(0)
+		return handed, waiting
+
+	handed, waiting = loop.run_until_complete(two_waiters())
+	lanes.give(lane)  # to ``handed``, on the stopped loop: it does not resume
+	loop.close()
+	assert not handed.done() and not waiting.done()
+	handed.get_coro().close()
+	waiting.get_coro().close()
+
+
+@pytest.mark.parametrize("first", ["give", "waiter", "waiter cancelled too"])
+async def test_a_waiter_whose_future_is_cancelled_takes_no_lane(first):
+	"""Nothing here cancels the future a waiter waits on. If something did, the
+	waiter would be cancelled and take no lane, whether the lane frees before or
+	after it sees the cancel, and the lane would go on to the next waiter."""
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	waiting = [asyncio.ensure_future(call(i, {0})) for i in range(3)]
+	await asyncio.sleep(0.01)
+	next(iter(lanes._waiting[frozenset({0})])).cancel()  # the first waiter's
+	if first == "give":
+		lanes.give(frozenset({0}))
+	else:
+		if first == "waiter cancelled too":
+			waiting[0].cancel()
+		await asyncio.sleep(0.01)
+		assert waiting[0].cancelled() and not order
+		assert lanes._busy == {0}  # still ours
+		lanes.give(frozenset({0}))
+	done = asyncio.gather(*waiting, return_exceptions=True)
+	results = await asyncio.wait_for(done, 5)
+	assert isinstance(results[0], asyncio.CancelledError)
+	assert order == [1, 2]
+	assert not lanes._busy and not lanes._waiting
+
+
+async def test_a_call_on_two_lanes_keeps_its_place_while_it_waits():
+	"""It waits holding neither lane, and goes before a call that came after it
+	once both of its lanes are free."""
+	lanes = _Lanes()
+	call = in_lanes(lanes, order := [])
+	await lanes.take(frozenset({0}), math.inf)
+	await lanes.take(frozenset({1}), math.inf)
+	pair = asyncio.ensure_future(call("pair", {0, 1}))
+	await asyncio.sleep(0.01)
+	single = asyncio.ensure_future(call("single", {1}))
+	await asyncio.sleep(0.01)
+	lanes.give(frozenset({0}))
+	await asyncio.sleep(0.01)
+	assert lanes._busy == {1} and not order  # lane 1 is busy: the pair holds neither
+	await asyncio.wait_for(lanes.take(frozenset({0}), math.inf), 1)  # free, at once
+	lanes.give(frozenset({0}))
+	lanes.give(frozenset({1}))
+	await asyncio.wait_for(asyncio.gather(pair, single), 5)
+	assert order == ["pair", "single"]
+	assert not lanes._busy and not lanes._waiting
+
+
 def test_the_first_timeout_is_logged_whether_or_not_the_call_goes_on(monkeypatch, caplog):
 	fake = FakeRadex()
 	fake.install(monkeypatch)
