@@ -363,6 +363,7 @@ async def test_a_waiter_handed_its_lane_as_its_time_runs_out_holds_it(monkeypatc
 	wait = asyncio.wait
 
 	async def out_of_time_as_the_lane_frees(fs, *, timeout=None):
+		monkeypatch.undo()  # this wait only
 		done, pending = await wait(fs, timeout=timeout)
 		assert not done  # out of time ...
 		lanes.give(lane)  # ... and the call that held the lane ends
@@ -370,7 +371,6 @@ async def test_a_waiter_handed_its_lane_as_its_time_runs_out_holds_it(monkeypatc
 
 	monkeypatch.setattr(asyncio, "wait", out_of_time_as_the_lane_frees)
 	await lanes.take(lane, time.monotonic() + 0.01)  # holds it: no _NoLane
-	monkeypatch.undo()
 	assert lanes._busy == {0} and not lanes._waiting
 	lanes.give(lane)
 	assert not lanes._busy
@@ -386,15 +386,15 @@ def test_a_waiter_closed_with_its_loop_hands_its_lane_to_no_one():
 	loop = asyncio.new_event_loop()
 	loop.set_exception_handler(lambda loop, context: None)  # its tasks are left
 
-	async def handed_as_the_loop_stops():
+	async def two_waiters():
 		await lanes.take(lane, math.inf)
 		handed = asyncio.ensure_future(lanes.take(lane, math.inf))
 		waiting = asyncio.ensure_future(lanes.take(lane, math.inf))
 		await asyncio.sleep(0)
-		lanes.give(lane)  # to ``handed``, which does not resume
 		return handed, waiting
 
-	handed, waiting = loop.run_until_complete(handed_as_the_loop_stops())
+	handed, waiting = loop.run_until_complete(two_waiters())
+	lanes.give(lane)  # to ``handed``, on the stopped loop: it does not resume
 	loop.close()
 	assert not handed.done() and not waiting.done()
 	handed.get_coro().close()

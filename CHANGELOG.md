@@ -401,11 +401,13 @@ agent sooner than 0.7.1 did.
   take a fraction of a second. A call made as a lane frees no longer takes it
   ahead of the call it was handed to. A call on two managers (a tensor's
   value and its metadata, or a delete) goes when both are free at once, so
-  while both have calls waiting, the later calls go first: after a burst of
-  calls on both, it now goes after them, where it used to go first. Under
-  random load that the managers keep up with, it waits less than before.
-  While calls keep coming on both without a pause, it waits until its
-  deadline and times out, as it did before.
+  while both have calls waiting, the later calls go first: when a burst of
+  calls on both comes while it waits, it can now go after them, where it
+  used to go first. Under random load the managers keep up with, it waits no
+  longer than before, and less as the load nears what they can take; past
+  that, more of these calls time out than before. While calls keep coming on
+  both without a pause, it waits until its deadline (without bound if there
+  is none) and times out, as it did before.
 
 ### Fixed
 
