@@ -39,7 +39,11 @@ predate this changelog, so their changes are not listed here.
   (the bridge's `server_timeout`, 600 s by default, or the one its caller
   passes, such as the agent's `turn_timeout`), since an engine may apply it
   to each tool call, as Dragon's does, and RHAPSODY's 5 s default would cut
-  a task's call short.
+  a task's call short. The bridge keeps an idle connection open `keep_alive`
+  seconds, 75 by default, not uvicorn's 5 s, which is also how long the MCP
+  SDK's client keeps one: with both at 5 s, a call sent as they timed out
+  could go out on a connection the bridge was closing, and its agent lose
+  its MCP session, and so its tools, for the rest of its run.
 - **The front door: a campaign as an MCP server** (`flowgentic.door`, the
   `mcp` extra). `Door(host)` serves the agents of an `AgentHost` on a
   `LoopRunner` to a harness such as Claude Code: tools to start agents, read

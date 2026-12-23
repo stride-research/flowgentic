@@ -151,7 +151,11 @@ def serve_mcp(port: int) -> None:
     app = server.streamable_http_app(
         stateless_http=True, json_response=True, host="127.0.0.1"
     )
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    # Idle connections stay open 75 s, not uvicorn's 5: MCP clients keep theirs
+    # 5 s, and a call sent as both time out can meet a closing connection.
+    uvicorn.run(
+        app, host="127.0.0.1", port=port, log_level="warning", timeout_keep_alive=75
+    )
 
 
 class McpServer:

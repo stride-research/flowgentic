@@ -295,13 +295,35 @@ async with bridge:
   the turn again takes it. Agent tools are refused, and an inline tool that
   raises `Interrupt` returns an error: a turn in an engine can wait for
   neither.
+- **Idle connections.** The bridge keeps a connection with no request in
+  flight open `keep_alive` seconds, 75 by default, so that its clients
+  close their idle connections first. The MCP SDK's client keeps one 5 s
+  (httpx2's `keepalive_expiry`), as uvicorn, which serves the bridge, does
+  by default: with both at 5 s, a call sent as they time out can go out on
+  a connection the server is closing. The client fails the call, and with
+  the MCP SDK 2.3 its whole session; an engine that keeps one client for
+  each agent and does not replace a dead one, as Dragon's, leaves that
+  agent without its tools for the rest of its run. Give a longer
+  `keep_alive` to an engine whose client keeps an idle connection longer
+  than 75 s, as clients outside Python may.
+  Each connection the bridge keeps holds one of the process's open files,
+  and a client closes its idle ones only at its next request, or never. A
+  client opens a connection for each call it has in flight, so the bridge
+  holds about one for each call an agent had in flight at once in the last
+  `keep_alive` seconds: 1,000 agents whose turns run 4 tool calls at once
+  leave about 4,000 open. Give the process an open-file limit above the
+  agents it serves times their parallel tool calls (`ulimit -n`), such as
+  its hard limit. A longer `keep_alive` holds them longer: 600 s, eight
+  times as long.
+  An MCP server of your own, which agents or the tool service call, needs
+  the same: with uvicorn, `timeout_keep_alive=75`.
 - **Security.** Every request needs the bridge's bearer token, made fresh
   for each bridge (`bridge.token`); others get HTTP 401. The bridge serves
   plain HTTP, so the token crosses the network in the clear: listen on an
   address only the engine's workers reach, on a network you trust.
 - **Stop.** `await bridge.stop()`, or the end of `async with`, answers the
   calls in flight with an error, within `stop_timeout` (5 s), and stops
-  serving. Their tasks run on.
+  serving, closing its idle connections at once. Their tasks run on.
 
 `bridge.stats()` counts the calls: those that returned a result and those
 that returned an error, those refused, by kind, the task and MCP calls that
