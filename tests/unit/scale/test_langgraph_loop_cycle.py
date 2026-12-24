@@ -41,7 +41,9 @@ async def test_an_async_run_is_freed_when_it_ends_and_keeps_its_checkpoint(durab
 	gc.collect()
 	gc.disable()
 	try:
-		out = await app.ainvoke({"messages": [HumanMessage("go")]}, config, durability=durability)
+		out = await app.ainvoke(
+			{"messages": [HumanMessage("go")]}, config, durability=durability
+		)
 		kept = [weakref.ref(m) for m in out["messages"]]
 		del out
 		assert [m() for m in kept] == [None, None]
@@ -58,7 +60,9 @@ def test_a_sync_run_is_freed_when_it_ends_and_keeps_its_checkpoint(durability):
 	gc.collect()
 	gc.disable()
 	try:
-		out = app.invoke({"messages": [HumanMessage("go")]}, config, durability=durability)
+		out = app.invoke(
+			{"messages": [HumanMessage("go")]}, config, durability=durability
+		)
 		kept = [weakref.ref(m) for m in out["messages"]]
 		del out
 		assert [m() for m in kept] == [None, None]

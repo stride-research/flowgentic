@@ -19,8 +19,12 @@ When a loop exits, Flowgentic sets the first attribute to ``None``, as LangGraph
 itself does for a loop without a checkpointer, and the second too once the save
 is done. LangGraph reads both only while the run goes on; checkpoint saves
 still pending at exit were handed the bound method when they were submitted,
-and the loop's exit waits for them. On a LangGraph without these references, as
-before 1.3, there is nothing to clear and this does nothing.
+and the loop's exit waits for them. Before 1.3, LangGraph kept neither
+reference, so clearing them there changes nothing.
+
+This patches a private LangGraph module for the whole process. Remove it once
+LangGraph's loop no longer refers to itself: the tests in
+``tests/unit/scale/test_langgraph_loop_cycle.py`` then pass without it.
 """
 
 import functools
@@ -47,9 +51,9 @@ def _wrap_exit(cls: type) -> None:
 		return
 
 	@functools.wraps(original)
-	def __exit__(self: object, *exc: object) -> object:  # noqa: N807
+	def __exit__(self: object, *args: object, **kwargs: object) -> object:  # noqa: N807
 		try:
-			return original(self, *exc)
+			return original(self, *args, **kwargs)
 		finally:
 			_clear(self)
 
@@ -63,9 +67,9 @@ def _wrap_aexit(cls: type) -> None:
 		return
 
 	@functools.wraps(original)
-	async def __aexit__(self: object, *exc: object) -> object:  # noqa: N807
+	async def __aexit__(self: object, *args: object, **kwargs: object) -> object:  # noqa: N807
 		try:
-			return await original(self, *exc)
+			return await original(self, *args, **kwargs)
 		finally:
 			_clear(self)
 
