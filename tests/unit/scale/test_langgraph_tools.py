@@ -91,6 +91,7 @@ async def test_a_task_tool_suspension_leaves_nothing_for_the_collector():
     """The task tool records the interrupt it raises, so the runner frees the
     suspended run when it stops, not at the collector's next pass."""
     from langgraph.errors import GraphInterrupt
+    from langgraph.pregel._loop import PregelLoop
     from langgraph.pregel._runner import PregelRunner
 
     session = await thread_session()
@@ -107,12 +108,12 @@ async def test_a_task_tool_suspension_leaves_nothing_for_the_collector():
     try:
         step = await runner.start(agent)
         assert isinstance(step, Suspended) and len(step.waits) == 1
-        left = left_by((GraphInterrupt, PregelRunner))
+        left = left_by((GraphInterrupt, PregelRunner, PregelLoop))
         await until(lambda: all(key in runtime._ended for _, key in step.waits))
         done = {rid: {"flowgentic_done": key} for rid, key in step.waits}
         step = await runner.resume(agent, done)
         assert isinstance(step, Finished)
-        left_at_end = left_by((GraphInterrupt, PregelRunner))
+        left_at_end = left_by((GraphInterrupt, PregelRunner, PregelLoop))
     finally:
         gc.enable()
         await session.close()

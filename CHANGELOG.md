@@ -433,6 +433,17 @@ agent sooner than 0.7.1 did.
   parent, which is always so at `keep_last=1`. The fork takes the delta
   history of the checkpoint it copies: a kept one with the same parent and
   the same channel versions.
+- **On LangGraph 1.3, a finished run with a checkpointer is freed when it
+  ends, as on LangGraph 1.2.** Since LangGraph 1.3, such a run refers to
+  itself (its loop keeps a bound method of its own, and a synchronous run
+  keeps its last checkpoint save, whose done callback is another), so the
+  run, with the agent's messages, waited for Python's cycle collector. An
+  agent's run lasts as long as its tool calls, so finished runs piled up
+  between full collections. Importing `flowgentic.langgraph` now makes
+  LangGraph's loops drop those references when they exit; before 1.3 there
+  were none, and clearing them changes nothing. Tests run graphs with the
+  collector off, synchronously and not, with each durability, and check that
+  a suspended agent's run is freed when it suspends.
 
 ## [0.7.2] - 2026-12-04
 

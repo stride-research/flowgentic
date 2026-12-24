@@ -32,6 +32,7 @@ try:
 	)
 	from flowgentic.langgraph.checkpoint import KeyValueSaver
 	from flowgentic.langgraph.tools import bind_tools
+	from flowgentic.langgraph._loop_cycle import install as _free_finished_runs
 except ModuleNotFoundError as exc:
 	# Other distributions can provide the langgraph namespace without langgraph.graph.
 	if exc.name not in {
@@ -46,6 +47,9 @@ except ModuleNotFoundError as exc:
 		"with flowgentic[asyncflow] too for LangGraphIntegration",
 		name=exc.name,
 	) from exc
+
+# A LangGraph run with a checkpointer is freed when it ends (see _loop_cycle).
+_free_finished_runs()
 
 __all__ = [
 	"CAMPAIGN_KEY",
